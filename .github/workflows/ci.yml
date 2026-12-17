@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  documentation:
+    runs-on: windows-latest
+    steps:
+      # actions/checkout v4.2.2, pinned to an immutable commit.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Validate Phase 0 documents
+        shell: pwsh
+        run: ./scripts/ci/check-docs.ps1

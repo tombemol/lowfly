@@ -1,0 +1,30 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / Vite / Tauri
+node_modules/
+dist/
+build/
+src-tauri/target/
+target/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Local runtime data
+*.log
+*.db
+*.db-shm
+*.db-wal
+playwright-report/
+test-results/
