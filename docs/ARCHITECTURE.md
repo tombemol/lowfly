@@ -50,6 +50,7 @@ flowchart LR
 - Usar o planner, parser, safety gate, adapters, fake provider e MCP existentes após revisão de cada versão.
 - Separar status de ação: planejada, aprovada, enviada, observada, confirmada, recusada, falhou ou cancelada. Comando enviado não prova resultado.
 - Defaults de execução: provedor Demo/fake e dry-run, sem chave, sem rede e sem captura real.
+- O caminho experimental de chat Ollama fica fora de `freefall run`: um bridge Python chama diretamente `OpenAICompatibleProvider.stream()` com contexto textual efêmero, `images=()` e `tools=()`. O endpoint é fixo em `127.0.0.1:11434`; a lista filtra entradas com metadados remotos, tags cloud e sem tamanho local positivo, sem baixar modelos. O chat não inicia executor/captura e grava apenas metadados de provider/mode/status/duração. A integração exige consentimento explícito para texto; o servidor ainda pode encaminhar pedidos segundo sua configuração, por isso o usuário deve desativar Ollama Cloud para exigir inferência local.
 
 ### Provedores e Codex
 

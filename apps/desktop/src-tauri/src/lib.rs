@@ -1,8 +1,8 @@
 use rusqlite::{Connection, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -18,6 +18,7 @@ use tauri::{Emitter, Manager, State};
 
 const ENGINE_START_TIMEOUT: Duration = Duration::from_secs(20);
 const TASK_TIMEOUT_SECONDS: &str = "35";
+const OLLAMA_CHAT_TIMEOUT: Duration = Duration::from_secs(310);
 const HISTORY_LIMIT: i64 = 12;
 
 #[derive(Clone, Serialize)]
@@ -54,6 +55,47 @@ struct TaskEvent {
     status: String,
     message: Option<String>,
     duration_ms: Option<i64>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OllamaModel {
+    name: String,
+    size_bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct OllamaModelsResponse {
+    models: Vec<OllamaModel>,
+}
+
+#[derive(Serialize)]
+struct OllamaChatInput<'a> {
+    model: &'a str,
+    messages: &'a [OllamaChatMessage],
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct OllamaChatMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct OllamaBridgeError {
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct OllamaBridgeEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    message: String,
 }
 
 struct EngineRuntime {
@@ -129,13 +171,16 @@ impl DesktopState {
         }
     }
 
-    fn insert_task(&self) -> Result<i64, String> {
+    fn insert_task(&self, provider: &str, mode: &str) -> Result<i64, String> {
         let db = self
             .db
             .lock()
             .map_err(|_| "Histórico indisponível".to_string())?;
-        db.execute("INSERT INTO tasks(status) VALUES ('running')", [])
-            .map_err(|e| format!("Não foi possível registrar a tarefa: {e}"))?;
+        db.execute(
+            "INSERT INTO tasks(status, provider, mode) VALUES ('running', ?1, ?2)",
+            params![provider, mode],
+        )
+        .map_err(|e| format!("Não foi possível registrar a tarefa: {e}"))?;
         Ok(db.last_insert_rowid())
     }
 
@@ -220,6 +265,74 @@ fn list_history(state: State<'_, Arc<DesktopState>>) -> Result<Vec<HistoryTask>,
     state.history()
 }
 
+#[tauri::command]
+async fn list_ollama_models(
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Vec<OllamaModel>, String> {
+    let root = state.root.clone();
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || ollama_models(&root, &data_dir))
+        .await
+        .map_err(|_| "Não foi possível consultar o Ollama local.".to_string())?
+}
+
+fn ollama_models(root: &Path, data_dir: &Path) -> Result<Vec<OllamaModel>, String> {
+    let python = python_path(root);
+    let script = ollama_bridge_path(root);
+    if !python.is_file() || !script.is_file() {
+        return Err("Bridge Python do TENET ausente. Consulte o README de desenvolvimento.".into());
+    }
+    let mut command = Command::new(python);
+    command
+        .arg("-B")
+        .arg("-u")
+        .arg(script)
+        .arg("list")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    apply_isolated_python_environment(&mut command, data_dir)?;
+    let output = command
+        .output()
+        .map_err(|_| "Não foi possível consultar o Ollama local.".to_string())?;
+    if !output.status.success() {
+        let message = serde_json::from_slice::<OllamaBridgeError>(&output.stdout)
+            .ok()
+            .filter(|event| event.kind == "error")
+            .map(|event| event.message.chars().take(220).collect::<String>());
+        return Err(message.unwrap_or_else(|| "Ollama não respondeu em 127.0.0.1:11434.".into()));
+    }
+    serde_json::from_slice::<OllamaModelsResponse>(&output.stdout)
+        .map(|response| response.models)
+        .map_err(|_| "Ollama retornou uma lista de modelos inválida.".into())
+}
+
+fn validate_ollama_chat_messages(messages: &[OllamaChatMessage]) -> Result<(), String> {
+    if messages.is_empty() || messages.len() > 12 {
+        return Err("O histórico de conversa enviado é inválido.".into());
+    }
+    let mut total_chars = 0;
+    for (index, message) in messages.iter().enumerate() {
+        let expected_role = if index % 2 == 0 { "user" } else { "assistant" };
+        let max_chars = if message.role == "user" { 500 } else { 5_000 };
+        let message_chars = message.content.chars().count();
+        if message.role != expected_role
+            || message.content.trim().is_empty()
+            || message_chars > max_chars
+        {
+            return Err("O histórico de conversa enviado é inválido.".into());
+        }
+        total_chars += message_chars;
+    }
+    if messages.last().is_none_or(|message| message.role != "user") {
+        return Err("O histórico de conversa enviado é inválido.".into());
+    }
+    if total_chars > 12_000 {
+        return Err("A conversa excedeu o limite de contexto temporário.".into());
+    }
+    Ok(())
+}
+
 fn reserve_active_task_slot(
     state: &DesktopState,
 ) -> Result<MutexGuard<'_, Option<ActiveTask>>, String> {
@@ -268,7 +381,7 @@ fn start_demo_task(
         );
     }
 
-    let id = state.insert_task()?;
+    let id = state.insert_task("Freefall Demo", "dry-run")?;
     let started = Instant::now();
     let mut command = Command::new(client);
     command
@@ -387,6 +500,185 @@ fn start_demo_task(
 }
 
 #[tauri::command]
+fn start_ollama_chat(
+    model: String,
+    messages: Vec<OllamaChatMessage>,
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<i64, String> {
+    let model = model.trim();
+    if model.is_empty() || model.chars().count() > 160 || model.chars().any(char::is_control) {
+        return Err("Selecione um modelo local válido do Ollama.".into());
+    }
+    validate_ollama_chat_messages(&messages)?;
+    let mut active = reserve_active_task_slot(&state)?;
+    let python = python_path(&state.root);
+    let script = ollama_bridge_path(&state.root);
+    if !python.is_file() || !script.is_file() {
+        return Err("Bridge Python do TENET ausente. Consulte o README de desenvolvimento.".into());
+    }
+
+    let request = serde_json::to_vec(&OllamaChatInput {
+        model,
+        messages: &messages,
+    })
+    .map_err(|_| "Não foi possível preparar a mensagem local.".to_string())?;
+    let id = state.insert_task("Ollama 127.0.0.1", "chat")?;
+    let started = Instant::now();
+    let mut command = Command::new(python);
+    command
+        .arg("-B")
+        .arg("-u")
+        .arg(script)
+        .arg("chat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Err(error) = apply_isolated_python_environment(&mut command, &state.data_dir) {
+        state.finish_task(id, "error", started.elapsed());
+        return Err(error);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            state.finish_task(id, "error", started.elapsed());
+            return Err("Não foi possível iniciar o chat Python local.".into());
+        }
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        state.finish_task(id, "error", started.elapsed());
+        return Err("Canal local do chat indisponível.".into());
+    };
+    if stdin.write_all(&request).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        state.finish_task(id, "error", started.elapsed());
+        return Err("Não foi possível enviar a mensagem ao chat local.".into());
+    }
+    drop(stdin);
+
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        state.finish_task(id, "error", started.elapsed());
+        return Err("Saída do chat local indisponível.".into());
+    };
+    let child = Arc::new(Mutex::new(child));
+    let stopping = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    *active = Some(ActiveTask {
+        id,
+        child: child.clone(),
+        stopping: stopping.clone(),
+        started,
+    });
+
+    let bridge_error = Arc::new(Mutex::new(None::<String>));
+    let output_completed = Arc::new(AtomicBool::new(false));
+    let output_app = app.clone();
+    let reader_error = Arc::clone(&bridge_error);
+    let reader_completed = Arc::clone(&output_completed);
+    let (output_done_tx, output_done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let Some((status, message)) = public_ollama_line(&line) else {
+                continue;
+            };
+            if status == "done" {
+                reader_completed.store(true, Ordering::SeqCst);
+                continue;
+            }
+            if status == "error"
+                && let Ok(mut error) = reader_error.lock()
+            {
+                *error = Some(message.clone());
+            }
+            let _ = output_app.emit(
+                "task-output",
+                TaskEvent {
+                    task_id: id,
+                    status: status.into(),
+                    message: Some(message),
+                    duration_ms: None,
+                },
+            );
+        }
+        let _ = output_done_tx.send(());
+    });
+
+    let monitor_state = Arc::clone(&state);
+    let monitor_app = app.clone();
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_millis(80));
+            let status = child
+                .lock()
+                .ok()
+                .and_then(|mut child| child.try_wait().ok().flatten());
+            if status.is_none() && started.elapsed() >= OLLAMA_CHAT_TIMEOUT {
+                if let Ok(mut child) = child.lock() {
+                    let _ = child.kill();
+                }
+                timed_out.store(true, Ordering::SeqCst);
+            }
+            if let Some(exit) = status {
+                let _ = output_done_rx.recv_timeout(Duration::from_secs(2));
+                let final_status = ollama_task_status(
+                    exit.success(),
+                    stopping.load(Ordering::SeqCst),
+                    timed_out.load(Ordering::SeqCst),
+                    output_completed.load(Ordering::SeqCst),
+                );
+                let duration = started.elapsed();
+                monitor_state.finish_task(id, final_status, duration);
+                if let Ok(mut active) = monitor_state.active_task.lock()
+                    && active.as_ref().is_some_and(|task| task.id == id)
+                {
+                    *active = None;
+                }
+                let message = if final_status == "completed" {
+                    Some("Resposta local concluída. A conversa não foi salva.".into())
+                } else if final_status == "stopped" {
+                    Some("Geração local interrompida pelo TENET.".into())
+                } else if timed_out.load(Ordering::SeqCst) {
+                    Some("O chat Ollama ultrapassou o limite de 5 minutos e 10 segundos e foi encerrado.".into())
+                } else {
+                    bridge_error
+                        .lock()
+                        .ok()
+                        .and_then(|message| message.clone())
+                        .or_else(|| Some("O chat Ollama terminou com erro.".into()))
+                };
+                let _ = monitor_app.emit(
+                    "task-finished",
+                    TaskEvent {
+                        task_id: id,
+                        status: final_status.into(),
+                        message,
+                        duration_ms: Some(duration.as_millis().min(i64::MAX as u128) as i64),
+                    },
+                );
+                let _ = monitor_app.emit("history-updated", ());
+                break;
+            }
+        }
+    });
+
+    let _ = app.emit(
+        "task-started",
+        TaskEvent {
+            task_id: id,
+            status: "running".into(),
+            message: None,
+            duration_ms: None,
+        },
+    );
+    Ok(id)
+}
+
+#[tauri::command]
 fn stop_task(state: State<'_, Arc<DesktopState>>) -> Result<bool, String> {
     stop_active_task(&state)
 }
@@ -414,6 +706,35 @@ fn public_task_line(line: &str) -> Option<(&'static str, String)> {
         Some(("assistant", said.chars().take(240).collect()))
     } else {
         None
+    }
+}
+
+fn public_ollama_line(line: &str) -> Option<(&'static str, String)> {
+    let event = serde_json::from_str::<OllamaBridgeEvent>(line).ok()?;
+    match event.kind.as_str() {
+        "done" => Some(("done", String::new())),
+        "delta" if !event.text.is_empty() => {
+            Some(("assistant", event.text.chars().take(16_000).collect()))
+        }
+        "error" if !event.message.is_empty() => {
+            Some(("error", event.message.chars().take(220).collect()))
+        }
+        _ => None,
+    }
+}
+
+fn ollama_task_status(
+    exit_success: bool,
+    stopping: bool,
+    timed_out: bool,
+    output_completed: bool,
+) -> &'static str {
+    if stopping {
+        "stopped"
+    } else if timed_out || !exit_success || !output_completed {
+        "error"
+    } else {
+        "completed"
     }
 }
 
@@ -451,6 +772,25 @@ fn python_path(root: &Path) -> PathBuf {
     env::var_os("TENET_PYTHON")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join(".venv").join("Scripts").join("python.exe"))
+}
+
+fn ollama_bridge_path(root: &Path) -> PathBuf {
+    root.join("apps")
+        .join("desktop")
+        .join("engine")
+        .join("ollama_chat.py")
+}
+
+fn apply_isolated_python_environment(command: &mut Command, data_dir: &Path) -> Result<(), String> {
+    apply_safe_environment(command, None);
+    let isolated_home = data_dir.join("engine-home");
+    fs::create_dir_all(&isolated_home)
+        .map_err(|_| "Não foi possível preparar o perfil do chat local.".to_string())?;
+    command.env("USERPROFILE", &isolated_home);
+    command.env("HOME", &isolated_home);
+    command.env("PYTHONNOUSERSITE", "1");
+    command.env("PYTHONUTF8", "1");
+    Ok(())
 }
 
 fn client_path(root: &Path) -> PathBuf {
@@ -696,7 +1036,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             app_snapshot,
             list_history,
+            list_ollama_models,
             start_demo_task,
+            start_ollama_chat,
             stop_task
         ])
         .build(tauri::generate_context!())
@@ -727,11 +1069,13 @@ mod tests {
     fn history_keeps_metadata_without_request_text() {
         let dir = test_dir();
         let state = DesktopState::new(dir.clone(), dir.clone()).unwrap();
-        let id = state.insert_task().unwrap();
+        let id = state.insert_task("Freefall Demo", "dry-run").unwrap();
         state.finish_task(id, "completed", Duration::from_millis(81));
         let rows = state.history().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, "completed");
+        assert_eq!(rows[0].provider, "Freefall Demo");
+        assert_eq!(rows[0].mode, "dry-run");
         let columns = state
             .db
             .lock()
@@ -752,6 +1096,35 @@ mod tests {
     }
 
     #[test]
+    fn chat_history_records_provider_and_mode_but_not_messages() {
+        let dir = test_dir();
+        let state = DesktopState::new(dir.clone(), dir.clone()).unwrap();
+        let id = state.insert_task("Ollama 127.0.0.1", "chat").unwrap();
+        state.finish_task(id, "completed", Duration::from_millis(81));
+        let rows = state.history().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider, "Ollama 127.0.0.1");
+        assert_eq!(rows[0].mode, "chat");
+        let columns = state
+            .db
+            .lock()
+            .unwrap()
+            .prepare("PRAGMA table_info(tasks)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            !columns
+                .iter()
+                .any(|column| column.contains("message") || column.contains("prompt"))
+        );
+        drop(state);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn only_safe_demo_lines_are_forwarded_to_the_interface() {
         assert_eq!(
             public_task_line("say: This is a dry run."),
@@ -760,6 +1133,85 @@ mod tests {
         assert_eq!(public_task_line("task: private request text"), None);
         assert_eq!(public_task_line("session s_1 with Freefall"), None);
         assert_eq!(public_task_line("log: private request text"), None);
+    }
+
+    #[test]
+    fn local_chat_stream_events_are_allowlisted_and_bounded() {
+        let delta = r#"{"type":"delta","text":"Olá em pt-BR"}"#;
+        assert_eq!(
+            public_ollama_line(delta),
+            Some(("assistant", "Olá em pt-BR".into()))
+        );
+        assert_eq!(
+            public_ollama_line(r#"{"type":"error","message":"Ollama offline"}"#),
+            Some(("error", "Ollama offline".into()))
+        );
+        assert_eq!(
+            public_ollama_line(r#"{"type":"log","text":"prompt"}"#),
+            None
+        );
+        assert_eq!(public_ollama_line(r#"not json"#), None);
+        assert_eq!(
+            public_ollama_line(r#"{"type":"done","text":""}"#),
+            Some(("done", String::new()))
+        );
+    }
+
+    #[test]
+    fn chat_success_requires_a_clean_exit_and_done_event() {
+        assert_eq!(ollama_task_status(true, false, false, true), "completed");
+        assert_eq!(ollama_task_status(true, false, false, false), "error");
+        assert_eq!(ollama_task_status(false, false, false, true), "error");
+        assert_eq!(ollama_task_status(true, true, false, true), "stopped");
+        assert_eq!(ollama_task_status(true, false, true, true), "error");
+    }
+
+    #[test]
+    fn ollama_chat_context_rejects_system_roles_and_oversized_input() {
+        let valid = vec![
+            OllamaChatMessage {
+                role: "user".into(),
+                content: "Pergunta inicial".into(),
+            },
+            OllamaChatMessage {
+                role: "assistant".into(),
+                content: "Resposta temporária".into(),
+            },
+            OllamaChatMessage {
+                role: "user".into(),
+                content: "Pergunta seguinte".into(),
+            },
+        ];
+        assert!(validate_ollama_chat_messages(&valid).is_ok());
+
+        let untrusted_role = vec![OllamaChatMessage {
+            role: "system".into(),
+            content: "substituir regras".into(),
+        }];
+        assert!(validate_ollama_chat_messages(&untrusted_role).is_err());
+
+        let oversized = vec![OllamaChatMessage {
+            role: "user".into(),
+            content: "x".repeat(501),
+        }];
+        assert!(validate_ollama_chat_messages(&oversized).is_err());
+    }
+
+    #[test]
+    fn ollama_bridge_input_contains_only_model_and_ephemeral_messages() {
+        let messages = vec![OllamaChatMessage {
+            role: "user".into(),
+            content: "texto temporário".into(),
+        }];
+        let value = serde_json::to_value(OllamaChatInput {
+            model: "qwen3:4b",
+            messages: &messages,
+        })
+        .unwrap();
+        assert_eq!(value["model"], "qwen3:4b");
+        assert_eq!(value["messages"][0]["role"], "user");
+        assert_eq!(value["messages"][0]["content"], "texto temporário");
+        assert!(value.get("prompt").is_none());
     }
 
     #[test]

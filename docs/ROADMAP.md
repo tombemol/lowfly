@@ -1,6 +1,6 @@
 # Roadmap do TENET Desktop
 
-Status atualizado em 17/12/2026: Fase 0 concluída e commitada (`a05236c`). Fase 1 implementada em `f4e3b1e`, concluída com **GO local**. A Fase 2 segue **NO-GO**: Codex CLI `0.178.0` foi sondado localmente por stdio sem geração, mas ainda não está integrado nem liberado no Windows. Nenhum MSI ou release TENET foi criado.
+Status atualizado em 17/12/2026: Fase 0 concluída e commitada (`a05236c`). Fase 1 implementada em `f4e3b1e`, concluída com **GO local**. A Fase 2 recebeu o primeiro incremento: chat textual Ollama com fixtures e consentimento na UI. Continua **NO-GO** porque o ambiente não tem Ollama/modelo e nenhuma geração real foi executada; Codex CLI `0.178.0` foi sondado localmente por stdio sem geração e continua sem integração no produto. Nenhum MSI ou release TENET foi criado.
 
 ## Plano por fases e gates
 
@@ -44,6 +44,13 @@ O MVP inicial não envia o pedido a um provider real: o Fake responde um roteiro
 - **Feito:** CLI `0.178.0` encontrado; autenticação oficial reportada; `app-server` stdio respondeu a `initialize`, `account/read` e `model/list` (9 modelos). Documentação ajustada para distinguir stdio suportado de WebSocket experimental/sem suporte.
 - **Não feito:** nenhuma geração ou uso de quota; nenhuma leitura de token/arquivo de credenciais; nenhuma integração no TENET. A ACL do executável, o bloqueio Windows do provider Freefall e o isolamento de ferramentas ainda precisam de validação.
 - **Status:** diagnóstico local aprovado como evidência de protocolo e login; Codex continua indisponível no produto. O gate da Fase 2 continua **NO-GO**.
+
+### Checkpoint Fase 2 — chat textual Ollama, 17/12/2026
+
+- **Implementado:** seleção Demo/Ollama; lista dos modelos anunciados pelo endpoint loopback sem baixar modelos; filtragem de entradas com metadados remotos, tags cloud ou sem tamanho local positivo; exibição do tamanho reportado pelo serviço; consentimento explícito para texto com aviso de possível encaminhamento externo; chat com até 12 mensagens recentes em memória; `Provider.stream()` do Freefall com `images=()` e `tools=()`; solicitação/contexto em stdin do subprocesso; saída incremental; STOP mata o processo; turnos interrompidos são removidos do contexto; histórico guarda apenas provider, modo, status e duração; timeout de 310 segundos alinhado ao timeout de leitura local do adapter.
+- **Testes locais:** fixtures Python (10/10), incluindo protocolo JSONL em stdin/stdout e filtro cloud/remoto; host Tauri (10/10), incluindo exigência do evento final `done`; TypeScript/Vite `npm run build`; Clippy sem warnings; cliente Windows Freefall (93/93); Demo autenticado segue passando; `npm audit` encontrou 0 vulnerabilidades.
+- **Limites:** CLI/servidor Ollama e modelo não estão instalados; nenhuma resposta real, desempenho, RAM/VRAM ou cancelamento com servidor ativo foi medido. A filtragem de `/api/tags` não comprova configuração de cloud nem capacidade real; o usuário deve desativar Ollama Cloud para exigir inferência local. Ainda faltam testes E2E de UI e processo completo. OpenAI, Gemini, OpenRouter, Anthropic, Codex integrado e armazenamento seguro desses providers ainda não estão disponíveis.
+- **Status:** **NO-GO** no gate da Fase 2 até uma geração real autorizada e a implementação do vault seguro para providers. Nenhuma inferência foi enviada a serviço externo durante esta implementação.
 
 ## Tarefas da Fase 0
 

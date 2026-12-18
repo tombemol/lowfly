@@ -97,7 +97,10 @@ jobs:
         run: cargo audit --file vendor/freefall/clients/Cargo.lock
 
       - name: Check Python integration script
-        run: python -m py_compile scripts/ci/test-demo.py
+        run: python -m py_compile scripts/ci/test-demo.py apps/desktop/engine/ollama_chat.py apps/desktop/engine/test_ollama_chat.py
+
+      - name: Test local Ollama chat bridge with HTTP fixtures
+        run: .\.venv\Scripts\python.exe -m unittest discover -s apps/desktop/engine -p 'test_*.py' -v
 
       - name: Build pinned Windows client
         run: cargo build --manifest-path vendor/freefall/clients/Cargo.toml --locked -p freefall-windows --bin freefall-windows

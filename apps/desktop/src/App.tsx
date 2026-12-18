@@ -25,7 +25,11 @@ type TaskEvent = {
   message: string | null;
   durationMs: number | null;
 };
-type FeedItem = { id: string; tone: "system" | "assistant" | "success" | "warning"; text: string };
+type ProviderChoice = "demo" | "ollama";
+type OllamaModel = { name: string; sizeBytes: number | null };
+type OllamaMessage = { role: "user" | "assistant"; content: string };
+type OllamaStatus = "idle" | "loading" | "ready" | "unavailable";
+type FeedItem = { id: string; tone: "user" | "system" | "assistant" | "success" | "warning"; text: string };
 
 const initialEngine: EngineInfo = {
   status: "starting",
@@ -98,12 +102,42 @@ export default function App() {
   const [engine, setEngine] = useState(initialEngine);
   const [history, setHistory] = useState<HistoryTask[]>([]);
   const [request, setRequest] = useState("");
+  const [providerChoice, setProviderChoice] = useState<ProviderChoice>("demo");
+  const [ollamaModels, setOllamaModels] = useState<OllamaModel[]>([]);
+  const [ollamaModel, setOllamaModel] = useState("");
+  const [ollamaContext, setOllamaContext] = useState<OllamaMessage[]>([]);
+  const [ollamaStatus, setOllamaStatus] = useState<OllamaStatus>("idle");
+  const [ollamaMessage, setOllamaMessage] = useState("");
+  const [ollamaConsent, setOllamaConsent] = useState(false);
   const [taskStatus, setTaskStatus] = useState<TaskStatus | null>(null);
   const [activeTaskId, setActiveTaskId] = useState<number | null>(null);
   const [feed, setFeed] = useState<FeedItem[]>([]);
   const [view, setView] = useState<"overview" | "history">("overview");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const refreshOllamaModels = useCallback(async () => {
+    setOllamaStatus("loading");
+    setOllamaMessage("");
+    setOllamaConsent(false);
+    setOllamaContext([]);
+    try {
+      const models = await invoke<OllamaModel[]>("list_ollama_models");
+      setOllamaModels(models);
+      setOllamaModel((current) => models.some((model) => model.name === current) ? current : models[0]?.name ?? "");
+      setOllamaStatus("ready");
+      setOllamaMessage(models.length ? `${models.length} modelo(s) reportado(s) com pesos locais.` : "Nenhum modelo verificável com pesos locais. Modelos remotos ou sem tamanho local são omitidos.");
+    } catch (reason) {
+      setOllamaModels([]);
+      setOllamaModel("");
+      setOllamaStatus("unavailable");
+      setOllamaMessage(String(reason));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (providerChoice === "ollama" && ollamaStatus === "idle") void refreshOllamaModels();
+  }, [providerChoice, ollamaStatus, refreshOllamaModels]);
 
   const refresh = useCallback(async () => {
     try {
@@ -129,6 +163,30 @@ export default function App() {
           const item = event.payload;
           const message = item.message;
           if (!message) return;
+          if (item.status === "error") {
+            setError(message);
+            return;
+          }
+          if (item.status === "assistant") {
+            setOllamaContext((current) => {
+              const last = current.at(-1);
+              if (last?.role === "assistant") {
+                return [...current.slice(0, -1), { ...last, content: `${last.content}${message}`.slice(0, 5_000) }];
+              }
+              return [...current, { role: "assistant", content: message.slice(0, 5_000) }];
+            });
+            setFeed((current) => {
+              const id = `reply-${item.taskId}`;
+              const existing = current.find((entry) => entry.id === id);
+              if (existing) {
+                return current.map((entry) => entry.id === id
+                  ? { ...entry, text: `${entry.text}${message}`.slice(0, 16_000) }
+                  : entry);
+              }
+              return [...current.slice(-7), { id, tone: "assistant", text: message.slice(0, 16_000) }];
+            });
+            return;
+          }
           setFeed((current) => [...current.slice(-7), {
             id: `${item.taskId}-${Date.now()}`,
             tone: item.status === "assistant" ? "assistant" : "system",
@@ -142,10 +200,16 @@ export default function App() {
           setActiveTaskId(null);
           setBusy(false);
           if (item.status === "completed") {
-            setFeed((current) => [...current.slice(-7), { id: `done-${item.taskId}`, tone: "success", text: "Simulação concluída. Nenhuma entrada foi enviada." }]);
+            setFeed((current) => [...current.slice(-7), {
+              id: `done-${item.taskId}`,
+              tone: "success",
+              text: providerChoice === "ollama" ? "Resposta recebida do Ollama. A conversa não foi salva." : "Simulação concluída. Nenhuma entrada foi enviada.",
+            }]);
           } else if (item.status === "stopped") {
-            setFeed((current) => [...current.slice(-7), { id: `stop-${item.taskId}`, tone: "warning", text: "Tarefa interrompida pelo TENET." }]);
+            setOllamaContext(discardPendingOllamaTurn);
+            setFeed((current) => [...current.slice(-7), { id: `stop-${item.taskId}`, tone: "warning", text: providerChoice === "ollama" ? "Geração Ollama interrompida pelo TENET." : "Tarefa interrompida pelo TENET." }]);
           } else if (item.message) {
+            setOllamaContext(discardPendingOllamaTurn);
             setError(item.message);
           }
           void refresh();
@@ -163,23 +227,36 @@ export default function App() {
       disposed = true;
       unlisteners.forEach((unlisten) => unlisten());
     };
-  }, [refresh]);
+  }, [providerChoice, refresh]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!request.trim() || busy) return;
+    const submittedText = request.trim();
+    const chatMessages = providerChoice === "ollama" ? buildOllamaContext(ollamaContext, submittedText) : [];
     setBusy(true);
     setError(null);
     setTaskStatus("running");
-    setFeed((current) => [...current.slice(-7), { id: `plan-${Date.now()}`, tone: "system", text: "Pedido enviado ao motor local. Preparando roteiro Demo…" }]);
+    setFeed((current) => [...current.slice(-7), { id: `user-${Date.now()}`, tone: "user", text: submittedText }]);
+    if (providerChoice === "ollama") {
+      setOllamaContext([...chatMessages, { role: "assistant", content: "" }]);
+    }
+    setFeed((current) => [...current.slice(-7), {
+      id: `plan-${Date.now()}`,
+      tone: "system",
+      text: providerChoice === "ollama" ? `Enviando somente texto a ${ollamaModel} via servidor Ollama…` : "Pedido enviado ao motor local. Preparando roteiro Demo…",
+    }]);
     try {
-      const id = await invoke<number>("start_demo_task", { prompt: request });
+      const id = providerChoice === "ollama"
+        ? await invoke<number>("start_ollama_chat", { model: ollamaModel, messages: chatMessages })
+        : await invoke<number>("start_demo_task", { prompt: submittedText });
       setActiveTaskId(id);
       setRequest("");
       void refresh();
     } catch (reason) {
       setBusy(false);
       setTaskStatus("error");
+      if (providerChoice === "ollama") setOllamaContext(discardPendingOllamaTurn);
       setError(String(reason));
     }
   }
@@ -193,7 +270,15 @@ export default function App() {
   }
 
   const engineReady = engine.status === "ready";
-  const statusText = taskStatus === "running" ? "Executando simulação" : taskStatus === "completed" ? "Tarefa concluída" : taskStatus === "stopped" ? "Interrompido" : taskStatus === "error" ? "Ação necessária" : "Pronto para ajudar";
+  const canSubmit = providerChoice === "demo"
+    ? engineReady
+    : ollamaStatus === "ready" && ollamaModels.length > 0 && Boolean(ollamaModel) && ollamaConsent;
+  const selectedModelSize = ollamaModels.find((model) => model.name === ollamaModel)?.sizeBytes ?? null;
+  const statusText = taskStatus === "running"
+    ? providerChoice === "ollama" ? "Conversando com Ollama" : "Executando simulação"
+    : taskStatus === "completed"
+      ? providerChoice === "ollama" ? "Resposta recebida" : "Tarefa concluída"
+      : taskStatus === "stopped" ? "Interrompido" : taskStatus === "error" ? "Ação necessária" : "Pronto para ajudar";
 
   return (
     <div className="app-shell">
@@ -228,7 +313,7 @@ export default function App() {
         <header className="topbar">
           <div className="breadcrumb"><span>Workspace</span><Icon name="chevron" size={13} /><strong>{view === "overview" ? "Visão geral" : "Atividade"}</strong></div>
           <div className="topbar-right">
-            <div className="mode-chip"><span className="mode-indicator" />MODO DEMO <span className="chip-divider" /> DRY-RUN</div>
+            <div className="mode-chip"><span className="mode-indicator" />{providerChoice === "ollama" ? "CHAT LOCAL" : "MODO DEMO"}<span className="chip-divider" />{providerChoice === "ollama" ? "OLLAMA" : "DRY-RUN"}</div>
             <button className="avatar-small" aria-label="Perfil local">T</button>
           </div>
         </header>
@@ -264,9 +349,41 @@ export default function App() {
                 <div className="compose-card">
                   <div className="card-heading">
                     <div><span className="section-kicker">01 / INICIAR</span><h2>O que vamos fazer?</h2></div>
-                    <span className="local-tag"><Icon name="lock" size={13} /> LOCAL</span>
+                    <span className="local-tag"><Icon name="lock" size={13} />{providerChoice === "ollama" ? "TEXTO VIA OLLAMA" : "LOCAL"}</span>
                   </div>
-                  <p className="compose-description">Descreva uma tarefa. O Demo usa um roteiro fixo para demonstrar o planejamento e a simulação.</p>
+                  <p className="compose-description">{providerChoice === "ollama" ? "Converse com um modelo que o Ollama reporta como instalado. Neste modo, o TENET não captura a tela nem executa comandos." : "Descreva uma tarefa. O Demo usa um roteiro fixo para demonstrar o planejamento e a simulação."}</p>
+                  <div className="provider-controls">
+                    <label>PROVEDOR
+                      <select value={providerChoice} onChange={(event) => {
+                        const selected = event.target.value as ProviderChoice;
+                        setProviderChoice(selected);
+                        setOllamaConsent(false);
+                        setOllamaContext([]);
+                        setError(null);
+                      }} disabled={busy}>
+                        <option value="demo">Demo · roteiro offline</option>
+                        <option value="ollama">Ollama · servidor 127.0.0.1</option>
+                      </select>
+                    </label>
+                    {providerChoice === "ollama" && <>
+                      <label>MODELO INSTALADO
+                        <select value={ollamaModel} onChange={(event) => {
+                          setOllamaModel(event.target.value);
+                          setOllamaConsent(false);
+                          setOllamaContext([]);
+                        }} disabled={busy || ollamaStatus !== "ready" || ollamaModels.length === 0}>
+                          {ollamaModels.length === 0 && <option value="">Nenhum modelo verificável disponível</option>}
+                          {ollamaModels.map((model) => <option value={model.name} key={model.name}>{model.name}{model.sizeBytes ? ` · ${formatBytes(model.sizeBytes)}` : ""}</option>)}
+                        </select>
+                      </label>
+                      <button className="refresh-models" type="button" onClick={() => void refreshOllamaModels()} disabled={busy || ollamaStatus === "loading"} aria-label="Atualizar modelos Ollama">{ollamaStatus === "loading" ? "Consultando…" : "Atualizar"}</button>
+                    </>}
+                  </div>
+                  {providerChoice === "ollama" && <>
+                    <div className={`provider-status ${ollamaStatus === "unavailable" ? "is-error" : ""}`} role="status">{ollamaStatus === "idle" ? "Ollama ainda não foi consultado." : ollamaStatus === "loading" ? "Consultando 127.0.0.1:11434…" : ollamaMessage}</div>
+                    <div className="provider-status">A lista omite modelos identificados como remotos ou sem pesos locais reportados. O TENET não verifica se o servidor encaminha pedidos à nuvem. Desative Ollama Cloud nas configurações do servidor para exigir inferência local.</div>
+                    <label className="ollama-consent"><input type="checkbox" checked={ollamaConsent} onChange={(event) => setOllamaConsent(event.target.checked)} disabled={busy || ollamaStatus !== "ready" || ollamaModels.length === 0} /><span>Autorizo enviar texto e até 12 mensagens recentes ao servidor Ollama em 127.0.0.1 e entendo que ele pode encaminhar o pedido a um serviço externo se a configuração permitir.</span></label>
+                  </>}
                   <form onSubmit={submit} className="prompt-form">
                     <label className="sr-only" htmlFor="request">Sua solicitação</label>
                     <textarea
@@ -274,22 +391,22 @@ export default function App() {
                       value={request}
                       onChange={(event) => setRequest(event.target.value)}
                       maxLength={500}
-                      placeholder="Ex.: mostre como o TENET simularia uma tarefa…"
-                      disabled={!engineReady || busy}
+                      placeholder={providerChoice === "ollama" ? "Pergunte algo ao Ollama…" : "Ex.: mostre como o TENET simularia uma tarefa…"}
+                      disabled={!canSubmit || busy}
                     />
                     <div className="composer-footer">
                       <span>{request.length}/500 <span className="composer-separator">·</span> não é salvo no histórico</span>
-                      <button className="send-button" type="submit" disabled={!engineReady || busy || !request.trim()}>
-                        <span>{busy ? "Preparando" : "Simular tarefa"}</span><Icon name="send" size={15} />
+                      <button className="send-button" type="submit" disabled={!canSubmit || busy || !request.trim()}>
+                        <span>{busy ? "Processando" : providerChoice === "ollama" ? "Enviar mensagem" : "Simular tarefa"}</span><Icon name="send" size={15} />
                       </button>
                     </div>
                   </form>
-                  <div className="compose-note"><Icon name="shield" size={14} /><span>Sem captura de tela, microfone ou comandos reais nesta demonstração.</span></div>
+                  <div className="compose-note"><Icon name="shield" size={14} /><span>{providerChoice === "ollama" ? "Só texto segue ao Ollama. Imagens, microfone e ferramentas ficam desligados; conversas permanecem apenas na memória desta janela." : "Sem captura de tela, microfone ou comandos reais nesta demonstração."}</span></div>
                 </div>
               </section>
 
               <section className="status-grid" aria-label="Estado do assistente">
-                <StatusCard icon="spark" label="PROVEDOR DE IA" value="Freefall Demo" meta="Roteiro local · sem chave" accent="violet" />
+                <StatusCard icon="spark" label="PROVEDOR DE IA" value={providerChoice === "ollama" ? ollamaModel || "Ollama" : "Freefall Demo"} meta={providerChoice === "ollama" ? "Texto · endpoint 127.0.0.1" : "Roteiro local · sem chave"} accent="violet" />
                 <StatusCard icon="overview" label="MOTOR DE AUTOMAÇÃO" value={engineReady ? "Conectado" : engine.status === "error" ? "Desconectado" : "Iniciando"} meta="Cliente fake · sessão autenticada" accent="cyan" />
                 <StatusCard icon="eye" label="CAPTURA DE TELA" value="Desativada" meta="Nenhuma imagem compartilhada" accent="muted" />
                 <StatusCard icon="mic" label="MICROFONE" value="Desativado" meta="Push-to-talk será adicionado depois" accent="muted" />
@@ -297,19 +414,25 @@ export default function App() {
 
               <section className="lower-grid">
                 <div className="panel plan-panel">
-                  <div className="panel-heading"><div><span className="section-kicker">ROTEIRO FREEFALL</span><h2>O que será simulado</h2></div><span className="dry-badge">SEM EFEITOS REAIS</span></div>
-                  <div className="plan-list">
+                  {providerChoice === "demo" ? <>
+                    <div className="panel-heading"><div><span className="section-kicker">ROTEIRO FREEFALL</span><h2>O que será simulado</h2></div><span className="dry-badge">SEM EFEITOS REAIS</span></div>
+                    <div className="plan-list">
                     {plannedSteps.map((step) => <div className="plan-step" key={step.index}>
                       <span className="step-index">{step.index}</span><div className="step-icon"><Icon name={step.icon} size={16} /></div>
                       <div className="step-copy"><strong>{step.title}</strong><span>{step.detail}</span></div><span className="step-state">{taskStatus === "completed" ? <Icon name="check" size={15} /> : <span />}</span>
                     </div>)}
                   </div>
-                  <div className="plan-footer"><span className="plan-lock"><Icon name="lock" size={13} /> DRY-RUN PADRÃO</span><span>Etapas fixas do provedor Demo</span></div>
+                    <div className="plan-footer"><span className="plan-lock"><Icon name="lock" size={13} /> DRY-RUN PADRÃO</span><span>Etapas fixas do provedor Demo</span></div>
+                  </> : <>
+                    <div className="panel-heading"><div><span className="section-kicker">CHAT OLLAMA</span><h2>Conversa somente textual</h2></div><span className="dry-badge">SEM AUTOMAÇÃO</span></div>
+                    <div className="local-chat-summary"><div><strong>{ollamaModel || "Nenhum modelo selecionado"}</strong><span>{selectedModelSize ? `Pesos locais reportados · ${formatBytes(selectedModelSize)}` : "O modelo precisa aparecer na lista do Ollama."}</span></div><div><Icon name="lock" size={17} /><span>images=[]<br />tools=[]</span></div></div>
+                    <div className="plan-footer"><span className="plan-lock"><Icon name="shield" size={13} /> SEM CAPTURA</span><span>A resposta fica apenas nesta janela</span></div>
+                  </>}
                 </div>
 
                 <div className="panel activity-panel">
                   <div className="panel-heading"><div><span className="section-kicker">SESSÃO ATUAL</span><h2>Atividade recente</h2></div><button className="text-action" onClick={() => setView("history")}>Ver tudo <Icon name="arrow" size={14} /></button></div>
-                  {feed.length > 0 ? <div className="feed-list" aria-live="polite">{feed.slice(-4).map((item) => <div className={`feed-item tone-${item.tone}`} key={item.id}><span className="feed-mark">{item.tone === "assistant" ? <BrandMark /> : item.tone === "success" ? <Icon name="check" size={13} /> : <span />}</span><span>{item.text}</span></div>)}</div> : <div className="empty-feed"><div className="empty-orbit"><Icon name="clock" size={17} /></div><strong>A conversa começa com você</strong><span>Quando iniciar uma simulação, os eventos aparecem aqui.</span></div>}
+                  {feed.length > 0 ? <div className="feed-list" aria-live="polite">{feed.slice(-4).map((item) => <div className={`feed-item tone-${item.tone}`} key={item.id}><span className="feed-mark">{item.tone === "assistant" ? <BrandMark /> : item.tone === "success" ? <Icon name="check" size={13} /> : <span />}</span><span>{item.tone === "user" && <strong className="feed-role">Você · </strong>}{item.text}</span></div>)}</div> : <div className="empty-feed"><div className="empty-orbit"><Icon name="clock" size={17} /></div><strong>A conversa começa com você</strong><span>Quando iniciar uma simulação, os eventos aparecem aqui.</span></div>}
                   {activeTaskId !== null && <button className="stop-button" onClick={() => void stop()}><Icon name="stop" size={16} /> PARAR TAREFA</button>}
                   {error && <div className="inline-error" role="alert">{error}<button onClick={() => setError(null)} aria-label="Fechar aviso">×</button></div>}
                 </div>
@@ -320,7 +443,7 @@ export default function App() {
           ) : (
             <section className="history-view">
               <div className="eyebrow"><span className="eyebrow-line" />REGISTRO LOCAL</div>
-              <div className="history-heading"><div><h1>Atividade<span className="title-period">.</span></h1><p className="welcome-copy">Tarefas simuladas armazenadas como metadados neste dispositivo.</p></div><button className="return-button" onClick={() => setView("overview")}>Voltar ao painel <Icon name="arrow" size={14} /></button></div>
+              <div className="history-heading"><div><h1>Atividade<span className="title-period">.</span></h1><p className="welcome-copy">Tarefas e chats armazenam metadados; mensagens e respostas não são salvas.</p></div><button className="return-button" onClick={() => setView("overview")}>Voltar ao painel <Icon name="arrow" size={14} /></button></div>
               <div className="panel history-table-panel">
                 <div className="history-table-head"><span>SESSÃO</span><span>PROVEDOR / MODO</span><span>STATUS</span><span>DURAÇÃO</span></div>
                 {history.length === 0 ? <div className="history-empty"><div className="empty-orbit"><Icon name="history" size={17} /></div><strong>Nenhuma tarefa registrada</strong><span>O histórico não guarda o texto enviado nem capturas.</span></div> : history.map((item) => <div className="history-row" key={item.id}><div className="history-session"><span className="history-icon"><Icon name="spark" size={15} /></span><div><strong>Sessão #{item.id.toString().padStart(4, "0")}</strong><span>{formatDate(item.startedAt)}</span></div></div><div className="history-provider"><strong>{item.provider}</strong><span>{item.mode.toUpperCase()}</span></div><span className={`history-status status-${item.status}`}>{statusLabel(item.status)}</span><span className="history-duration">{formatDuration(item.durationMs)}</span></div>)}
@@ -336,4 +459,30 @@ export default function App() {
 
 function StatusCard({ icon, label, value, meta, accent }: { icon: string; label: string; value: string; meta: string; accent: string }) {
   return <div className={`status-card accent-${accent}`}><div className="status-card-top"><span>{label}</span><div className="status-icon"><Icon name={icon} size={16} /></div></div><strong className="status-value">{value}</strong><span className="status-meta"><span className="tiny-status-dot" />{meta}</span></div>;
+}
+
+function buildOllamaContext(context: OllamaMessage[], prompt: string): OllamaMessage[] {
+  let previous = context.filter((message) => message.content.trim()).slice(-10);
+  if (previous[0]?.role === "assistant") previous = previous.slice(1);
+  while (previous.at(-1)?.role === "user") previous = previous.slice(0, -1);
+  while (previous.length && previous.reduce((sum, message) => sum + message.content.length, 0) + prompt.length > 11_500) {
+    previous = previous.slice(2);
+  }
+  return [...previous, { role: "user", content: prompt }];
+}
+
+function discardPendingOllamaTurn(context: OllamaMessage[]): OllamaMessage[] {
+  const last = context.at(-1);
+  const previous = context.at(-2);
+  if (last?.role !== "assistant" || previous?.role !== "user") return context;
+  return context.slice(0, -2);
+}
+
+function formatBytes(value: number) {
+  if (!Number.isFinite(value) || value <= 0) return "tamanho indisponível";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let amount = value;
+  let unit = 0;
+  while (amount >= 1024 && unit < units.length - 1) { amount /= 1024; unit += 1; }
+  return `${amount.toFixed(unit < 2 ? 0 : 1)} ${units[unit]}`;
 }
