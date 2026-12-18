@@ -1,6 +1,6 @@
 # Roadmap do TENET Desktop
 
-Status atualizado em 17/12/2026: Fase 0 concluída e commitada (`a05236c`). Fase 1 concluída com **GO local**. Nenhum MSI ou release TENET foi criado.
+Status atualizado em 17/12/2026: Fase 0 concluída e commitada (`a05236c`). Fase 1 implementada em `f4e3b1e`, concluída com **GO local**. Nenhum MSI ou release TENET foi criado.
 
 ## Plano por fases e gates
 
@@ -34,7 +34,7 @@ Status atualizado em 17/12/2026: Fase 0 concluída e commitada (`a05236c`). Fase
 - O banco de teste mostrou os estados `completed` e `stopped`, com duração/provider/mode e sem coluna de prompt/texto. As linhas criadas pelo teste foram removidas após a verificação.
 - Fechar a janela encerrou o processo Python filho; não restou `freefall serve` ou `tenet-desktop.exe` em execução.
 - A revisão encontrou e corrigiu uma corrida em que duas chamadas simultâneas podiam iniciar tarefas Demo; a reserva do slot agora permanece bloqueada até a tarefa ser registrada e há teste Windows para a concorrência.
-- Verificações locais: `npm run build`; `npm audit --audit-level=moderate` (0 vulnerabilidades); `pip-audit` (nenhuma vulnerabilidade conhecida nas distribuições instaladas; o pacote Freefall local não é publicado no PyPI); `cargo audit` (sem advisories de vulnerabilidade; três avisos de crates upstream sem manutenção e sem correção disponível); `cargo build`; `cargo test` do host (5/5); `cargo clippy --all-targets -- -D warnings`; suíte Rust Windows do Freefall (93/93); `scripts/ci/test-demo.py`; validação dos documentos e `git diff --check`.
+- Verificações locais: `npm run build`; `npm audit --audit-level=moderate` (0 vulnerabilidades); `pip-audit` (nenhuma vulnerabilidade conhecida nas distribuições instaladas; o pacote Freefall local não é publicado no PyPI); `cargo audit` (sem advisories de vulnerabilidade; três avisos de crates upstream sem manutenção e sem correção disponível); Gitleaks 8.30.1 (3 commits examinados, sem vazamentos); `cargo build`; `cargo test` do host (5/5); `cargo clippy --all-targets -- -D warnings`; suíte Rust Windows do Freefall (93/93); `scripts/ci/test-demo.py`; validação dos documentos e `git diff --check`.
 - Limites: sem provider real, voz, captura de tela, automação real, bandeja, MSI, assinatura ou execução da CI no GitHub. O repositório ainda não tem remoto configurado. O fluxo manual da UI foi validado localmente; a CI usa E2E protocolar com backends fake. A auditoria Rust marca `zbus_names`, `zvariant` e `zvariant_derive` do lockfile upstream como sem manutenção; não há versão corrigida indicada.
 
 O MVP inicial não envia o pedido a um provider real: o Fake responde um roteiro fixo do Freefall e a interface informa essa limitação. O protocolo passa por loopback e owner proof; a imagem e os comandos ficam em backends fake e no modo dry-run.
