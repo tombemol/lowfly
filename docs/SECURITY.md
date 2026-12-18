@@ -53,7 +53,7 @@ O usuário, pela confirmação da UI TENET ou pelo STOP, é a única autoridade 
 
 - Usar somente executável e protocolo oficial do Codex CLI; autenticação pela instalação/log-in oficiais. Não extrair tokens do ChatGPT, cookies ou dados privados.
 - Antes da integração, verificar ACL do executável e caminhos de busca no Windows e confirmar que app-server não ativa shell, apps, browser, MCP ou outra ferramenta. Provider incapaz de provar esses limites fica indisponível.
-- App-server é documentado como experimental. Se recursos ou protocolo forem incompatíveis, não simular provider.
+- A documentação oficial descreve o transporte stdio JSONL do app-server como suportado e WebSocket como experimental e sem suporte. A sondagem local registrada em `COMPATIBILITY.md` verificou apenas autenticação oficial e métodos de metadados; não houve geração. Antes de oferecer Codex, verificar ACL e caminho do executável no Windows, ferramentas habilitadas e compatibilidade do protocolo. Se não for possível provar os limites, manter o provider indisponível.
 - Antes de transmitir tela, informar a empresa/endpoint, tarefas que receberão imagem/texto/áudio, e manter localmente as opções de provedor visíveis. Endpoint personalizado fora de loopback é serviço remoto e precisa aparecer no consentimento.
 
 ## Riscos conhecidos trazidos pelo upstream

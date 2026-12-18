@@ -55,7 +55,7 @@ flowchart LR
 
 - Registro por capacidades: texto, imagem, streaming, decisão estruturada, ferramentas, STT e TTS. O seletor mostra apenas capacidades detectadas e testadas na instalação atual.
 - Para cada provider, o usuário escolhe o endpoint e modelo; o host testa conectividade e comunica limites de formato, multimodalidade, timeout e uso local/remoto.
-- O Codex será um adapter separado que chama o CLI/app-server oficial. Não ler `auth.json`, cookies ou tokens; usar o mecanismo de login oficial. O provider Freefall atual bloqueia Windows por não possuir checagem nativa de confiança do executável. O app-server está em estágio experimental na documentação oficial, então versão/capacidades serão detectadas e incompatibilidades recusarão inicialização.
+- O Codex será um adapter separado que chama o CLI/app-server oficial. Não ler `auth.json`, cookies ou tokens; usar o mecanismo de login oficial. O provider Freefall atual bloqueia Windows por não possuir checagem nativa de confiança do executável. A documentação oficial oferece stdio JSONL como transporte suportado; WebSocket é experimental e sem suporte. O protocolo e os recursos do app-server ainda exigem detecção de versão/capacidades, validação nativa de ACL no Windows e falha fechada diante de incompatibilidade. Um diagnóstico local de `initialize`, `account/read` e `model/list` está registrado em `COMPATIBILITY.md`; ainda não houve geração ou integração no TENET.
 - Providers locais não baixam modelos automaticamente. Antes de uma instalação de modelo, mostrar tamanho, espaço e requisitos estimados e exigir escolha explícita.
 
 ### Persistência e privacidade

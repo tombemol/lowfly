@@ -1,6 +1,6 @@
 # Roadmap do TENET Desktop
 
-Status atualizado em 17/12/2026: Fase 0 concluída e commitada (`a05236c`). Fase 1 implementada em `f4e3b1e`, concluída com **GO local**. Nenhum MSI ou release TENET foi criado.
+Status atualizado em 17/12/2026: Fase 0 concluída e commitada (`a05236c`). Fase 1 implementada em `f4e3b1e`, concluída com **GO local**. A Fase 2 segue **NO-GO**: Codex CLI `0.178.0` foi sondado localmente por stdio sem geração, mas ainda não está integrado nem liberado no Windows. Nenhum MSI ou release TENET foi criado.
 
 ## Plano por fases e gates
 
@@ -38,6 +38,12 @@ Status atualizado em 17/12/2026: Fase 0 concluída e commitada (`a05236c`). Fase
 - Limites: sem provider real, voz, captura de tela, automação real, bandeja, MSI, assinatura ou execução da CI no GitHub. O repositório ainda não tem remoto configurado. O fluxo manual da UI foi validado localmente; a CI usa E2E protocolar com backends fake. A auditoria Rust marca `zbus_names`, `zvariant` e `zvariant_derive` do lockfile upstream como sem manutenção; não há versão corrigida indicada.
 
 O MVP inicial não envia o pedido a um provider real: o Fake responde um roteiro fixo do Freefall e a interface informa essa limitação. O protocolo passa por loopback e owner proof; a imagem e os comandos ficam em backends fake e no modo dry-run.
+
+### Checkpoint de estudo do Codex — 17/12/2026
+
+- **Feito:** CLI `0.178.0` encontrado; autenticação oficial reportada; `app-server` stdio respondeu a `initialize`, `account/read` e `model/list` (9 modelos). Documentação ajustada para distinguir stdio suportado de WebSocket experimental/sem suporte.
+- **Não feito:** nenhuma geração ou uso de quota; nenhuma leitura de token/arquivo de credenciais; nenhuma integração no TENET. A ACL do executável, o bloqueio Windows do provider Freefall e o isolamento de ferramentas ainda precisam de validação.
+- **Status:** diagnóstico local aprovado como evidência de protocolo e login; Codex continua indisponível no produto. O gate da Fase 2 continua **NO-GO**.
 
 ## Tarefas da Fase 0
 
