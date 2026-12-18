@@ -25,10 +25,11 @@ type TaskEvent = {
   message: string | null;
   durationMs: number | null;
 };
-type ProviderChoice = "demo" | "ollama";
+type ProviderChoice = "demo" | "ollama" | "codex";
 type OllamaModel = { name: string; sizeBytes: number | null };
 type OllamaMessage = { role: "user" | "assistant"; content: string };
-type OllamaStatus = "idle" | "loading" | "ready" | "unavailable";
+type ProviderStatus = "idle" | "loading" | "ready" | "unavailable";
+type CodexCliStatus = { available: boolean; authenticated: boolean; version: string | null; message: string };
 type FeedItem = { id: string; tone: "user" | "system" | "assistant" | "success" | "warning"; text: string };
 
 const initialEngine: EngineInfo = {
@@ -106,9 +107,12 @@ export default function App() {
   const [ollamaModels, setOllamaModels] = useState<OllamaModel[]>([]);
   const [ollamaModel, setOllamaModel] = useState("");
   const [ollamaContext, setOllamaContext] = useState<OllamaMessage[]>([]);
-  const [ollamaStatus, setOllamaStatus] = useState<OllamaStatus>("idle");
+  const [ollamaStatus, setOllamaStatus] = useState<ProviderStatus>("idle");
   const [ollamaMessage, setOllamaMessage] = useState("");
   const [ollamaConsent, setOllamaConsent] = useState(false);
+  const [codexStatus, setCodexStatus] = useState<ProviderStatus>("idle");
+  const [codexMessage, setCodexMessage] = useState("");
+  const [codexVersion, setCodexVersion] = useState("");
   const [taskStatus, setTaskStatus] = useState<TaskStatus | null>(null);
   const [activeTaskId, setActiveTaskId] = useState<number | null>(null);
   const [feed, setFeed] = useState<FeedItem[]>([]);
@@ -135,9 +139,28 @@ export default function App() {
     }
   }, []);
 
+  const refreshCodexStatus = useCallback(async () => {
+    setCodexStatus("loading");
+    setCodexMessage("");
+    setCodexVersion("");
+    try {
+      const status = await invoke<CodexCliStatus>("codex_cli_status");
+      setCodexVersion(status.version ?? "");
+      setCodexStatus(status.available && status.authenticated ? "ready" : "unavailable");
+      setCodexMessage(status.message);
+    } catch (reason) {
+      setCodexStatus("unavailable");
+      setCodexMessage(String(reason));
+    }
+  }, []);
+
   useEffect(() => {
     if (providerChoice === "ollama" && ollamaStatus === "idle") void refreshOllamaModels();
   }, [providerChoice, ollamaStatus, refreshOllamaModels]);
+
+  useEffect(() => {
+    if (providerChoice === "codex" && codexStatus === "idle") void refreshCodexStatus();
+  }, [providerChoice, codexStatus, refreshCodexStatus]);
 
   const refresh = useCallback(async () => {
     try {
@@ -232,6 +255,10 @@ export default function App() {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!request.trim() || busy) return;
+    if (providerChoice === "codex") {
+      setError("O chat Codex está bloqueado até o CLI oferecer isolamento de ferramentas verificável.");
+      return;
+    }
     const submittedText = request.trim();
     const chatMessages = providerChoice === "ollama" ? buildOllamaContext(ollamaContext, submittedText) : [];
     setBusy(true);
@@ -248,7 +275,7 @@ export default function App() {
     }]);
     try {
       const id = providerChoice === "ollama"
-        ? await invoke<number>("start_ollama_chat", { model: ollamaModel, messages: chatMessages })
+        ? await invoke<number>("start_ollama_chat", { model: ollamaModel, messages: chatMessages, consent: ollamaConsent })
         : await invoke<number>("start_demo_task", { prompt: submittedText });
       setActiveTaskId(id);
       setRequest("");
@@ -272,13 +299,17 @@ export default function App() {
   const engineReady = engine.status === "ready";
   const canSubmit = providerChoice === "demo"
     ? engineReady
-    : ollamaStatus === "ready" && ollamaModels.length > 0 && Boolean(ollamaModel) && ollamaConsent;
+    : providerChoice === "ollama"
+      ? ollamaStatus === "ready" && ollamaModels.length > 0 && Boolean(ollamaModel) && ollamaConsent
+      : false;
   const selectedModelSize = ollamaModels.find((model) => model.name === ollamaModel)?.sizeBytes ?? null;
-  const statusText = taskStatus === "running"
-    ? providerChoice === "ollama" ? "Conversando com Ollama" : "Executando simulação"
-    : taskStatus === "completed"
-      ? providerChoice === "ollama" ? "Resposta recebida" : "Tarefa concluída"
-      : taskStatus === "stopped" ? "Interrompido" : taskStatus === "error" ? "Ação necessária" : "Pronto para ajudar";
+  const statusText = providerChoice === "codex"
+    ? codexStatus === "loading" ? "Verificando Codex" : "Diagnóstico do Codex"
+    : taskStatus === "running"
+      ? providerChoice === "ollama" ? "Conversando com Ollama" : "Executando simulação"
+      : taskStatus === "completed"
+        ? providerChoice === "ollama" ? "Resposta recebida" : "Tarefa concluída"
+        : taskStatus === "stopped" ? "Interrompido" : taskStatus === "error" ? "Ação necessária" : "Pronto para ajudar";
 
   return (
     <div className="app-shell">
@@ -313,7 +344,7 @@ export default function App() {
         <header className="topbar">
           <div className="breadcrumb"><span>Workspace</span><Icon name="chevron" size={13} /><strong>{view === "overview" ? "Visão geral" : "Atividade"}</strong></div>
           <div className="topbar-right">
-            <div className="mode-chip"><span className="mode-indicator" />{providerChoice === "ollama" ? "CHAT LOCAL" : "MODO DEMO"}<span className="chip-divider" />{providerChoice === "ollama" ? "OLLAMA" : "DRY-RUN"}</div>
+            <div className="mode-chip"><span className="mode-indicator" />{providerChoice === "demo" ? "MODO DEMO" : providerChoice === "ollama" ? "CHAT LOCAL" : "DIAGNÓSTICO"}<span className="chip-divider" />{providerChoice === "demo" ? "DRY-RUN" : providerChoice === "ollama" ? "OLLAMA" : "CODEX CLI"}</div>
             <button className="avatar-small" aria-label="Perfil local">T</button>
           </div>
         </header>
@@ -349,20 +380,22 @@ export default function App() {
                 <div className="compose-card">
                   <div className="card-heading">
                     <div><span className="section-kicker">01 / INICIAR</span><h2>O que vamos fazer?</h2></div>
-                    <span className="local-tag"><Icon name="lock" size={13} />{providerChoice === "ollama" ? "TEXTO VIA OLLAMA" : "LOCAL"}</span>
+                    <span className="local-tag"><Icon name="lock" size={13} />{providerChoice === "demo" ? "LOCAL" : providerChoice === "ollama" ? "TEXTO VIA OLLAMA" : "CODEX · DIAGNÓSTICO"}</span>
                   </div>
-                  <p className="compose-description">{providerChoice === "ollama" ? "Converse com um modelo que o Ollama reporta como instalado. Neste modo, o TENET não captura a tela nem executa comandos." : "Descreva uma tarefa. O Demo usa um roteiro fixo para demonstrar o planejamento e a simulação."}</p>
+                  <p className="compose-description">{providerChoice === "demo" ? "Descreva uma tarefa. O Demo usa um roteiro fixo para demonstrar o planejamento e a simulação." : providerChoice === "ollama" ? "Converse com um modelo que o Ollama reporta como instalado. Neste modo, o TENET não captura a tela nem executa comandos." : "Verifique a instalação e o login do Codex CLI. O chat permanece indisponível enquanto o isolamento de ferramentas não puder ser comprovado."}</p>
                   <div className="provider-controls">
                     <label>PROVEDOR
                       <select value={providerChoice} onChange={(event) => {
                         const selected = event.target.value as ProviderChoice;
                         setProviderChoice(selected);
+                        if (selected === "codex") setCodexStatus("idle");
                         setOllamaConsent(false);
                         setOllamaContext([]);
                         setError(null);
                       }} disabled={busy}>
                         <option value="demo">Demo · roteiro offline</option>
                         <option value="ollama">Ollama · servidor 127.0.0.1</option>
+                        <option value="codex">Codex CLI · diagnóstico</option>
                       </select>
                     </label>
                     {providerChoice === "ollama" && <>
@@ -384,6 +417,11 @@ export default function App() {
                     <div className="provider-status">A lista omite modelos identificados como remotos ou sem pesos locais reportados. O TENET não verifica se o servidor encaminha pedidos à nuvem. Desative Ollama Cloud nas configurações do servidor para exigir inferência local.</div>
                     <label className="ollama-consent"><input type="checkbox" checked={ollamaConsent} onChange={(event) => setOllamaConsent(event.target.checked)} disabled={busy || ollamaStatus !== "ready" || ollamaModels.length === 0} /><span>Autorizo enviar texto e até 12 mensagens recentes ao servidor Ollama em 127.0.0.1 e entendo que ele pode encaminhar o pedido a um serviço externo se a configuração permitir.</span></label>
                   </>}
+                  {providerChoice === "codex" && <>
+                    <div className={`provider-status ${codexStatus === "unavailable" ? "is-error" : ""}`} role="status">{codexStatus === "idle" ? "Codex CLI ainda não foi verificado." : codexStatus === "loading" ? "Verificando instalação e login pelo Codex CLI…" : `${codexMessage}${codexVersion ? ` · ${codexVersion}` : ""}`}</div>
+                    <button className="refresh-models" type="button" onClick={() => void refreshCodexStatus()} disabled={codexStatus === "loading"}>{codexStatus === "loading" ? "Verificando…" : "Verificar Codex"}</button>
+                    <div className="provider-status">O TENET consulta apenas instalação e login. Nenhum prompt é enviado enquanto uma política oficial sem ferramentas não puder ser confirmada.</div>
+                  </>}
                   <form onSubmit={submit} className="prompt-form">
                     <label className="sr-only" htmlFor="request">Sua solicitação</label>
                     <textarea
@@ -391,22 +429,22 @@ export default function App() {
                       value={request}
                       onChange={(event) => setRequest(event.target.value)}
                       maxLength={500}
-                      placeholder={providerChoice === "ollama" ? "Pergunte algo ao Ollama…" : "Ex.: mostre como o TENET simularia uma tarefa…"}
+                      placeholder={providerChoice === "demo" ? "Ex.: mostre como o TENET simularia uma tarefa…" : providerChoice === "ollama" ? "Pergunte algo ao Ollama…" : "Chat Codex indisponível até validar isolamento"}
                       disabled={!canSubmit || busy}
                     />
                     <div className="composer-footer">
                       <span>{request.length}/500 <span className="composer-separator">·</span> não é salvo no histórico</span>
                       <button className="send-button" type="submit" disabled={!canSubmit || busy || !request.trim()}>
-                        <span>{busy ? "Processando" : providerChoice === "ollama" ? "Enviar mensagem" : "Simular tarefa"}</span><Icon name="send" size={15} />
+                        <span>{busy ? "Processando" : providerChoice === "demo" ? "Simular tarefa" : providerChoice === "ollama" ? "Enviar mensagem" : "Chat indisponível"}</span><Icon name="send" size={15} />
                       </button>
                     </div>
                   </form>
-                  <div className="compose-note"><Icon name="shield" size={14} /><span>{providerChoice === "ollama" ? "Só texto segue ao Ollama. Imagens, microfone e ferramentas ficam desligados; conversas permanecem apenas na memória desta janela." : "Sem captura de tela, microfone ou comandos reais nesta demonstração."}</span></div>
+                  <div className="compose-note"><Icon name="shield" size={14} /><span>{providerChoice === "demo" ? "Sem captura de tela, microfone ou comandos reais nesta demonstração." : providerChoice === "ollama" ? "Só texto segue ao Ollama. Imagens, microfone e ferramentas ficam desligados; conversas permanecem apenas na memória desta janela." : "Somente estado local de instalação/login é consultado; nenhum prompt é enviado ao Codex."}</span></div>
                 </div>
               </section>
 
               <section className="status-grid" aria-label="Estado do assistente">
-                <StatusCard icon="spark" label="PROVEDOR DE IA" value={providerChoice === "ollama" ? ollamaModel || "Ollama" : "Freefall Demo"} meta={providerChoice === "ollama" ? "Texto · endpoint 127.0.0.1" : "Roteiro local · sem chave"} accent="violet" />
+                <StatusCard icon="spark" label={providerChoice === "codex" ? "DIAGNÓSTICO" : "PROVEDOR DE IA"} value={providerChoice === "demo" ? "Freefall Demo" : providerChoice === "ollama" ? ollamaModel || "Ollama" : "Codex CLI"} meta={providerChoice === "demo" ? "Roteiro local · sem chave" : providerChoice === "ollama" ? "Texto · endpoint 127.0.0.1" : codexVersion || (codexStatus === "ready" ? "Login verificado · chat bloqueado" : "Sem envio de texto")} accent="violet" />
                 <StatusCard icon="overview" label="MOTOR DE AUTOMAÇÃO" value={engineReady ? "Conectado" : engine.status === "error" ? "Desconectado" : "Iniciando"} meta="Cliente fake · sessão autenticada" accent="cyan" />
                 <StatusCard icon="eye" label="CAPTURA DE TELA" value="Desativada" meta="Nenhuma imagem compartilhada" accent="muted" />
                 <StatusCard icon="mic" label="MICROFONE" value="Desativado" meta="Push-to-talk será adicionado depois" accent="muted" />

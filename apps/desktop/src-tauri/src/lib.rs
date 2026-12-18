@@ -5,7 +5,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -27,6 +27,15 @@ struct EngineInfo {
     status: String,
     provider: String,
     mode: String,
+    message: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexCliStatus {
+    available: bool,
+    authenticated: bool,
+    version: Option<String>,
     message: String,
 }
 
@@ -276,6 +285,18 @@ async fn list_ollama_models(
         .map_err(|_| "Não foi possível consultar o Ollama local.".to_string())?
 }
 
+#[tauri::command]
+async fn codex_cli_status() -> CodexCliStatus {
+    tauri::async_runtime::spawn_blocking(probe_codex_cli)
+        .await
+        .unwrap_or(CodexCliStatus {
+            available: false,
+            authenticated: false,
+            version: None,
+            message: "Não foi possível verificar o Codex CLI.".into(),
+        })
+}
+
 fn ollama_models(root: &Path, data_dir: &Path) -> Result<Vec<OllamaModel>, String> {
     let python = python_path(root);
     let script = ollama_bridge_path(root);
@@ -331,6 +352,14 @@ fn validate_ollama_chat_messages(messages: &[OllamaChatMessage]) -> Result<(), S
         return Err("A conversa excedeu o limite de contexto temporário.".into());
     }
     Ok(())
+}
+
+fn require_text_consent(consent: bool) -> Result<(), String> {
+    if consent {
+        Ok(())
+    } else {
+        Err("Confirme o envio desta conversa antes de continuar.".into())
+    }
 }
 
 fn reserve_active_task_slot(
@@ -503,6 +532,7 @@ fn start_demo_task(
 fn start_ollama_chat(
     model: String,
     messages: Vec<OllamaChatMessage>,
+    consent: bool,
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopState>>,
 ) -> Result<i64, String> {
@@ -510,6 +540,7 @@ fn start_ollama_chat(
     if model.is_empty() || model.chars().count() > 160 || model.chars().any(char::is_control) {
         return Err("Selecione um modelo local válido do Ollama.".into());
     }
+    require_text_consent(consent)?;
     validate_ollama_chat_messages(&messages)?;
     let mut active = reserve_active_task_slot(&state)?;
     let python = python_path(&state.root);
@@ -772,6 +803,112 @@ fn python_path(root: &Path) -> PathBuf {
     env::var_os("TENET_PYTHON")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join(".venv").join("Scripts").join("python.exe"))
+}
+
+fn codex_path() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("TENET_CODEX_CLI").map(PathBuf::from)
+        && path.is_file()
+    {
+        return Some(path);
+    }
+    if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+        let installed = PathBuf::from(local_app_data)
+            .join("Programs")
+            .join("OpenAI")
+            .join("Codex")
+            .join("bin")
+            .join("codex.exe");
+        if installed.is_file() {
+            return Some(installed);
+        }
+    }
+    env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| env::split_paths(&path).collect::<Vec<_>>())
+        .map(|directory| directory.join("codex.exe"))
+        .find(|candidate| candidate.is_file())
+}
+
+fn run_codex_command(
+    codex: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, &'static str> {
+    let mut child = Command::new(codex)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Codex CLI não respondeu.")?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Codex CLI não respondeu.");
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Codex CLI excedeu o tempo de diagnóstico.");
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    child
+        .wait_with_output()
+        .map_err(|_| "Codex CLI não respondeu.")
+}
+
+fn probe_codex_cli() -> CodexCliStatus {
+    let Some(codex) = codex_path() else {
+        return CodexCliStatus {
+            available: false,
+            authenticated: false,
+            version: None,
+            message: "Codex CLI não encontrado no PATH ou na instalação padrão.".into(),
+        };
+    };
+    let Ok(version) = run_codex_command(&codex, &["--version"], Duration::from_secs(5)) else {
+        return CodexCliStatus {
+            available: false,
+            authenticated: false,
+            version: None,
+            message: "Codex CLI foi encontrado, mas não iniciou corretamente.".into(),
+        };
+    };
+    if !version.status.success() {
+        return CodexCliStatus {
+            available: false,
+            authenticated: false,
+            version: None,
+            message: "Codex CLI foi encontrado, mas não iniciou corretamente.".into(),
+        };
+    }
+    let version = String::from_utf8_lossy(&version.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(80)
+        .collect::<String>();
+    let authenticated = run_codex_command(&codex, &["login", "status"], Duration::from_secs(8))
+        .is_ok_and(|output| output.status.success());
+    CodexCliStatus {
+        available: true,
+        authenticated,
+        version: (!version.is_empty()).then_some(version),
+        message: if authenticated {
+            "Codex CLI instalado e autenticado pelo mecanismo oficial. Chat TENET bloqueado até existir isolamento de ferramentas verificável.".into()
+        } else {
+            "Codex CLI encontrado, mas não autenticado. Execute `codex login`; o chat TENET permanece bloqueado.".into()
+        },
+    }
 }
 
 fn ollama_bridge_path(root: &Path) -> PathBuf {
@@ -1037,6 +1174,7 @@ pub fn run() {
             app_snapshot,
             list_history,
             list_ollama_models,
+            codex_cli_status,
             start_demo_task,
             start_ollama_chat,
             stop_task
@@ -1164,6 +1302,12 @@ mod tests {
         assert_eq!(ollama_task_status(false, false, false, true), "error");
         assert_eq!(ollama_task_status(true, true, false, true), "stopped");
         assert_eq!(ollama_task_status(true, false, true, true), "error");
+    }
+
+    #[test]
+    fn external_text_chat_requires_explicit_consent() {
+        assert!(require_text_consent(true).is_ok());
+        assert!(require_text_consent(false).is_err());
     }
 
     #[test]
