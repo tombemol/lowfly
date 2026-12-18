@@ -1,6 +1,6 @@
 # Roadmap do TENET Desktop
 
-Status atualizado em 17/12/2026: Fase 0 concluída e commitada (`a05236c`). Fase 1 implementada em `f4e3b1e`, concluída com **GO local**. A Fase 2 recebeu o primeiro incremento: chat textual Ollama com fixtures e consentimento na UI. Continua **NO-GO** porque o ambiente não tem Ollama/modelo e nenhuma geração real foi executada; Codex CLI `0.178.0` foi sondado localmente por stdio sem geração e continua sem integração no produto. Nenhum MSI ou release TENET foi criado.
+Status atualizado em 17/12/2026: Fase 0 concluída e commitada (`a05236c`). Fase 1 implementada em `f4e3b1e`, concluída com **GO local**. A Fase 2 recebeu o primeiro incremento: chat textual Ollama com fixtures e consentimento na UI. Continua **NO-GO** porque o ambiente não tem Ollama/modelo e nenhuma geração real foi executada; Codex CLI `0.178.0` tem apenas diagnóstico local de instalação/login, sem envio de prompt. Nenhum MSI ou release TENET foi criado.
 
 ## Plano por fases e gates
 
@@ -44,6 +44,15 @@ O MVP inicial não envia o pedido a um provider real: o Fake responde um roteiro
 - **Feito:** CLI `0.178.0` encontrado; autenticação oficial reportada; `app-server` stdio respondeu a `initialize`, `account/read` e `model/list` (9 modelos). Documentação ajustada para distinguir stdio suportado de WebSocket experimental/sem suporte.
 - **Não feito:** nenhuma geração ou uso de quota; nenhuma leitura de token/arquivo de credenciais; nenhuma integração no TENET. A ACL do executável, o bloqueio Windows do provider Freefall e o isolamento de ferramentas ainda precisam de validação.
 - **Status:** diagnóstico local aprovado como evidência de protocolo e login; Codex continua indisponível no produto. O gate da Fase 2 continua **NO-GO**.
+
+### Checkpoint de segurança do Codex — 17/12/2026
+
+- **Commit:** `f179dd5` (`feat: add Codex CLI diagnostics and consent gate`).
+- **Implementado:** a interface pode verificar `codex --version` e `codex login status` pelo CLI oficial. A tela não habilita chat e nenhum prompt é passado ao Codex.
+- **Bloqueio:** `codex exec` não oferece uma allowlist oficial de zero ferramentas; o pedido upstream por `--no-tools` continua aberto. Um relato de bug para `0.178.0` descreve Code Mode executando apesar de flags `--disable`. O TENET não usa flags de desativação nem o parser de eventos como controle preventivo, porque essa evidência chega depois da execução.
+- **Alternativa em estudo:** o app-server mais recente documenta `thread/start.isolatedDynamicTools` como experimental. O schema gerado pelo CLI instalado `0.178.0` não contém esse campo. Se futura versão aceitar a API, inicializar com `capabilities.experimentalApi: true` e enviar `turn/start` somente após resposta `isolatedDynamicTools: true`, com thread ephemeral, `environments: []`, `dynamicTools: []`, sem capability roots e depois de controlar hooks gerenciados.
+- **Privacidade:** o código TENET não abre nem interpreta arquivos de credencial e não envia texto a um provider. `login status` consulta a sessão pelo mecanismo oficial do próprio CLI.
+- **Status:** **NO-GO** para chat Codex até a política sem ferramentas ser confirmada em versão compatível e hooks/cancelamento passarem validação.
 
 ### Checkpoint Fase 2 — chat textual Ollama, 17/12/2026
 
