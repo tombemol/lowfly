@@ -1,6 +1,6 @@
 # Arquitetura do TENET Desktop
 
-Status: decisão inicial da Fase 0, anterior à integração do upstream.
+Status: decisões da Fase 0; o upstream foi incorporado como submódulo fixado na Fase 1.
 Idioma de produto: Português brasileiro; arquitetura preparada para inglês.
 Identidade visual: interface TENET própria; não copiar telas ou marca do Freefall.
 
@@ -8,7 +8,7 @@ Identidade visual: interface TENET própria; não copiar telas ou marca do Freef
 
 1. **Shell desktop:** Tauri 2, React, TypeScript strict, Vite e CSS com design tokens. A interface usa comandos/eventos Tauri tipados; não acessa diretamente APIs de automação nem o WebSocket do cérebro.
 2. **Host nativo:** Rust controla janelas Tauri, bandeja, atalhos, estado das sessões, processos filhos, consentimento, canal local, SQLite, Windows UI Automation e backends Windows de captura/entrada.
-3. **Motor:** Python derivado do Freefall, inicialmente fixado no commit `2a563a4d4ed8cb9bc462d7e97de3753e4363d534` (`main` observado em 17/12/2026). A tag v0.3.0 `8fc22dd0255aebf05d1aa777dd2920ebdcdd472a` permanece registrada como referência de auditoria. Nenhum código foi integrado ainda; ao integrar, manter o upstream como submódulo fixado ou subtree identificável e guardar as diferenças TENET como patches revisáveis.
+3. **Motor:** Python derivado do Freefall, inicialmente fixado no commit `2a563a4d4ed8cb9bc462d7e97de3753e4363d534` (`main` observado em 17/12/2026). A tag v0.3.0 `8fc22dd0255aebf05d1aa777dd2920ebdcdd472a` permanece registrada como referência de auditoria. Na Fase 1, o repositório foi incorporado em `vendor/freefall` como submódulo fixado; manter as diferenças TENET fora do upstream e revisáveis.
 4. **Protocolo:** preservar o protocolo v1 do Freefall quando for compatível; qualquer extensão deve alterar primeiro o schema e ter contrato de compatibilidade testado. Versões incompatíveis negociam versão e falham com diagnóstico claro.
 5. **Armazenamento:** SQLite para configurações não secretas, histórico mínimo, estado e migrações. Segredos no Windows Credential Manager ou DPAPI; não no banco em texto puro.
 6. **Distribuição:** MSI Windows. O instalador contém a UI, o host Rust e o Python/engine com dependências lockadas. O MSI e binários distribuídos precisam ter um plano de assinatura antes de um GO de release.
@@ -67,18 +67,24 @@ flowchart LR
 
 ## Integração upstream e manutenção
 
-- Origem inicialmente fixada em `walidboulanouar/freefall`, commit `2a563a4d4ed8cb9bc462d7e97de3753e4363d534`; atualização exige diff da origem, revisão de segurança, licença, testes e novo registro aqui.
+- Origem fixada em `walidboulanouar/freefall`, commit `2a563a4d4ed8cb9bc462d7e97de3753e4363d534` em `vendor/freefall`; atualização exige diff da origem, revisão de segurança, licença, testes e novo registro aqui.
 - Preservar MIT e avisos originais dos componentes derivados. Manter `THIRD_PARTY_NOTICES.md` e inventário das dependências distribuídas.
 - Não manter um fork silencioso com alterações em arquivos upstream. Preferir camada de integração e patches pequenos com referência aos caminhos e commit de origem.
 - Não incluir cliente macOS Swift no build Windows. A estrutura upstream permanece intacta na área vendorizada para atualizações auditáveis.
 
 ## Decisões ainda condicionadas a teste
 
-- Escolha entre submódulo fixado e subtree após protótipo de build/CI e avaliação de checkout offline.
+- O submódulo fixado foi escolhido para manter a origem e o diff atualizáveis; `git clone --recurse-submodules` é necessário para builds de produto.
 - Versões exatas do Tauri, React, Vite, TypeScript e crates próprias serão pinadas no lockfile depois de build Windows limpo e revisão de compatibilidade.
 - Canal local: manter WebSocket loopback do protocolo somente com autenticação obrigatória e porta efêmera; se a prova atual não satisfizer o modelo de ameaça local, usar pipe nomeado autenticado ou envelope de sessão com nonce e MAC.
 - SQLite implementado pelo host Rust com migrações versionadas; nenhuma query direta da UI a tabelas sem validação do host.
 - O front-end segue princípios de acessibilidade, foco previsível, feedback imediato e animações reduzidas respeitando `prefers-reduced-motion`. A skill Impeccable não estava disponível neste ambiente; essa limitação foi registrada e os princípios de design correspondentes serão aplicados.
+
+## Versões do MVP Windows
+
+- React `19.3.1`, TypeScript `7.1.2` strict, Vite `8.4.4`, `@tauri-apps/api` `2.13.0` e CLI `2.13.1`.
+- Rust mínimo `1.92` devido ao Tauri `2.13.1`; SQLite vem de `rusqlite 0.44.0` com SQLite embutido.
+- Dependências JavaScript e Rust ficam exatas nos manifests e lockfiles. O MSI permanece desativado até a Fase 7.
 
 ## Fonte e compatibilidade de plataforma
 

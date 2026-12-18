@@ -16,7 +16,7 @@ O workspace está em `C:\Users\Tom\.t3\projects\lowfly`, branch `master`, com um
 
 Na coleta, `main` estava três commits à frente da tag. O diff posterior à tag não alterava `clients/windows`; incluía ajustes do site, documentação, testes e uma correção no motor que limita repetições quando todas as linhas de uma resposta são recusadas. A auditoria foi feita sobre um clone temporário, sem executar os testes do upstream.
 
-**Decisão:** usar `2a563a4d4ed8cb9bc462d7e97de3753e4363d534` como commit-base proposto para a primeira integração, sujeito à revisão dos testes relevantes e à seleção de correções posteriores. A dependência ainda não está incorporada; essa decisão será aplicada quando a integração começar.
+**Decisão da auditoria:** usar `2a563a4d4ed8cb9bc462d7e97de3753e4363d534` como commit-base inicial, sujeito à revisão dos testes relevantes e à seleção de correções posteriores. Na Fase 1, esse commit foi adicionado em `vendor/freefall` como submódulo; a auditoria em si foi concluída antes dessa integração.
 
 ## Arquitetura existente
 

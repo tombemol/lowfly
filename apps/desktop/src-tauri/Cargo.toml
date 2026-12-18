@@ -1,0 +1,22 @@
+[package]
+name = "tenet-desktop"
+version = "0.1.0"
+description = "TENET Desktop Windows assistant"
+authors = ["TENET contributors"]
+edition = "2024"
+rust-version = "1.92"
+
+[build-dependencies]
+tauri-build = { version = "=2.8.1", features = [] }
+
+[dependencies]
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+getrandom = "=0.4.4"
+tauri = { version = "=2.13.1", features = [] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"

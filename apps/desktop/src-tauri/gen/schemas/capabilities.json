@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Only the main window is allowed to call the TENET host commands.","local":true,"windows":["main"],"permissions":["core:default"]}}

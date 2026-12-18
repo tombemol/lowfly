@@ -1,6 +1,6 @@
 # Segurança e privacidade do TENET Desktop
 
-Status: requisitos e modelo de ameaça da Fase 0. Os mecanismos descritos como futuros ainda não foram implementados.
+Status: modelo de ameaça definido na Fase 0; controles listados como implementados abaixo cobrem somente a demonstração da Fase 1. Automação sobre aplicativos reais continua indisponível.
 
 ## Ativos e limites de confiança
 
@@ -29,6 +29,17 @@ O usuário, pela confirmação da UI TENET ou pelo STOP, é a única autoridade 
 - O upstream escuta loopback e usa uma prova HMAC de owner quando seu launcher inicia o processo, mas essa prova não cobre todas as conexões manuais. TENET exige autenticação em todas as sessões antes de captura, mídia ou comando; porta efêmera, nonce por inicialização, MAC por sessão e rejeição de origem/cliente inesperado. Nenhum dado de segredo passa no JSON normal do protocolo.
 - Se WebSocket autenticado não puder ser demonstrado, usar named pipe local com ACL para o SID do usuário e token de uso único. Não expor bind em rede.
 - MCP fica em stdio/local por padrão e passa pelo mesmo autorizador. MCP HTTP requer token forte e bind loopback; nunca expõe credenciais, caminhos privados ou bypass de confirmação.
+
+## Controles implementados na demonstração da Fase 1
+
+- O engine recebe um token aleatório de 256 bits e escuta somente em `127.0.0.1`; o cliente prova a posse por HMAC antes de enviar quadro ou pedido. A prova é exigida em cada inicialização do engine.
+- O engine inicia com configuração isolada, provider `fake:demo`, decider local, `app_notes=false`, log bruto desligado e ambiente sem credenciais herdadas. O client roda exclusivamente com `--fake --mode dry-run`.
+- O backend fake usa um quadro fixture sintético. Nenhuma captura real, microfone, chamada externa, clique ou digitação real é iniciada pela demonstração.
+- O SQLite do TENET guarda apenas início, conclusão, status, duração, provider e modo. O prompt não entra no banco nem nos eventos de log encaminhados à interface. A saída encaminhada usa allowlist e tamanho limitado.
+- STOP mata o processo fake ativo; ao encerrar o aplicativo, o host mata a tarefa ativa e o engine e espera o fim desses processos.
+- Validação local em Windows confirmou um pedido concluído, outro parado pelo botão STOP e os dois estados no histórico sem prompt. O fechamento da janela encerrou o processo Python; os registros temporários do teste foram removidos.
+- Limitação atual: o pedido é passado ao processo cliente como argumento local durante a simulação; ele não é persistido, mas pode ser inspecionado por outro processo do mesmo usuário enquanto a tarefa roda. A integração com providers reais deve usar um canal que não exponha conteúdo em argumentos de processo.
+- A limpeza atual controla os dois processos filhos que o MVP inicia. Job Object Windows e verificação de processos descendentes ficam para a fase de empacotamento/hardening; o engine e cliente fake atuais não iniciam processos filhos.
 
 ## Regras do motor de ações
 
@@ -61,4 +72,6 @@ Mais evidência e referências: [UPSTREAM_AUDIT.md](UPSTREAM_AUDIT.md).
 - Testar consentimento recusado/pendente, app alvo alterado, tela com prompt injection, campos de senha UIA e visuais, app elevado, captura negada, hooks falhos, STOP em cada estado e saída do processo.
 - Usar app fixture que nunca contém informação real; testes não clicam nem digitam em aplicativos bancários, corporativos ou de produção.
 - Sanitizar fixtures, logs e relatórios para que não contenham segredo.
+- A CI audita `package-lock.json` com `npm audit`, as distribuições instaladas do engine com `pip-audit` e os dois `Cargo.lock` com `cargo-audit`; outro job usa Gitleaks fixado para procurar segredos em todo o histórico Git do TENET.
+- Auditoria local de 17/12/2026: npm reportou zero vulnerabilidades; pip-audit não encontrou vulnerabilidades conhecidas entre as distribuições instaladas (o pacote Freefall local não é consultável no PyPI); cargo-audit não encontrou advisories de vulnerabilidade. No lockfile Rust do Freefall, cargo-audit reportou somente avisos de falta de manutenção sem correção disponível: [`RUSTSEC-2026-0370`](https://rustsec.org/advisories/RUSTSEC-2026-0370), [`RUSTSEC-2026-0371`](https://rustsec.org/advisories/RUSTSEC-2026-0371) e [`RUSTSEC-2026-0372`](https://rustsec.org/advisories/RUSTSEC-2026-0372). Eles permanecem registrados para revisão quando houver atualização do upstream.
 - Quando o TENET tiver repositório público, habilitar canal privado de vulnerabilidades e publicar política de resposta antes do primeiro release. Não publicar detalhes exploráveis em issue pública.
