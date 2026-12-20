@@ -52,7 +52,11 @@ function Get-ProviderForRoute([hashtable]$Providers, [hashtable]$Routes, [string
 function Test-LoopbackEndpoint([string]$Endpoint) {
   try {
     $uri = [Uri]$Endpoint
-    return ($uri.Scheme -eq 'http' -and @('127.0.0.1', 'localhost', '::1') -contains $uri.Host.ToLowerInvariant())
+    if ($uri.Scheme -ne 'http') { return $false }
+    $hostName = $uri.DnsSafeHost.ToLowerInvariant()
+    if ($hostName -eq 'localhost') { return $true }
+    $address = $null
+    return ([Net.IPAddress]::TryParse($hostName, [ref]$address) -and [Net.IPAddress]::IsLoopback($address))
   } catch { return $false }
 }
 
@@ -88,7 +92,7 @@ function Test-TcpListening([string]$HostName, [int]$Port) {
 function Find-DeskDiveBinary([string[]]$TargetDirs) {
   foreach ($targetDir in $TargetDirs) {
     if ([string]::IsNullOrWhiteSpace($targetDir)) { continue }
-    foreach ($name in @('lowfly.exe', 'deskdive.exe')) {
+    foreach ($name in @('deskdive.exe', 'lowfly.exe')) {
       $candidate = Join-Path (Join-Path $targetDir 'debug') $name
       if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
     }
@@ -169,6 +173,7 @@ try {
     $started = Start-Worker $llamaExe $llamaArgs $brain.endpoint $port 'llama-server' 180
     if ($started) { $ownedProcesses.Add($started) }
   } elseif ($brain -and $brain.kind -eq 'ollama') {
+    if (-not (Test-LoopbackEndpoint $brain.endpoint)) { throw 'Ollama endpoint must be loopback for local-only model verification.' }
     if ($brain.model.IndexOf(':cloud', [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw 'Ollama :cloud nao e permitido nesta configuracao; selecione uma tag local sem :cloud.' }
     $ollamaTags = "$($brain.endpoint.TrimEnd('/'))/api/tags"
     try { $tagResponse = Invoke-RestMethod -Uri $ollamaTags -TimeoutSec 3 } catch { throw "Ollama nao respondeu em $ollamaTags. Inicie Ollama e carregue $($brain.model)." }

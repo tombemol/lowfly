@@ -778,7 +778,9 @@ def run_binary(binary: Path) -> int:
                 )
                 _assert_no_canary("run output", run_output)
                 if run_code != 0:
-                    raise RuntimeError(f"run --text-only exited {run_code}")
+                    details = run_output.strip()
+                    suffix = f":\n{details}" if details else ""
+                    raise RuntimeError(f"run --text-only exited {run_code}{suffix}")
                 if SAFE_BRAIN_REPLY not in run_output:
                     raise AssertionError("run output did not contain the deterministic mock reply")
 
