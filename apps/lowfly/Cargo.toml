@@ -8,6 +8,14 @@ repository = "https://github.com/lymvista/DeskDive"
 homepage = "https://lymvista.github.io/DeskDive/"
 license = "MIT OR Apache-2.0"
 
+[[bin]]
+name = "deskdive"
+path = "src/main.rs"
+
+[[bin]]
+name = "lowfly"
+path = "src/main.rs"
+
 [features]
 default = ["tray"]
 tray = ["dep:zbus", "zbus/service"]

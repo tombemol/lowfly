@@ -483,8 +483,17 @@ pub fn bind_models_for_app(
     )?);
     let mut resolved = app.clone();
     sidecars.apply_endpoints(&mut resolved);
-    let plan = super::RoutePlan::resolve(&resolved, &super::Catalog::builtin())?;
-    let mut models = plan.bind(&resolved, store, meter)?;
+    bind_models_for_app_with_sidecars(&resolved, store, meter, sidecars)
+}
+
+pub fn bind_models_for_app_with_sidecars(
+    app: &crate::config::AppConfig,
+    store: &dyn crate::config::CredentialsStore,
+    meter: Option<SessionMeter>,
+    sidecars: Arc<crate::sidecar::SidecarSupervisor>,
+) -> Result<(super::RoutePlan, ModelBundle), ModelError> {
+    let plan = super::RoutePlan::resolve(app, &super::Catalog::builtin())?;
+    let mut models = plan.bind(app, store, meter)?;
     models.tts = super::tts::hold_sidecars(models.tts.clone(), sidecars);
     Ok((plan, models))
 }

@@ -13,7 +13,10 @@ fn help_describes_all_four_commands_and_their_options() {
             vec!["run", "--help"],
             vec!["--config", "--prompt", "--text-only", "--headless"],
         ),
-        (vec!["doctor", "--help"], vec!["--config", "--json"]),
+        (
+            vec!["doctor", "--help"],
+            vec!["--config", "--json", "--probe"],
+        ),
         (
             vec!["record", "--help"],
             vec!["start", "stop", "status", "--json"],
@@ -266,7 +269,7 @@ endpoint = "http://{}/v1/private-path"
     )
     .unwrap();
     let output = Command::new(BIN)
-        .args(["doctor", "--locale", "en", "--config"])
+        .args(["doctor", "--probe", "--locale", "en", "--config"])
         .arg(&config)
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
@@ -343,6 +346,54 @@ endpoint = "http://{}/v1/private-path"
     for value in ["file-sentinel", "shell-sentinel", "private-path"] {
         assert!(!all_report.contains(value));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_skips_configured_endpoint_probes_without_probe_flag() {
+    use std::time::{Duration, Instant};
+
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("offline.toml");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok(_) => return true,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("listener failed: {error}"),
+            }
+        }
+        false
+    });
+    std::fs::write(
+        &config,
+        format!(
+            "version=1\n[routing]\nbrain='local'\n[providers.local]\nkind='openai-compat'\nmodel='fixture'\nendpoint='http://{address}/v1'\n"
+        ),
+    )
+    .unwrap();
+    let output = Command::new(BIN)
+        .args(["doctor", "--json", "--config"])
+        .arg(&config)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!server.join().unwrap(), "doctor probed without --probe");
 }
 
 #[cfg(target_os = "linux")]
