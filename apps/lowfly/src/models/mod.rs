@@ -252,6 +252,266 @@ pub enum BrainEvent {
 pub enum Target {
     Point(NormPoint),
     Query(String),
+    Element {
+        id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label_hint: Option<String>,
+    },
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Point(point) => write!(f, "{:.1}%, {:.1}%", point.x * 100.0, point.y * 100.0),
+            Self::Query(query) => f.write_str(query),
+            Self::Element { id, label_hint } => match label_hint.as_deref() {
+                Some(label) if !label.trim().is_empty() => write!(f, "UI element #{id} ({label})"),
+                _ => write!(f, "UI element #{id}"),
+            },
+        }
+    }
+}
+
+/// Convert one observation's UIA tree into the numbered, visible interactive
+/// elements shared by SoM prompts and control target resolution.
+pub(crate) fn som_elements(observation: &Observation) -> Vec<crate::som::SomElement> {
+    fn role(control_type: Option<i32>) -> &'static str {
+        match control_type {
+            Some(50000) => "button",
+            Some(50001) => "calendar",
+            Some(50002) => "checkbox",
+            Some(50003) => "combobox",
+            Some(50004) => "edit",
+            Some(50005) => "link",
+            Some(50007) => "list",
+            Some(50008) => "listitem",
+            Some(50009) => "menu",
+            Some(50010) => "menubar",
+            Some(50011) => "menuitem",
+            Some(50013) => "radiobutton",
+            Some(50014) => "scrollbar",
+            Some(50015) => "slider",
+            Some(50016) => "spinner",
+            Some(50018) => "tab",
+            Some(50019) => "tabitem",
+            Some(50021) => "toolbar",
+            Some(50023) => "tree",
+            Some(50024) => "treeitem",
+            Some(50028) => "datagrid",
+            Some(50029) => "dataitem",
+            Some(50031) => "splitbutton",
+            Some(50035) => "headeritem",
+            Some(50036) => "table",
+            Some(50039) => "semanticzoom",
+            Some(50040) => "appbar",
+            Some(_) => "control",
+            None => "unknown",
+        }
+    }
+
+    fn interactive(control_type: Option<i32>) -> bool {
+        matches!(
+            control_type,
+            Some(
+                50000
+                    | 50001
+                    | 50002
+                    | 50003
+                    | 50004
+                    | 50005
+                    | 50007
+                    | 50008
+                    | 50009
+                    | 50010
+                    | 50011
+                    | 50013
+                    | 50014
+                    | 50015
+                    | 50016
+                    | 50018
+                    | 50019
+                    | 50021
+                    | 50023
+                    | 50024
+                    | 50028
+                    | 50029
+                    | 50031
+                    | 50035
+                    | 50036
+                    | 50039
+                    | 50040
+            )
+        )
+    }
+
+    fn visit(
+        elements: &[crate::desktop::UiElement],
+        ancestor_password: bool,
+        output: &mut Vec<crate::som::SomElement>,
+    ) {
+        for element in elements {
+            let password = ancestor_password || element.is_password == Some(true);
+            if !password {
+                if let Some(bounds) = element.bounds {
+                    let name = element
+                        .name
+                        .as_deref()
+                        .filter(|name| !name.trim().is_empty())
+                        .or(element.automation_id.as_deref())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let role = role(element.control_type);
+                    let uia_key = format!(
+                        "{}:{}:{}:{}:{}:{}:{}:{}",
+                        element.process_id.unwrap_or_default(),
+                        element.automation_id.as_deref().unwrap_or_default(),
+                        element.control_type.unwrap_or_default(),
+                        bounds.x,
+                        bounds.y,
+                        bounds.width,
+                        bounds.height,
+                        name
+                    );
+                    output.push(crate::som::SomElement {
+                        id: 0,
+                        uia_key,
+                        role: role.to_owned(),
+                        name,
+                        bounds,
+                        interactive: interactive(element.control_type),
+                        enabled: element.is_enabled != Some(false),
+                        focused: false,
+                        editable: (element.control_type == Some(50004)).then_some(true),
+                    });
+                }
+                visit(&element.children, false, output);
+            }
+        }
+    }
+
+    let mut elements = Vec::new();
+    visit(&observation.ui_elements, false, &mut elements);
+    crate::som::filter_and_number(&elements, observation.bounds, None)
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+    use crate::desktop::UiElement;
+
+    #[test]
+    fn element_targets_have_stable_serde_equality_and_display() {
+        let target = Target::Element {
+            id: 7,
+            label_hint: Some("Delete item".into()),
+        };
+        assert_eq!(
+            serde_json::from_value::<Target>(serde_json::to_value(&target).unwrap()).unwrap(),
+            target
+        );
+        assert_eq!(target.to_string(), "UI element #7 (Delete item)");
+        assert_eq!(
+            serde_json::to_value(Target::Element {
+                id: 1,
+                label_hint: None,
+            })
+            .unwrap(),
+            serde_json::json!({"element":{"id":1}})
+        );
+    }
+
+    #[test]
+    fn uia_elements_are_numbered_after_password_and_interaction_filters() {
+        let bounds = Rect {
+            x: -20,
+            y: 10,
+            width: 100,
+            height: 80,
+        };
+        let observation = Observation {
+            observation_id: 1,
+            captured_at: Instant::now(),
+            bounds,
+            frame: Arc::new(image::RgbaImage::new(100, 80)),
+            monitors: Vec::new(),
+            active_window: None,
+            pointer: None,
+            ui_elements: vec![
+                UiElement {
+                    name: Some("Later".into()),
+                    control_type: Some(50000),
+                    bounds: Some(Rect {
+                        x: 5,
+                        y: 30,
+                        width: 12,
+                        height: 8,
+                    }),
+                    is_password: Some(false),
+                    is_enabled: Some(true),
+                    ..Default::default()
+                },
+                UiElement {
+                    name: Some("Earlier".into()),
+                    control_type: Some(50000),
+                    bounds: Some(Rect {
+                        x: 5,
+                        y: 15,
+                        width: 12,
+                        height: 8,
+                    }),
+                    is_password: Some(false),
+                    ..Default::default()
+                },
+                UiElement {
+                    name: Some("Password secret".into()),
+                    control_type: Some(50000),
+                    bounds: Some(Rect {
+                        x: 5,
+                        y: 20,
+                        width: 12,
+                        height: 8,
+                    }),
+                    is_password: Some(true),
+                    ..Default::default()
+                },
+                UiElement {
+                    name: Some("Disabled".into()),
+                    control_type: Some(50000),
+                    bounds: Some(Rect {
+                        x: 5,
+                        y: 40,
+                        width: 12,
+                        height: 8,
+                    }),
+                    is_password: Some(false),
+                    is_enabled: Some(false),
+                    ..Default::default()
+                },
+                UiElement {
+                    name: Some("Static text".into()),
+                    control_type: Some(50020),
+                    bounds: Some(Rect {
+                        x: 5,
+                        y: 50,
+                        width: 12,
+                        height: 8,
+                    }),
+                    is_password: Some(false),
+                    is_enabled: Some(true),
+                    ..Default::default()
+                },
+            ],
+            redacted_regions: Vec::new(),
+        };
+        let elements = som_elements(&observation);
+        assert_eq!(
+            elements
+                .iter()
+                .map(|element| (element.id, element.name.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "Earlier"), (2, "Later")]
+        );
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

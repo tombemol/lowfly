@@ -133,6 +133,23 @@ pub(in crate::models) struct Assistant {
     pub items: Vec<Value>,
 }
 
+const UI_CONTEXT_PREFIX: &str = "[Current UI elements from this screenshot]\n";
+
+pub(in crate::models) fn ui_context(list: &str) -> String {
+    format!("{UI_CONTEXT_PREFIX}{list}")
+}
+
+pub(in crate::models) fn is_ui_context(text: &str) -> bool {
+    text.starts_with(UI_CONTEXT_PREFIX)
+}
+
+pub(in crate::models) fn strip_ui_context(text: &str) -> String {
+    text.find(UI_CONTEXT_PREFIX).map_or_else(
+        || text.to_owned(),
+        |index| text[..index].trim_end().to_owned(),
+    )
+}
+
 pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
     type Reply: Default + Send;
     const CHAT: bool = false;
@@ -147,6 +164,7 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
         data: String,
         detail: &str,
     ) -> Result<(), ModelError>;
+    fn attach_ui_list(&self, turn: &mut Vec<Value>, list: &str) -> Result<(), ModelError>;
     fn prune_images(&self, turn: &mut [Value]);
     fn answer(&self, call: &Call, result: &Value) -> Value;
     fn answers(&self, items: Vec<Value>) -> Vec<Value> {
@@ -392,9 +410,15 @@ impl<C: Codec> Client<C> {
         mut turn: Vec<Value>,
         scene: Scene,
         item: &BrainInput,
+        sent_size: Option<(u32, u32)>,
         events: &Events<BrainEvent>,
     ) -> Result<(), ModelError> {
         let config = &self.config;
+        // Older turns keep their text and tool records, while old screenshots
+        // and their matching UIA list are removed before the new image is sent.
+        if history.epoch.sending_image() {
+            self.codec.prune_images(&mut history.messages);
+        }
         let mut prior = history.messages.as_slice();
         if let Some((last, rest)) = prior.split_last()
             && let Some(first) = turn.first_mut()
@@ -405,7 +429,7 @@ impl<C: Codec> Client<C> {
         let prior_len = prior.len();
         let mut recovery = Recovery::default();
         let (calls, updates, finish_rule, text) = loop {
-            let reply = match self
+            let mut reply = match self
                 .complete(
                     ctx,
                     &history.epoch,
@@ -436,6 +460,13 @@ impl<C: Codec> Client<C> {
                 return Err(invalid_response());
             }
             turn.extend(reply.items);
+            let inferred = crate::models::brain::infer_coord_space(
+                config.model.as_deref().unwrap_or_default(),
+            );
+            for call in &mut reply.calls {
+                call.arguments =
+                    tools::normalize_coordinate_arguments(&call.arguments, inferred, sent_size);
+            }
             match history
                 .epoch
                 .batch(config.motor, reply.calls.iter(), C::CHAT, config.blocks)
@@ -585,16 +616,28 @@ impl<C: Codec> Brain for Client<C> {
                     }
                 }
                 let mut scene = history.scene;
+                let mut sent_size = None;
                 if let Some((o, revision)) = screen.take() {
                     history.epoch.offer(&o, revision, &mut scene);
                     let vision = &client.config.vision;
-                    let image = media::jpeg(o.frame, vision.vision_max_edge).await?;
+                    let som = crate::models::som_elements(&o);
+                    let ui_list = crate::som::format_compact_ui_list(&som, 6000);
+                    let image = if o.ui_elements.is_empty() {
+                        Arc::clone(&o.frame)
+                    } else {
+                        Arc::new(crate::som::annotate_frame(o.frame.as_ref(), o.bounds, &som))
+                    };
+                    let encoded = media::jpeg_sized(image, vision.vision_max_edge).await?;
+                    sent_size = Some((encoded.width, encoded.height));
+                    if !ui_list.is_empty() {
+                        client.codec.attach_ui_list(&mut turn, &ui_list)?;
+                    }
                     client
                         .codec
-                        .attach_image(&mut turn, image, &vision.image_detail)?;
+                        .attach_image(&mut turn, encoded.base64, &vision.image_detail)?;
                 }
                 client
-                    .respond(&ctx, &mut history, turn, scene, &item, &events)
+                    .respond(&ctx, &mut history, turn, scene, &item, sent_size, &events)
                     .await?;
             }
             Ok(())

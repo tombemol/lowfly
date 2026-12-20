@@ -267,6 +267,41 @@ pub(super) fn destructive(label: &str) -> bool {
         })
 }
 
+fn destructive_target_hint(target: &Target) -> bool {
+    match target {
+        Target::Query(label) => destructive(label),
+        Target::Element { label_hint, .. } => label_hint.as_deref().is_some_and(destructive),
+        Target::Point(_) => false,
+    }
+}
+
+pub(super) fn element_destructive(update: &Update, observation: &Observation) -> bool {
+    let elements = crate::models::som_elements(observation);
+    let target_is_destructive = |target: &Target| match target {
+        Target::Element { id, label_hint } => {
+            label_hint.as_deref().is_some_and(destructive)
+                || elements
+                    .iter()
+                    .find(|element| element.id == *id)
+                    .is_some_and(|element| destructive(&element.name))
+        }
+        _ => false,
+    };
+    let action_is_destructive = |action: &Action| match action {
+        Action::Click { target, .. } => target_is_destructive(target),
+        Action::Drag { from, to } => target_is_destructive(from) || target_is_destructive(to),
+        _ => false,
+    };
+    match update {
+        Update::Ready(action) => action_is_destructive(action),
+        Update::Block(block) => block
+            .steps()
+            .iter()
+            .any(|step| action_is_destructive(&step.clone().into())),
+        _ => false,
+    }
+}
+
 /// Whether an update acts on the desktop (moves or clicks the pointer, presses
 /// keys, types, opens or focuses things) as opposed to looking at it, drawing on
 /// the HUD or stopping. Matched exhaustively, so a new kind of update has to be
@@ -335,16 +370,9 @@ pub(super) fn requires_review(update: &Update) -> bool {
             })
         }
         Update::Ready(Action::Text(text)) => shell(text) || has_control_key(text),
-        Update::Ready(
-            Action::Click {
-                target: Target::Query(label),
-                ..
-            }
-            | Action::Drag {
-                to: Target::Query(label),
-                ..
-            },
-        ) => destructive(label),
+        Update::Ready(Action::Click { target, .. } | Action::Drag { to: target, .. }) => {
+            destructive_target_hint(target)
+        }
         Update::SemanticAction {
             intent,
             target,
@@ -393,6 +421,10 @@ pub(super) fn details(update: &Update) -> std::sync::Arc<crate::overlay::ReviewD
     let target_text = |t: &Target| match t {
         Target::Query(q) => Some(q.trim().to_owned()).filter(|s| !s.is_empty()),
         Target::Point(p) => Some(format!("{:.0}%, {:.0}%", p.x * 100., p.y * 100.)),
+        Target::Element { id, label_hint } => Some(match label_hint.as_deref() {
+            Some(label) if !label.trim().is_empty() => format!("#{id} {label}"),
+            _ => format!("UI element #{id}"),
+        }),
     };
     let d = match update {
         Update::Block(block) => ReviewDetails {

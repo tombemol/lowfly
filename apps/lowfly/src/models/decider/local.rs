@@ -348,6 +348,7 @@ fn risky(input: &RiskInput) -> bool {
     let target_risk = |target: &Target| match target {
         Target::Query(q) => q.trim().is_empty() || sensitive(q),
         Target::Point(p) => !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y),
+        Target::Element { label_hint, .. } => label_hint.as_deref().is_none_or(sensitive),
     };
     let blank = || {
         input.frame.as_ref().is_some_and(|frame| {

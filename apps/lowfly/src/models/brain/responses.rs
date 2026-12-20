@@ -6,7 +6,9 @@ use super::{
     media, openai_compat,
     transport::{AttemptError, Transport, invalid_response, provider_message},
 };
-use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings};
+use crate::models::exchange::bounded::{
+    Assistant, Client, Codec, Settings, is_ui_context, ui_context,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -299,12 +301,27 @@ impl Codec for ResponsesCodec {
         }
         Ok(())
     }
+    fn attach_ui_list(&self, turn: &mut Vec<Value>, list: &str) -> Result<(), ModelError> {
+        let text = ui_context(list);
+        if !turn.last().is_some_and(|message| message["role"] == "user") {
+            turn.push(self.user(&text));
+            return Ok(());
+        }
+        turn.last_mut()
+            .and_then(|message| message["content"].as_array_mut())
+            .ok_or_else(invalid_response)?
+            .push(json!({"type":"input_text","text":text}));
+        Ok(())
+    }
     fn prune_images(&self, turn: &mut [Value]) {
         for item in turn {
             if item["role"] == "user"
                 && let Some(parts) = item["content"].as_array_mut()
             {
-                parts.retain(|part| part["type"] != "input_image");
+                parts.retain(|part| {
+                    part["type"] != "input_image"
+                        && !part["text"].as_str().is_some_and(is_ui_context)
+                });
                 if parts.is_empty() {
                     parts.push(json!({"type":"input_text","text":"[prior screenshot omitted]"}));
                 }

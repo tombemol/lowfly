@@ -11,7 +11,9 @@ use super::{
     tools::strip_additional_properties,
     transport::{AttemptError, Transport, invalid_response},
 };
-use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings};
+use crate::models::exchange::bounded::{
+    Assistant, Client, Codec, Settings, is_ui_context, ui_context,
+};
 
 pub(crate) const OPERATIONAL: bool = true;
 
@@ -71,12 +73,28 @@ impl Codec for Gemini {
         Ok(())
     }
 
+    fn attach_ui_list(&self, turn: &mut Vec<Value>, list: &str) -> Result<(), ModelError> {
+        let text = ui_context(list);
+        if !turn.last().is_some_and(|message| message["role"] == "user") {
+            turn.push(self.user(&text));
+            return Ok(());
+        }
+        turn.last_mut()
+            .and_then(|message| message["parts"].as_array_mut())
+            .ok_or_else(invalid_response)?
+            .push(json!({"text":text}));
+        Ok(())
+    }
+
     fn prune_images(&self, turn: &mut [Value]) {
         for item in turn {
             if item["role"] == "user"
                 && let Some(parts) = item["parts"].as_array_mut()
             {
-                parts.retain(|part| part.get("inlineData").is_none());
+                parts.retain(|part| {
+                    part.get("inlineData").is_none()
+                        && !part["text"].as_str().is_some_and(is_ui_context)
+                });
             }
         }
     }

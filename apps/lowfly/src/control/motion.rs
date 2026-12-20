@@ -41,6 +41,7 @@ pub(super) fn goal(action: Action) -> Result<MotorGoal, ControlError> {
     let valid = |target: &Target| match target {
         Target::Point(point) => canvas::point(*point),
         Target::Query(query) => !query.trim().is_empty(),
+        Target::Element { id, .. } => *id > 0,
     };
     if !match &goal {
         MotorGoal::Drag { from, to } => valid(from) && valid(to),
