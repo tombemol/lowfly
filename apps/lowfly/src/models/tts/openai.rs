@@ -5,6 +5,8 @@ use crate::models::{Ctx, ModelError, ProfileConfig};
 
 use super::{Tts, frame, parse_pcm_response, request_timeout};
 
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 pub struct OpenAiSpeechHttp {
     client: reqwest::Client,
     endpoint: String,
@@ -29,11 +31,22 @@ impl OpenAiSpeechHttp {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(ModelError::Config("TTS requires an HTTP endpoint".into()));
         }
+        let model = profile.model.clone().unwrap_or_else(|| "tts-1".into());
+        let voice = if model.eq_ignore_ascii_case("kokoro")
+            && profile
+                .language
+                .as_deref()
+                .is_some_and(|language| language.eq_ignore_ascii_case("pt-BR"))
+        {
+            "pf_dora"
+        } else {
+            "alloy"
+        };
         Ok(Self {
             client: reqwest::Client::new(),
             endpoint,
-            model: profile.model.clone().unwrap_or_else(|| "tts-1".into()),
-            voice: "alloy".into(),
+            model,
+            voice: voice.into(),
             api_key: api_key.map(str::to_owned),
         })
     }
@@ -80,9 +93,8 @@ impl OpenAiSpeechHttp {
             let bytes = tokio::select! {
                 biased;
                 _ = ctx.cancellation_token.cancelled() => return Err(ModelError::Cancelled),
-                bytes = tokio::time::timeout(request_timeout(&ctx), response.bytes()) => {
-                    bytes.map_err(|_| ModelError::DeadlineExceeded)?
-                        .map_err(|error| ModelError::Transport(error.to_string()))?
+                bytes = tokio::time::timeout(request_timeout(&ctx), read_response_body(response)) => {
+                    bytes.map_err(|_| ModelError::DeadlineExceeded)??
                 }
             };
             if ctx.cancellation_token.is_cancelled() {
@@ -92,6 +104,39 @@ impl OpenAiSpeechHttp {
         }
         .boxed()
     }
+}
+
+async fn read_response_body(mut response: reqwest::Response) -> Result<Vec<u8>, ModelError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(ModelError::Protocol(
+            "TTS response exceeds the 16 MiB limit".into(),
+        ));
+    }
+    let initial_capacity = response
+        .content_length()
+        .unwrap_or(0)
+        .min(MAX_RESPONSE_BYTES as u64) as usize;
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| ModelError::Transport(error.to_string()))?
+    {
+        let new_len = bytes
+            .len()
+            .checked_add(chunk.len())
+            .ok_or_else(|| ModelError::Protocol("TTS response is too large".into()))?;
+        if new_len > MAX_RESPONSE_BYTES {
+            return Err(ModelError::Protocol(
+                "TTS response exceeds the 16 MiB limit".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 impl Tts for OpenAiSpeechHttp {
@@ -106,14 +151,43 @@ impl Tts for OpenAiSpeechHttp {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenAiSpeechHttp, Tts};
+    use super::{MAX_RESPONSE_BYTES, OpenAiSpeechHttp, Tts};
     use crate::{
         control::ExecutionMode,
-        models::{Ctx, ProfileConfig},
+        models::{Ctx, ModelError, ProfileConfig},
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
+
+    fn test_context() -> Ctx {
+        Ctx {
+            budget: None,
+            memory: Default::default(),
+            execution_mode: ExecutionMode::default(),
+            command_origin: None,
+            session_id: "test".into(),
+            generation_id: 1,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            cancellation_token: CancellationToken::new(),
+        }
+    }
+
+    fn test_profile(endpoint: String) -> ProfileConfig {
+        ProfileConfig {
+            adapter: "openai-speech".into(),
+            model: Some("fixture-tts".into()),
+            endpoint: Some(endpoint),
+            api_key_env: None,
+            language: None,
+            stream_sse: None,
+            thinking: None,
+            reasoning_effort: None,
+            cache: None,
+            timeout_secs: None,
+            vision_max_edge: None,
+        }
+    }
 
     #[test]
     fn kokoro_uses_a_brazilian_portuguese_voice_when_requested() {
@@ -203,6 +277,70 @@ mod tests {
         };
         let frames = tts.synthesize(ctx, "Olá.".into()).await.unwrap();
         assert_eq!(frames.concat(), [123, -321]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn openai_speech_rejects_an_oversized_response_from_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let mut chunk = [0_u8; 1024];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "client closed before sending request headers");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_RESPONSE_BYTES + 1
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let profile = test_profile(endpoint);
+        let tts = OpenAiSpeechHttp::new(&profile, None).unwrap();
+        let error = tts
+            .synthesize(test_context(), "oversize".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ModelError::Protocol(message) if message.contains("16 MiB")));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn openai_speech_rejects_an_oversized_chunked_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let mut chunk = [0_u8; 1024];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "client closed before sending request headers");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let response_header =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if socket.write_all(response_header).await.is_err() {
+                return;
+            }
+            let payload = vec![0; MAX_RESPONSE_BYTES + 1];
+            let chunk_header = format!("{:X}\r\n", payload.len());
+            if socket.write_all(chunk_header.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = socket.write_all(&payload).await;
+        });
+        let profile = test_profile(endpoint);
+        let tts = OpenAiSpeechHttp::new(&profile, None).unwrap();
+        let error = tts
+            .synthesize(test_context(), "oversize".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ModelError::Protocol(message) if message.contains("16 MiB")));
         server.await.unwrap();
     }
 }

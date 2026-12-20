@@ -230,7 +230,13 @@ impl Dialogue {
                     cancel,
                 } = request;
                 ctx.cancellation_token = cancel.clone();
-                match tts.synthesize(ctx, text).await {
+                let synthesis = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => continue,
+                    _ = root.cancelled() => return,
+                    result = tts.synthesize(ctx, text) => result,
+                };
+                match synthesis {
                     Ok(frames) => {
                         let mut failed = false;
                         for pcm in frames {
@@ -654,12 +660,16 @@ impl Dialogue {
 fn split_speakable(buffer: &mut String, flush: bool) -> Vec<String> {
     let mut sentences = Vec::new();
     loop {
-        let boundary = buffer
+        let punctuation = buffer
             .char_indices()
-            .find_map(|(index, character)| {
+            .enumerate()
+            .find_map(|(char_index, (index, character))| {
                 matches!(character, '.' | '!' | '?' | '\n')
-                    .then_some((index + character.len_utf8(), false))
+                    .then_some((index + character.len_utf8(), char_index + 1))
             })
+            .filter(|(_, char_count)| *char_count <= MAX_TTS_SENTENCE_CHARS);
+        let boundary = punctuation
+            .map(|(end, _)| end)
             .or_else(|| {
                 if buffer.chars().count() <= MAX_TTS_SENTENCE_CHARS {
                     return None;
@@ -673,10 +683,10 @@ fn split_speakable(buffer: &mut String, flush: bool) -> Vec<String> {
                     .rev()
                     .find(|(_, character)| character.is_whitespace())
                     .map(|(index, character)| index + character.len_utf8());
-                Some((preferred.unwrap_or(index), true))
+                Some(preferred.unwrap_or(index))
             })
-            .or_else(|| flush.then_some((buffer.len(), true)));
-        let Some((end, _forced)) = boundary else {
+            .or_else(|| if flush { Some(buffer.len()) } else { None });
+        let Some(end) = boundary else {
             break;
         };
         let rest = buffer.split_off(end);
@@ -742,7 +752,11 @@ mod tts_dialogue_tests {
         let mut buffer = format!("{}.", "word ".repeat(80));
         let sentences = split_speakable(&mut buffer, false);
         assert!(sentences.len() >= 2);
-        assert!(sentences.iter().all(|sentence| sentence.chars().count() <= 240));
+        assert!(
+            sentences
+                .iter()
+                .all(|sentence| sentence.chars().count() <= 240)
+        );
     }
 
     #[test]

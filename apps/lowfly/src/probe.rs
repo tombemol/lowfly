@@ -2,7 +2,11 @@
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    time::Duration,
+};
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -38,8 +42,30 @@ pub struct ProbeTarget<'a> {
 
 #[derive(Default)]
 pub struct ProbeCache {
-    entries: Mutex<HashMap<(String, String), ProbedCapabilities>>,
+    entries: Mutex<HashMap<ProbeCacheKey, ProbedCapabilities>>,
 }
+
+#[derive(PartialEq, Eq, Hash)]
+struct ProbeCacheKey {
+    endpoint: String,
+    model: String,
+    ollama: bool,
+    credential_fingerprint: u64,
+}
+
+impl ProbeCacheKey {
+    fn new(target: &ProbeTarget<'_>) -> Self {
+        let mut hasher = DefaultHasher::new();
+        target.api_key.hash(&mut hasher);
+        Self {
+            endpoint: target.endpoint.to_owned(),
+            model: target.model.to_owned(),
+            ollama: target.ollama,
+            credential_fingerprint: hasher.finish(),
+        }
+    }
+}
+
 impl ProbeCache {
     pub fn new() -> Self {
         Self::default()
@@ -48,16 +74,22 @@ impl ProbeCache {
         self.entries.lock().await.clear();
     }
     pub async fn probe(&self, client: &Client, target: &ProbeTarget<'_>) -> ProbedCapabilities {
-        let key = (target.endpoint.to_owned(), target.model.to_owned());
+        let key = ProbeCacheKey::new(target);
         // Hold the lock through probing so simultaneous requests do not duplicate inference.
         let mut entries = self.entries.lock().await;
         if let Some(value) = entries.get(&key) {
             return value.clone();
         }
         let value = probe_endpoint(client, target).await;
-        entries.insert(key, value.clone());
+        if cacheable(&value) {
+            entries.insert(key, value.clone());
+        }
         value
     }
+}
+
+fn cacheable(result: &ProbedCapabilities) -> bool {
+    result.text || result.model_found == Some(false)
 }
 
 fn route(endpoint: &str, ollama: bool, suffix: &str) -> Option<Url> {

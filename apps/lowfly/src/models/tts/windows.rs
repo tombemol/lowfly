@@ -140,17 +140,73 @@ fn synthesize_on_com_thread(text: &str, language: Option<&str>) -> Result<Vec<i1
 
 #[cfg(test)]
 mod tests {
-    use super::synthesize_sync;
+    use super::{SpeechSynthesizer, WindowsSpeechWinRt, synthesize_sync};
+    use crate::{
+        control::ExecutionMode,
+        models::{Ctx, tts::Tts},
+    };
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
 
-    #[test]
-    fn whitespace_synthesizes_to_silence() {
-        assert!(synthesize_sync(" \t\n", Some("pt-BR")).unwrap().is_empty());
+    fn has_installed_voice_pack() -> bool {
+        let voices = SpeechSynthesizer::AllVoices()
+            .expect("Could not enumerate installed Windows speech voices");
+        let voice_count = voices
+            .Size()
+            .expect("Could not count installed Windows speech voices");
+        if voice_count == 0 {
+            eprintln!(
+                "Skipping WinRT offline synthesis: Windows reports no installed speech voice pack"
+            );
+            return false;
+        }
+        true
     }
 
     #[test]
-    fn windows_speech_smoke_test() {
-        let pcm = synthesize_sync("Hello from DeskDive.", Some("en"))
-            .expect("Windows should synthesize with an installed or default voice");
-        assert!(!pcm.is_empty());
+    fn whitespace_synthesizes_to_silence() {
+        if !has_installed_voice_pack() {
+            return;
+        }
+        assert!(synthesize_sync(" \t\n", Some("pt-BR")).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn windows_speech_synthesizes_offline_24khz_mono_pcm16_frames() {
+        if !has_installed_voice_pack() {
+            return;
+        }
+
+        let ctx = Ctx {
+            budget: None,
+            memory: Default::default(),
+            execution_mode: ExecutionMode::default(),
+            command_origin: None,
+            session_id: "windows-tts-test".into(),
+            generation_id: 1,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            cancellation_token: CancellationToken::new(),
+        };
+        let frames = WindowsSpeechWinRt::new(None)
+            .synthesize(ctx, "Hello from DeskDive, offline voice test.".into())
+            .await
+            .expect("Windows WinRT offline speech synthesis failed");
+
+        assert!(
+            !frames.is_empty(),
+            "offline synthesis returned no PCM frames"
+        );
+        assert_eq!(super::super::RATE_HZ, 24_000);
+        assert_eq!(super::super::FRAME_SAMPLES, 480);
+        assert!(
+            frames
+                .iter()
+                .all(|frame| !frame.is_empty() && frame.len() <= 480)
+        );
+        assert!(
+            frames[..frames.len() - 1]
+                .iter()
+                .all(|frame| frame.len() == 480)
+        );
     }
 }

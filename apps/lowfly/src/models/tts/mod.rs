@@ -12,6 +12,7 @@ use super::{Ctx, ModelError, Pcm, ProfileConfig};
 
 pub const FRAME_SAMPLES: usize = 480;
 pub const RATE_HZ: u32 = 24_000;
+const MAX_RESAMPLED_SAMPLES: usize = 32_000_000;
 
 pub trait Tts: Send + Sync {
     fn enabled(&self) -> bool {
@@ -116,16 +117,26 @@ pub(super) fn parse_pcm_wav(bytes: &[u8]) -> Result<(u32, Vec<i16>), ModelError>
             "TTS returned an invalid WAV header".into(),
         ));
     }
+    let riff_end = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let riff_end = riff_end
+        .checked_add(8)
+        .ok_or_else(|| ModelError::Protocol("TTS WAV RIFF size overflowed".into()))?
+        .min(bytes.len());
+    if riff_end < 12 {
+        return Err(ModelError::Protocol(
+            "TTS WAV RIFF size did not contain a WAVE header".into(),
+        ));
+    }
     let mut format = None;
     let mut data = None;
-    let mut cursor = 12;
-    while cursor + 8 <= bytes.len() {
+    let mut cursor = 12_usize;
+    while cursor.saturating_add(8) <= riff_end {
         let id = &bytes[cursor..cursor + 4];
         let size = u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
         let start = cursor + 8;
         let end = start
             .checked_add(size)
-            .filter(|end| *end <= bytes.len())
+            .filter(|end| *end <= riff_end)
             .ok_or_else(|| ModelError::Protocol("TTS returned a truncated WAV chunk".into()))?;
         match id {
             b"fmt " if size >= 16 => {
@@ -169,24 +180,42 @@ pub(super) fn parse_pcm_wav(bytes: &[u8]) -> Result<(u32, Vec<i16>), ModelError>
 }
 
 pub(super) fn resample_to_24k(input_rate: u32, pcm: &[i16]) -> Result<Vec<i16>, ModelError> {
-    if input_rate == 0 {
+    if !(8_000..=192_000).contains(&input_rate) {
         return Err(ModelError::Protocol(
-            "TTS WAV had a zero sample rate".into(),
+            "TTS WAV sample rate must be between 8 kHz and 192 kHz".into(),
         ));
     }
+    let output_len = resampled_output_len(pcm.len(), input_rate)?;
     if input_rate == RATE_HZ {
         return Ok(pcm.to_vec());
     }
     let mut converter = crate::audio::rate::Converter::new(input_rate, RATE_HZ);
-    let mut output = Vec::with_capacity(
-        (pcm.len() as u64 * u64::from(RATE_HZ) / u64::from(input_rate)) as usize,
-    );
+    let mut output = Vec::with_capacity(output_len);
     for &sample in pcm {
         converter.push(f32::from(sample) / f32::from(i16::MAX), |sample| {
             output.push((sample * f32::from(i16::MAX)).round() as i16);
         });
     }
     Ok(output)
+}
+
+fn resampled_output_len(input_samples: usize, input_rate: u32) -> Result<usize, ModelError> {
+    if !(8_000..=192_000).contains(&input_rate) {
+        return Err(ModelError::Protocol(
+            "TTS WAV sample rate must be between 8 kHz and 192 kHz".into(),
+        ));
+    }
+    let numerator = input_samples
+        .checked_mul(RATE_HZ as usize)
+        .ok_or_else(|| ModelError::Protocol("Resampled TTS response is too large".into()))?;
+    let rate = input_rate as usize;
+    let output_len = numerator / rate + usize::from(!numerator.is_multiple_of(rate));
+    if output_len > MAX_RESAMPLED_SAMPLES {
+        return Err(ModelError::Protocol(
+            "Resampled TTS response exceeds the 32 million sample limit".into(),
+        ));
+    }
+    Ok(output_len)
 }
 
 pub(super) fn request_timeout(ctx: &Ctx) -> Duration {
@@ -196,7 +225,10 @@ pub(super) fn request_timeout(ctx: &Ctx) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::{FRAME_SAMPLES, frame, parse_pcm_response, parse_pcm_wav, resample_to_24k};
+    use super::{
+        FRAME_SAMPLES, MAX_RESAMPLED_SAMPLES, frame, parse_pcm_response, parse_pcm_wav,
+        resample_to_24k, resampled_output_len,
+    };
 
     fn wav(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -262,5 +294,26 @@ mod tests {
         // A data chunk beyond RIFF's declared end is not part of the WAVE.
         bytes[4..8].copy_from_slice(&4_u32.to_le_bytes());
         assert!(parse_pcm_wav(&bytes).is_err());
+    }
+
+    #[test]
+    fn wav_parser_respects_the_declared_riff_boundary() {
+        let mut bytes = wav(24_000, 1, &[3, -4]);
+        // A valid data chunk past the RIFF boundary must not be read.
+        bytes[4..8].copy_from_slice(&16_u32.to_le_bytes());
+        assert!(parse_pcm_wav(&bytes).is_err());
+
+        let mut trailing = wav(24_000, 1, &[3, -4]);
+        trailing.extend_from_slice(b"junk outside RIFF");
+        assert_eq!(parse_pcm_wav(&trailing).unwrap(), (24_000, vec![3, -4]));
+    }
+
+    #[test]
+    fn resampling_rejects_unreasonable_rates_and_output_sizes() {
+        for rate in [1, 7_999, 192_001] {
+            assert!(resample_to_24k(rate, &[1]).is_err());
+        }
+        assert!(resampled_output_len(MAX_RESAMPLED_SAMPLES / 3 + 1, 8_000).is_err());
+        assert_eq!(resampled_output_len(8_000, 8_000).unwrap(), 24_000);
     }
 }
