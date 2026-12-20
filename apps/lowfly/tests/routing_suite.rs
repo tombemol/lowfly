@@ -273,6 +273,48 @@ endpoint = "http://{}/v1"
 }
 
 #[tokio::test]
+async fn transcription_uses_portuguese_language_and_skips_stream_probe() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = RoutingConfig::from_toml_str(&format!(
+        r#"
+[routing]
+speech = "local"
+brain = "disabled"
+motor = "direct"
+verify = "os"
+
+[profiles.local]
+adapter = "openai-transcribe"
+model = "large-v3"
+endpoint = "http://{}/v1"
+language = "pt-BR"
+stream_sse = false
+"#,
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let models = build_models(&config).unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _, body) = read_request(&listener, "audio/transcriptions").await;
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("name=\"language\"\r\n\r\npt\r\n"));
+        assert!(!body.contains("name=\"stream\""));
+        respond(socket, "application/json", r#"{"text":"olá"}"#).await;
+        assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err());
+    });
+    let events = models
+        .speech
+        .open(ctx(), stream::iter([vec![1024]]).boxed())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(events.contains(&SpeechEvent::Final("olá".into())));
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn aggregate_routes_the_four_traits_and_keeps_clipboard_comparisons_local() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let profile: ProfileConfig = toml::from_str(&format!(

@@ -708,8 +708,10 @@ fn cancel_tts_state(
 
 #[cfg(test)]
 mod tts_dialogue_tests {
-    use super::{cancel_tts_state, split_speakable};
-    use std::collections::VecDeque;
+    use super::{Dialogue, TtsOutputValue, TtsRequest, cancel_tts_state, split_speakable};
+    use crate::models::{Ctx, ModelError, Pcm, tts::Tts};
+    use std::{collections::VecDeque, sync::Arc, time::Duration};
+    use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
     #[test]
@@ -736,6 +738,14 @@ mod tts_dialogue_tests {
     }
 
     #[test]
+    fn distant_punctuation_does_not_bypass_the_sentence_length_limit() {
+        let mut buffer = format!("{}.", "word ".repeat(80));
+        let sentences = split_speakable(&mut buffer, false);
+        assert!(sentences.len() >= 2);
+        assert!(sentences.iter().all(|sentence| sentence.chars().count() <= 240));
+    }
+
+    #[test]
     fn barge_in_cancels_synthesis_and_clears_unspoken_sentences() {
         let root = CancellationToken::new();
         let mut active = root.child_token();
@@ -749,6 +759,84 @@ mod tts_dialogue_tests {
         assert!(pending.is_empty());
         assert_eq!(count, 0);
         assert!(!active.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn tts_worker_interrupts_a_stuck_provider_and_skips_cancelled_sentences() {
+        struct StuckTts(mpsc::UnboundedSender<String>);
+        impl Tts for StuckTts {
+            fn synthesize(
+                &self,
+                _: Ctx,
+                text: String,
+            ) -> futures::future::BoxFuture<'static, Result<Vec<Pcm>, ModelError>> {
+                let started = self.0.clone();
+                Box::pin(async move {
+                    started.send(text.clone()).unwrap();
+                    if text == "first" {
+                        std::future::pending().await
+                    } else {
+                        Ok(vec![vec![42]])
+                    }
+                })
+            }
+        }
+
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let root = CancellationToken::new();
+        let (requests, mut outputs) =
+            Dialogue::start_tts_worker(Arc::new(StuckTts(started_tx)), root.clone());
+        let cancelled = root.child_token();
+        let ctx = Ctx {
+            budget: None,
+            memory: Default::default(),
+            execution_mode: Default::default(),
+            command_origin: None,
+            session_id: "tts-test".into(),
+            generation_id: 1,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            cancellation_token: root.clone(),
+        };
+        for text in ["first", "obsolete"] {
+            requests
+                .send(TtsRequest {
+                    turn_id: 1,
+                    text: text.into(),
+                    ctx: ctx.clone(),
+                    cancel: cancelled.child_token(),
+                })
+                .await
+                .ok()
+                .unwrap();
+        }
+        assert_eq!(started_rx.recv().await.as_deref(), Some("first"));
+        cancelled.cancel();
+        requests
+            .send(TtsRequest {
+                turn_id: 2,
+                text: "replacement".into(),
+                ctx,
+                cancel: root.child_token(),
+            })
+            .await
+            .ok()
+            .unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+            .await
+            .expect("cancelled synthesis must not block the next sentence");
+        assert_eq!(next.as_deref(), Some("replacement"));
+        loop {
+            let output = tokio::time::timeout(Duration::from_secs(1), outputs.recv())
+                .await
+                .expect("replacement audio must arrive promptly")
+                .unwrap();
+            if output.cancel.is_cancelled() {
+                continue;
+            }
+            assert_eq!(output.turn_id, 2);
+            assert!(matches!(output.value, TtsOutputValue::Frame(ref pcm) if pcm == &[42]));
+            break;
+        }
     }
 }
 

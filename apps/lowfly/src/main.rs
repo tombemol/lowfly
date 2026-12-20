@@ -1280,6 +1280,29 @@ fn appkit_only_starts_for_commands_that_use_the_hud() {
     assert!(check(&["deskdive", "daemon", "run"]));
 }
 
+#[cfg(all(test, target_os = "windows"))]
+mod track_b_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn configured_whisper_sidecar_is_not_disabled_for_missing_cloud_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("whisper-server.exe");
+        let model = dir.path().join("whisper.bin");
+        std::fs::write(&executable, []).unwrap();
+        std::fs::write(&model, []).unwrap();
+        let mut app = AppConfig::from_toml_str(
+            "version=1\n[routing]\nspeech='local'\n[providers.local]\nkind='whisper'\nmodel='whisper-1'",
+        )
+        .unwrap();
+        app.sidecars.whisper_server = Some(executable.to_string_lossy().into_owned());
+        app.sidecars.whisper_model = Some(model.to_string_lossy().into_owned());
+        let store = EnvFileStore::new(dir.path().join("env"));
+        configure_host_roles(&mut app, &store, false).unwrap();
+        assert_eq!(app.routing.speech.provider(), "local");
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use deskdive::session::{Control, How, Outcome, Session};

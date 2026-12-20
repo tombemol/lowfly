@@ -590,6 +590,83 @@ async fn controlled_short_noise_stays_silent_and_wake_never_feeds_a_cloud_recogn
 #[path = "control_support.rs"]
 pub mod support;
 
+#[tokio::test]
+async fn speech_started_flushes_playback_and_cancels_queued_tts_with_wake_enabled() {
+    use deskdive::{
+        control::{ControlConfig, start_control},
+        models::{BrainEvent, ModelBundle, ModelError, NoopDecider, Pcm, tts::Tts},
+    };
+    struct TestTts(tokio::sync::mpsc::UnboundedSender<(String, tokio_util::sync::CancellationToken)>);
+    impl Tts for TestTts {
+        fn synthesize(&self, ctx: Ctx, text: String) -> futures::future::BoxFuture<'static, Result<Vec<Pcm>, ModelError>> {
+            let started = self.0.clone();
+            Box::pin(async move {
+                started.send((text.clone(), ctx.cancellation_token)).unwrap();
+                if text == "Second." {
+                    std::future::pending().await
+                } else {
+                    Ok(vec![vec![1; 480]])
+                }
+            })
+        }
+    }
+
+    let recorder = support::Recorder::listening(false);
+    let io = recorder.io.clone();
+    let (started, mut synthesis) = tokio::sync::mpsc::unbounded_channel();
+    let control = start_control(
+        ControlConfig {
+            wake_enabled: true,
+            wake_words: vec!["Dive".into()],
+            ..support::config()
+        },
+        io.clone(),
+        recorder.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            tts: Arc::new(TestTts(started)),
+            speech: recorder.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            decider: Arc::new(NoopDecider),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    control.command("Describe what you see".into()).await.unwrap();
+    let brain = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some((_, events)) = io.brains.lock().unwrap().first() {
+                break events.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    brain.unbounded_send(BrainEvent::TextDelta("First. Second. Third.".into())).unwrap();
+    let (first, _) = tokio::time::timeout(Duration::from_secs(2), synthesis.recv()).await.unwrap().unwrap();
+    let (second, cancelled) = tokio::time::timeout(Duration::from_secs(2), synthesis.recv()).await.unwrap().unwrap();
+    assert_eq!((first.as_str(), second.as_str()), ("First.", "Second."));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !io.trace.lock().unwrap().contains(&"play") {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let flushes = io.trace.lock().unwrap().iter().filter(|event| **event == "flush").count();
+    recorder.recognition.push(Ok(SpeechEvent::SpeechStarted));
+    tokio::time::timeout(Duration::from_secs(2), cancelled.cancelled()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while io.trace.lock().unwrap().iter().filter(|event| **event == "flush").count() == flushes {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("speech onset must flush already submitted audio");
+    assert!(tokio::time::timeout(Duration::from_millis(100), synthesis.recv()).await.is_err());
+    control.stop().await.unwrap();
+}
+
 async fn reviewing(
     early_asr_ms: u64,
 ) -> (
