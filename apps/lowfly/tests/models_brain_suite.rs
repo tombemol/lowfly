@@ -5679,3 +5679,241 @@ async fn sent_jpeg_dimensions_and_coordinate_spaces() {
         None
     );
 }
+
+#[tokio::test]
+async fn hybrid_stage3_ui_list_is_current_and_omits_passwords() {
+    use deskdive::desktop::UiElement;
+
+    fn with_elements(mut input: BrainInput, label: &str) -> BrainInput {
+        if let BrainInput::Observation { observation, .. } = &mut input {
+            observation.ui_elements = vec![
+                UiElement {
+                    name: Some(label.into()),
+                    control_type: Some(50000),
+                    bounds: Some(Rect { x: 5, y: 5, width: 10, height: 10 }),
+                    is_password: Some(false),
+                    ..Default::default()
+                },
+                UiElement {
+                    name: Some("SECRET_PASSWORD_VALUE".into()),
+                    control_type: Some(50004),
+                    bounds: Some(Rect { x: 20, y: 5, width: 10, height: 10 }),
+                    is_password: Some(true),
+                    ..Default::default()
+                },
+            ];
+        }
+        input
+    }
+
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let server = tokio::spawn(async move {
+        let first = Request::read(&listener).await;
+        let body = first.json().to_string();
+        assert!(body.contains("FirstSave"), "{body}");
+        assert!(!body.contains("SECRET_PASSWORD_VALUE"), "{body}");
+        first.chat(&[json!({"content":"first done"})], "stop").await;
+
+        let second = Request::read(&listener).await;
+        let body = second.json().to_string();
+        assert!(body.contains("SecondSave"), "{body}");
+        assert!(!body.contains("FirstSave"), "{body}");
+        assert!(!body.contains("SECRET_PASSWORD_VALUE"), "{body}");
+        second.chat(&[json!({"content":"second done"})], "stop").await;
+    });
+    run(&*model, vec![
+        with_elements(frame(1, 64, 48), "FirstSave"),
+        BrainInput::Text("first".into()),
+        with_elements(frame(2, 64, 48), "SecondSave"),
+        BrainInput::Text("second".into()),
+    ]).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn hybrid_stage3_element_ids_are_accepted_in_direct_mode() {
+    let listener = bind().await;
+    let model = brain::build_with_vision(
+        &profile(&listener, "openai-compat"), None, brain::MotorMode::Direct, Default::default(),
+    ).unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let request = Request::read(&listener).await;
+            request.chat(&[chat_tool("element", "click", r#"{"target":{"element_id":1}}"#)], "tool_calls").await;
+        }
+    });
+    let events = run(&*model, vec![frame(1, 64, 48), BrainInput::Text("click".into())]).await;
+    let target = events.iter().find_map(|event| match event {
+        BrainEvent::Update { update: Update::Ready(Action::Click { target, .. }), .. } => Some(target),
+        _ => None,
+    }).expect("expected element click");
+    assert_eq!(serde_json::to_value(target).unwrap()["element"]["id"], 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn hybrid_stage3_uses_resized_jpeg_dimensions_for_pixel_targets() {
+    let listener = bind().await;
+    let mut p = profile(&listener, "openai-compat");
+    p.model = Some("Qwen/Qwen2.5-VL-7B".into());
+    let model = brain::build_with_vision(&p, None, brain::MotorMode::Direct,
+        brain::Vision { vision_max_edge: 160, ..Default::default() }).unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let request = Request::read(&listener).await;
+            request.chat(&[chat_tool("pixel", "click", r#"{"target":{"point":{"x":80,"y":22.5}}}"#)], "tool_calls").await;
+        }
+    });
+    let events = run(&*model, vec![frame(1, 320, 180), BrainInput::Text("click".into())]).await;
+    assert!(events.iter().any(|event| matches!(event,
+        BrainEvent::Update { update: Update::Ready(Action::Click { target: Target::Point(NormPoint { x, y }), .. }), .. }
+        if (*x - 0.5).abs() < 1e-9 && (*y - 0.25).abs() < 1e-9
+    )), "{events:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn hybrid_stage3_local_text_fallback_obeys_tool_validation_and_native_precedence() {
+    for case in ["valid", "invalid", "native"] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let request = Request::read(&listener).await;
+                let text = match case {
+                    "valid" => r#"<tool_call>{"name":"click","arguments":{"target":{"point":{"x":0.5,"y":0.25}}}}</tool_call>"#,
+                    "invalid" => "```json\n{\"name\":\"click\",\"arguments\":{\"target\":{\"point\":{\"x\":2,\"y\":0}}}}\n```",
+                    _ => r#"<tool_call>{"name":"stop","arguments":{}}</tool_call>"#,
+                };
+                let mut delta = json!({"content":text});
+                if case == "native" {
+                    delta["tool_calls"] = chat_tool("native", "wait", r#"{"ms":1}"#)["tool_calls"].clone();
+                }
+                request.chat(&[delta], if case == "native" { "tool_calls" } else { "stop" }).await;
+            }
+        });
+        let result = model.open(context(), stream::iter([BrainInput::Text("go".into())]).boxed())
+            .try_collect::<Vec<_>>().await;
+        match case {
+            "valid" => assert!(result.unwrap().iter().any(|event| matches!(event,
+                BrainEvent::Update { update: Update::Ready(Action::Click { .. }), .. }))),
+            "invalid" => assert!(matches!(result, Err(ModelError::Protocol(_)))),
+            _ => {
+                let events = result.unwrap();
+                assert!(events.iter().any(|event| matches!(event,
+                    BrainEvent::Update { update: Update::Ready(Action::Wait(_)), .. })));
+                assert!(!events.iter().any(|event| matches!(event,
+                    BrainEvent::Update { update: Update::Ready(Action::Stop), .. })));
+            }
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn hybrid_stage3_coordinate_conventions_apply_across_http_adapters() {
+    for (adapter, model_id, x, y) in [
+        ("openai-compat", "Qwen3-VL-8B", 500.0, 250.0),
+        ("openai-responses", "Qwen3-VL-8B", 500.0, 250.0),
+        ("gemini-http", "gemini-2.5-flash", 500.0, 250.0),
+        ("ollama", "UI-TARS-1.5", 80.0, 22.5),
+        ("anthropic", "Qwen2.5-VL-7B", 80.0, 22.5),
+        ("openai-compat", "unknown", 500.0, 250.0),
+    ] {
+        let listener = bind().await;
+        let mut p = profile(&listener, adapter);
+        p.model = Some(model_id.into());
+        let model = brain::build_with_vision(&p, None, brain::MotorMode::Direct, Default::default()).unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let request = Request::read(&listener).await;
+                let args = json!({"target":{"point":{"x":x,"y":y}}});
+                match adapter {
+                    "openai-responses" => {
+                        let item = json!({"type":"response.output_item.done","output_index":0,
+                            "item":{"type":"function_call","call_id":"pixel","name":"click","arguments":args.to_string()}});
+                        request.respond("text/event-stream", &format!("data: {item}\n\ndata: {{\"type\":\"response.completed\"}}\n\n")).await;
+                    }
+                    "gemini-http" => request.respond("application/json", &json!({"candidates":[{
+                        "content":{"role":"model","parts":[{"functionCall":{"name":"click","args":args}}]},
+                        "finishReason":"STOP"}]}).to_string()).await,
+                    "ollama" => request.respond("application/json", &json!({"message":{"tool_calls":[{
+                        "function":{"name":"click","arguments":args}}]},"done":true}).to_string()).await,
+                    "anthropic" => {
+                        let block = json!({"type":"content_block_start","content_block":{
+                            "type":"tool_use","name":"click","id":"pixel","input":args}});
+                        request.respond("text/event-stream", &format!("data: {block}\n\ndata: {{\"type\":\"message_stop\"}}\n\n")).await;
+                    }
+                    _ => request.chat(&[chat_tool("pixel", "click", &args.to_string())], "tool_calls").await,
+                }
+            }
+        });
+        let events = run(&*model, vec![frame(1, 160, 90), BrainInput::Text("click".into())]).await;
+        assert!(events.iter().any(|event| matches!(event,
+            BrainEvent::Update { update: Update::Ready(Action::Click { target: Target::Point(NormPoint { x, y }), .. }), .. }
+            if (*x - 0.5).abs() < 1e-9 && (*y - 0.25).abs() < 1e-9
+        )), "{adapter}: {events:?}");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn hybrid_stage3_out_of_frame_pixel_coordinates_do_not_fall_back_to_norm1000() {
+    let listener = bind().await;
+    let mut p = profile(&listener, "openai-compat");
+    p.model = Some("UI-TARS-1.5".into());
+    let model = brain::build(&p, None).unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            Request::read(&listener).await.chat(&[chat_tool("outside", "click",
+                r#"{"target":{"point":{"x":161,"y":10}}}"#)], "tool_calls").await;
+        }
+    });
+    let result = model.open(context(), stream::iter([frame(1, 160, 90), BrainInput::Text("click".into())]).boxed())
+        .try_collect::<Vec<_>>().await;
+    assert!(matches!(result, Err(ModelError::Protocol(_))), "{result:?}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn hybrid_stage3_ui_lists_are_pruned_across_http_adapters() {
+    use deskdive::desktop::UiElement;
+    fn element_frame(id: u64, name: &str) -> BrainInput {
+        let mut input = frame(id, 64, 48);
+        if let BrainInput::Observation { observation, .. } = &mut input {
+            observation.ui_elements.push(UiElement {
+                name: Some(name.into()), control_type: Some(50000),
+                bounds: Some(Rect { x: 5, y: 5, width: 10, height: 10 }),
+                is_password: Some(false), ..Default::default()
+            });
+        }
+        input
+    }
+    for adapter in ["openai-compat", "openai-responses", "gemini-http", "ollama", "anthropic"] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, adapter), None).unwrap();
+        let server = tokio::spawn(async move {
+            for round in 0..2 {
+                let request = Request::read(&listener).await;
+                let body = request.json().to_string();
+                assert!(body.contains(if round == 0 { "OnlyFirst" } else { "OnlySecond" }), "{adapter}: {body}");
+                if round == 1 { assert!(!body.contains("OnlyFirst"), "{adapter}: {body}"); }
+                match adapter {
+                    "openai-responses" => request.respond("text/event-stream", concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                        "data: {\"type\":\"response.completed\"}\n\n")).await,
+                    "gemini-http" => request.respond("application/json", r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#).await,
+                    "ollama" => request.respond("application/json", r#"{"message":{"content":"ok"},"done":true}"#).await,
+                    "anthropic" => request.respond("text/event-stream", concat!(
+                        "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+                        "data: {\"type\":\"message_stop\"}\n\n")).await,
+                    _ => request.chat(&[json!({"content":"ok"})], "stop").await,
+                }
+            }
+        });
+        run(&*model, vec![element_frame(1, "OnlyFirst"), BrainInput::Text("first".into()),
+            element_frame(2, "OnlySecond"), BrainInput::Text("second".into())]).await;
+        server.await.unwrap();
+    }
+}

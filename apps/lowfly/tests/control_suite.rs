@@ -28,6 +28,105 @@ use tokio::time::{Instant, timeout};
 
 use support::*;
 
+struct HybridUiaDesktop {
+    io: Arc<Harness>,
+    elements: Arc<Mutex<Vec<deskdive::desktop::UiElement>>>,
+}
+
+impl DesktopBackend for HybridUiaDesktop {
+    fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        Box::pin(async move {
+            let mut observation = self.io.observe(request).await?;
+            observation.ui_elements = self.elements.lock().unwrap().clone();
+            Ok(observation)
+        })
+    }
+    fn apply(&self, id: u64, primitive: Primitive, token: tokio_util::sync::CancellationToken) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        self.io.apply(id, primitive, token)
+    }
+    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> { self.io.events() }
+    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> { self.io.release_all_inputs() }
+    fn capabilities(&self) -> Capabilities { self.io.capabilities() }
+}
+
+async fn hybrid_uia_control(label: &str) -> (Arc<Harness>, Arc<Mutex<Vec<deskdive::desktop::UiElement>>>, ControlHandle) {
+    use deskdive::desktop::UiElement;
+    let io = Arc::new(Harness::default());
+    let elements = Arc::new(Mutex::new(vec![UiElement {
+        name: Some(label.into()),
+        control_type: Some(50000),
+        bounds: Some(Rect { x: 80, y: 120, width: 21, height: 11 }),
+        is_password: Some(false),
+        ..Default::default()
+    }]));
+    let desktop = Arc::new(HybridUiaDesktop { io: io.clone(), elements: elements.clone() });
+    let control = start_control(config(), desktop, io.clone(), Some(io.clone()), ModelBundle {
+        tts: Arc::new(deskdive::models::tts::Disabled),
+        decider: Arc::new(NoopDecider), speech: io.clone(), brain: io.clone(),
+        motor: io.clone(), verify: io.clone(), capabilities: io.capabilities,
+    }).await.unwrap();
+    control.observe(CaptureRequest { include_ui_tree: true, ..Default::default() }).await.unwrap();
+    (io, elements, control)
+}
+
+fn hybrid_element_click(id: u32, hint: Option<&str>) -> Update {
+    let target = serde_json::from_value(serde_json::json!({"element":{"id":id,"label_hint":hint}})).unwrap();
+    Update::Ready(Action::Click { target, button: MouseButton::Left, count: 1 })
+}
+
+#[tokio::test]
+async fn hybrid_stage3_click_resolves_element_on_its_observation_without_motor() {
+    let (io, elements, control) = hybrid_uia_control("Save").await;
+    elements.lock().unwrap().insert(0, deskdive::desktop::UiElement {
+        name: Some("Private".into()), control_type: Some(50004), is_password: Some(true),
+        bounds: Some(Rect { x: 20, y: 20, width: 10, height: 10 }), ..Default::default()
+    });
+    control.observe(CaptureRequest { include_ui_tree: true, ..Default::default() }).await.unwrap();
+    let result = submit(&control, hybrid_element_click(1, None)).await.unwrap();
+    assert!(matches!(&result, ResultMsg::Verified(_)), "{result:?}");
+    let applied = io.applied.lock().unwrap();
+    let [(_, Primitive::Click { point, .. })] = applied.as_slice() else { panic!("{applied:?}") };
+    assert_eq!(point.to_pixel(Rect { x: -20, y: 10, width: 640, height: 480 }).unwrap(), (90, 125));
+    assert!(io.goals.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hybrid_stage3_unknown_element_fails_without_actuation() {
+    let (io, _, control) = hybrid_uia_control("Save").await;
+    let result = submit(&control, hybrid_element_click(99, None)).await;
+    assert!(result.is_err() || matches!(&result, Ok(ResultMsg::Failed(_) | ResultMsg::Nack { .. })), "{result:?}");
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hybrid_stage3_destructive_element_requires_review_and_rechecks_identity() {
+    let (io, elements, control) = hybrid_uia_control("Delete file").await;
+    let id = review(&control, hybrid_element_click(1, Some("Save"))).await;
+    assert!(io.applied.lock().unwrap().is_empty());
+    elements.lock().unwrap()[0].name = Some("Different button".into());
+    let result = click_confirm(&io, &control, id).await.unwrap();
+    assert!(matches!(&result, ResultMsg::Failed(_)), "{result:?}");
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hybrid_stage3_destructive_hint_also_requires_review() {
+    let (io, _, control) = hybrid_uia_control("Save").await;
+    let id = review(&control, hybrid_element_click(1, Some("Delete file"))).await;
+    assert!(io.applied.lock().unwrap().is_empty());
+    control.cancel_review(id).await.unwrap();
+}
+
+#[test]
+fn hybrid_stage3_action_block_cannot_reuse_element_ids_after_an_earlier_step() {
+    let target = serde_json::from_value(serde_json::json!({"element":{"id":1}})).unwrap();
+    let block = ActionBlock::new(vec![
+        ActionBlockStep::Wait { ms: 1 },
+        ActionBlockStep::Click { target, button: MouseButton::Left, count: 1 },
+    ]);
+    assert!(block.is_err());
+}
+
 fn withdraw(command_id: impl Into<String>) -> BrainEvent {
     BrainEvent::ToolWithdrawn {
         command_id: command_id.into(),
