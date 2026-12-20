@@ -420,7 +420,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "静音",
             "消音",
             "음소거",
-            "Silenciar",
+            "Silenciar microfone",
             "Silenciar",
             "Выкл. микрофон",
         ],
@@ -704,7 +704,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "マイクオン",
             "마이크 켬",
             "Micro activo",
-            "Mic ligado",
+            "Microfone ativo",
             "Микр. вкл.",
         ],
         PanelMicOff => [
@@ -713,7 +713,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "マイクオフ",
             "마이크 끔",
             "Micro mudo",
-            "Mic mudo",
+            "Microfone silenciado",
             "Микр. выкл.",
         ],
         PanelMicUnmute => [
@@ -722,7 +722,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "消音解除",
             "음소거 해제",
             "Activar micro",
-            "Ativar mic",
+            "Ativar microfone",
             "Вкл. микрофон",
         ],
         PanelTrayOnly => [
@@ -1695,7 +1695,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Протокол",
         ],
         ModelsEndpoint => [
-            "Endpoint",
+            "Endereço",
             "接口地址",
             "エンドポイント",
             "엔드포인트",
@@ -1722,7 +1722,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Размышления",
         ],
         ModelsWorkspace => [
-            "Workspace ID",
+            "ID do workspace",
             "Workspace ID",
             "Workspace ID",
             "Workspace ID",
@@ -1736,7 +1736,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "API キー",
             "API 키",
             "Clave API",
-            "Chave API",
+            "Chave de API",
             "Ключ API",
         ],
         ModelsBind => [
@@ -1808,7 +1808,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Qwen 3.8 には Workspace ID または接続先が必要です。",
             "Qwen 3.8에는 Workspace ID 또는 주소가 필요합니다.",
             "Qwen 3.8 requiere ID de espacio o endpoint.",
-            "Qwen 3.8 exige Workspace ID ou endpoint.",
+            "Qwen 3.8 exige o ID do workspace ou um endereço personalizado.",
             "Для Qwen 3.8 нужен ID пространства или свой адрес.",
         ],
         ModelsInvalidRoute => [
@@ -2000,7 +2000,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "OpenAI 互換",
             "OpenAI 호환",
             "OpenAI compatible",
-            "Compatível OpenAI",
+            "Compatível com OpenAI",
             "Совместимый с OpenAI",
         ],
         ProtocolOpenAiResponses => [
@@ -2084,7 +2084,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "OpenAI 判定 API",
             "OpenAI 판단 API",
             "OpenAI decisiones",
-            "OpenAI decisões",
+            "Decisões da OpenAI",
             "Решения OpenAI",
         ],
         ProtocolOpenAiTranscribe => [
@@ -2093,7 +2093,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "OpenAI 文字起こし",
             "OpenAI 음성 전사",
             "OpenAI transcripción",
-            "OpenAI transcrição",
+            "Transcrição da OpenAI",
             "Распознавание OpenAI",
         ],
         ProtocolOpenAiGrounding => [
@@ -2102,7 +2102,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "OpenAI 位置特定",
             "OpenAI 화면 위치",
             "OpenAI ubicación",
-            "OpenAI localização",
+            "Localização visual da OpenAI",
             "Наведение OpenAI",
         ],
         ProtocolVlaMsgpack => [
@@ -3770,7 +3770,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Jingyin",
             "Shouon",
             "Eumsogeo",
-            "Silenciar",
+            "Silenciar microfone",
             "Silenciar",
             "Vykl. mikrofon",
         ],
@@ -4045,7 +4045,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Maiku on",
             "Maikeu kyeom",
             "Micro activo",
-            "Mic ligado",
+            "Microfone ativo",
             "Mikr. vkl.",
         ],
         PanelMicOff => [
@@ -4054,7 +4054,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Maiku ofu",
             "Maikeu kkeum",
             "Micro mudo",
-            "Mic mudo",
+            "Microfone silenciado",
             "Mikr. vykl.",
         ],
         PanelMicUnmute => [
@@ -4063,7 +4063,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Shouon kaijo",
             "Eumsogeo haeje",
             "Activar micro",
-            "Ativar mic",
+            "Ativar microfone",
             "Vkl. mikrofon",
         ],
         PanelTrayOnly => [
@@ -4996,7 +4996,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Protokol",
         ],
         ModelsEndpoint => [
-            "Endpoint",
+            "Endereco",
             "Dizhi",
             "Endopointo",
             "Endeupeointeu",
@@ -5023,7 +5023,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Razmyshleniya",
         ],
         ModelsWorkspace => [
-            "Workspace ID",
+            "ID do workspace",
             "Workspace ID",
             "Workspace ID",
             "Workspace ID",
@@ -5037,7 +5037,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "API kii",
             "API ki",
             "Clave API",
-            "Chave API",
+            "Chave de API",
             "Klyuch API",
         ],
         ModelsBind => [
@@ -5109,7 +5109,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Workspace ID matawa adoresu hissu.",
             "Workspace ID hogeun juso pilyo.",
             "Requiere ID espacio o endpoint.",
-            "Exige Workspace ID ou endpoint.",
+            "Exige o ID do workspace ou um endereco personalizado.",
             "Dlya Qwen 3.8 nuzhen ID prostranstva ili svoy adres.",
         ],
         ModelsInvalidRoute => [
@@ -5282,7 +5282,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "OpenAI gokan",
             "OpenAI hohwan",
             "OpenAI compatible",
-            "Compativel OpenAI",
+            "Compativel com OpenAI",
             "Sovmestimyy s OpenAI",
         ],
         ProtocolOpenAiResponses => [
@@ -5366,7 +5366,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "OpenAI hantei API",
             "OpenAI pandan API",
             "OpenAI decisiones",
-            "OpenAI decisoes",
+            "Decisoes da OpenAI",
             "Resheniya OpenAI",
         ],
         ProtocolOpenAiTranscribe => [
@@ -5375,7 +5375,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "OpenAI transcription",
             "OpenAI jeonsa",
             "OpenAI transcripcion",
-            "OpenAI transcricao",
+            "Transcricao da OpenAI",
             "Raspoznavanie OpenAI",
         ],
         ProtocolOpenAiGrounding => [
@@ -5384,7 +5384,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "OpenAI grounding",
             "OpenAI grounding",
             "OpenAI ubicacion",
-            "OpenAI localizacao",
+            "Localizacao visual da OpenAI",
             "Navedenie OpenAI",
         ],
         ProtocolVlaMsgpack => [
