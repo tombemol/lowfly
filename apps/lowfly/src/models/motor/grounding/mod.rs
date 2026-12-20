@@ -97,8 +97,14 @@ pub(super) async fn locate(
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(invalid)?;
-                let (point, bounds) =
-                    parse(candidate, size, roi, default_space)?.ok_or_else(invalid)?;
+                let (point, bounds) = parse(
+                    candidate,
+                    size,
+                    roi,
+                    default_space,
+                    client.http.model.as_deref(),
+                )?
+                .ok_or_else(invalid)?;
                 candidates.push(GroundingCandidate {
                     label: label.into(),
                     point: absolute(point),
@@ -110,7 +116,8 @@ pub(super) async fn locate(
                 candidates,
             }));
         }
-        let Some((point, bounds)) = parse(&reply, size, roi, None)? else {
+        let Some((point, bounds)) = parse(&reply, size, roi, None, client.http.model.as_deref())?
+        else {
             return Ok(None);
         };
         let value = CachedGrounding { point, bounds };
@@ -160,6 +167,7 @@ fn parse(
     size: (u32, u32),
     screen: Rect,
     default_space: Option<&Value>,
+    model: Option<&str>,
 ) -> Result<Option<Location>, ModelError> {
     if reply.get("found") == Some(&Value::Bool(false)) {
         return Ok(None);
@@ -218,7 +226,21 @@ fn parse(
                 .chain(bounds.iter().flatten())
                 .any(|&n| n > 1.) =>
             {
-                Space::Pixel
+                let norm1000 = model.is_some_and(|id| {
+                    let id = id.to_ascii_lowercase();
+                    id.contains("qwen3") || id.contains("gemini") || id.contains("ui-tars-1.0")
+                });
+                if norm1000
+                    && point
+                        .iter()
+                        .flatten()
+                        .chain(bounds.iter().flatten())
+                        .all(|n| n.is_finite() && (0.0..=1000.0).contains(n))
+                {
+                    Space::Norm1000
+                } else {
+                    Space::Pixel
+                }
             }
             None => Space::Normalized,
             _ => return Err(invalid()),
@@ -323,6 +345,7 @@ mod tests {
                 &json!({"x": 0, "y": 0, "space": "pixel"}),
                 (0, 100),
                 screen,
+                None,
                 None
             ),
             Err(ModelError::Protocol(_))
@@ -333,9 +356,65 @@ mod tests {
                 (100, 100),
                 Rect { width: 0, ..screen },
                 None,
+                None,
             ),
             Err(ModelError::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn omitted_space_uses_model_hint_but_explicit_space_wins() {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            width: 1001,
+            height: 1001,
+        };
+        for model in ["Qwen3-VL", "gemini-2", "ui-tars-1.0"] {
+            let p = parse(
+                &json!({"x": 500, "y": 800}),
+                (2000, 2000),
+                screen,
+                None,
+                Some(model),
+            )
+            .unwrap()
+            .unwrap()
+            .0;
+            assert_eq!(p, NormPoint { x: 0.5, y: 0.8 });
+            let p = parse(
+                &json!({"x": 500, "y": 800, "space": "pixel"}),
+                (2001, 2001),
+                screen,
+                None,
+                Some(model),
+            )
+            .unwrap()
+            .unwrap()
+            .0;
+            assert_eq!(p, NormPoint { x: 0.25, y: 0.4 });
+        }
+        let p = parse(
+            &json!({"x": 500, "y": 800}),
+            (2001, 2001),
+            screen,
+            None,
+            Some("other"),
+        )
+        .unwrap()
+        .unwrap()
+        .0;
+        assert_eq!(p, NormPoint { x: 0.25, y: 0.4 });
+        assert!(
+            parse(
+                &json!({"x": -1, "y": 800}),
+                (2000, 2000),
+                screen,
+                None,
+                Some("gemini")
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
