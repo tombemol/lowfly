@@ -62,20 +62,30 @@ try {
 if ($LASTEXITCODE -ne 0) { throw 'Python tomllib rejected an onboarding TOML example.' }
 
 $manifestPath = Join-Path $root 'apps\lowfly\Cargo.toml'
-$binaryPath = Join-Path $root 'apps\lowfly\target\debug\deskdive.exe'
-if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) {
-  $cargo = Get-Command 'cargo.exe' -ErrorAction SilentlyContinue
-  if (-not $cargo) { throw 'cargo.exe is required for AppConfig schema validation.' }
-  $oldBuildJobs = $env:CARGO_BUILD_JOBS
-  try {
-    $env:CARGO_BUILD_JOBS = '1'
-    & $cargo.Source 'build' '--locked' '--manifest-path' $manifestPath
-    if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
-  } finally {
-    if ($null -eq $oldBuildJobs) { Remove-Item Env:CARGO_BUILD_JOBS -ErrorAction SilentlyContinue }
-    else { $env:CARGO_BUILD_JOBS = $oldBuildJobs }
-  }
+if (-not (Test-Path -LiteralPath 'E:\' -PathType Container)) {
+  throw 'E:\ is required to build the AppConfig validator into E:\lowfly-cargo\f4.'
 }
+$cargo = Get-Command 'cargo.exe' -ErrorAction SilentlyContinue
+if (-not $cargo) { throw 'cargo.exe is required for AppConfig schema validation.' }
+$oldBuildJobs = $env:CARGO_BUILD_JOBS
+$oldTargetDir = $env:CARGO_TARGET_DIR
+try {
+  $env:CARGO_BUILD_JOBS = '1'
+  $env:CARGO_TARGET_DIR = 'E:\lowfly-cargo\f4'
+  & $cargo.Source 'build' '--locked' '--manifest-path' $manifestPath
+  if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
+} finally {
+  if ($null -eq $oldBuildJobs) { Remove-Item Env:CARGO_BUILD_JOBS -ErrorAction SilentlyContinue }
+  else { $env:CARGO_BUILD_JOBS = $oldBuildJobs }
+  if ($null -eq $oldTargetDir) { Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue }
+  else { $env:CARGO_TARGET_DIR = $oldTargetDir }
+}
+$binaryPath = $null
+foreach ($binaryName in @('lowfly.exe', 'deskdive.exe')) {
+  $candidate = Join-Path 'E:\lowfly-cargo\f4\debug' $binaryName
+  if (Test-Path -LiteralPath $candidate -PathType Leaf) { $binaryPath = $candidate; break }
+}
+if (-not $binaryPath) { throw 'Cargo build completed without producing lowfly.exe or deskdive.exe in E:\lowfly-cargo\f4\debug.' }
 foreach ($example in $validationConfigs) {
   & $binaryPath '--config' $example 'config' 'show' '--json' *> $null
   if ($LASTEXITCODE -ne 0) { throw "AppConfig rejected $example (exit code $LASTEXITCODE)." }

@@ -5,13 +5,18 @@ param(
   [string]$WhisperModel = 'turbo',
   [switch]$WithLocalVlm,
   [switch]$CheckOnly,
-  [switch]$DryRun
+  [switch]$DryRun,
+  [string]$RuntimeDir
 )
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$runtimeDir = Join-Path $HOME '.config\deskdive\runtime'
+if ([string]::IsNullOrWhiteSpace($RuntimeDir)) {
+  $runtimeDir = Join-Path $HOME '.config\deskdive\runtime'
+} else {
+  $runtimeDir = [IO.Path]::GetFullPath($RuntimeDir)
+}
 $whisperReleaseUrl = 'https://api.github.com/repos/ggml-org/whisper.cpp/releases/tags/b5907'
 $whisperZipSha256 = 'ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b'
 $whisperModelBaseUrl = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main'

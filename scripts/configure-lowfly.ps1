@@ -119,9 +119,16 @@ api_key_env = "$($Api.KeyEnv)"
 kind = "openai-transcribe"
 endpoint = "http://127.0.0.1:8080/v1"
 model = "whisper-1"
+language = "pt"
+stream_sse = false
+
+[providers.win_tts]
+kind = "windows-tts"
+language = "pt-BR"
 
 [routing]
 speech = "whisper"
+tts = "windows-tts"
 brain = "api"
 decide = "local"
 motor = "direct"
@@ -146,9 +153,16 @@ model = "qwen3-vl:2b"
 kind = "openai-transcribe"
 endpoint = "http://127.0.0.1:8080/v1"
 model = "whisper-1"
+language = "pt"
+stream_sse = false
+
+[providers.win_tts]
+kind = "windows-tts"
+language = "pt-BR"
 
 [routing]
 speech = "whisper"
+tts = "windows-tts"
 brain = "local_vlm"
 decide = "local"
 motor = "direct"

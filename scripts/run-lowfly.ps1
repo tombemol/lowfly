@@ -6,7 +6,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$runtimeDir = Join-Path $HOME '.config\deskdive\runtime'
+$defaultRuntimeDir = Join-Path $HOME '.config\deskdive\runtime'
+if (-not [string]::IsNullOrWhiteSpace($env:LOWFLY_RUNTIME_DIR)) {
+  $runtimeDir = [IO.Path]::GetFullPath($env:LOWFLY_RUNTIME_DIR)
+} elseif (Test-Path -LiteralPath 'E:\lowfly-runtime' -PathType Container) {
+  $runtimeDir = 'E:\lowfly-runtime'
+} else {
+  $runtimeDir = $defaultRuntimeDir
+}
 if (-not $ConfigPath) { $ConfigPath = Join-Path $HOME '.config\deskdive\deskdive.toml' }
 if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
   throw "Configuracao nao encontrada: $ConfigPath. Execute scripts\configure-lowfly.ps1 primeiro."
@@ -78,6 +85,17 @@ function Test-TcpListening([string]$HostName, [int]$Port) {
   finally { $client.Close() }
 }
 
+function Find-DeskDiveBinary([string[]]$TargetDirs) {
+  foreach ($targetDir in $TargetDirs) {
+    if ([string]::IsNullOrWhiteSpace($targetDir)) { continue }
+    foreach ($name in @('lowfly.exe', 'deskdive.exe')) {
+      $candidate = Join-Path (Join-Path $targetDir 'debug') $name
+      if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+  }
+  return $null
+}
+
 function Wait-ForHealth([string]$Endpoint, [System.Diagnostics.Process]$Process, [int]$Seconds, [string]$Label) {
   for ($attempt = 0; $attempt -lt $Seconds; $attempt++) {
     if (Test-Health $Endpoint) { Write-Host "$Label respondeu em $(Get-HealthUri $Endpoint)."; return }
@@ -128,7 +146,7 @@ try {
         if ($model) { break }
       }
       if (-not $model -and $availableModels.Count -gt 0) { $model = $availableModels | Sort-Object Name | Select-Object -First 1 }
-      if (-not $model) { throw "Modelo Whisper ausente em $modelsDir. Execute setup-local-voice.ps1 -AcceptDownloads." }
+      if (-not $model) { throw "Modelo Whisper ausente em $modelsDir. Execute scripts\setup-local-voice.ps1 -AcceptDownloads -RuntimeDir '$runtimeDir'." }
       $port = Get-EndpointPort $speech.endpoint 8080
       $whisperArgs = @('--host', '127.0.0.1', '--port', [string]$port, '--inference-path', '/v1/audio/transcriptions', '-l', 'pt', '-m', $model.FullName)
       $started = Start-Worker $whisperExe $whisperArgs $speech.endpoint $port 'whisper-server' 45
@@ -143,7 +161,7 @@ try {
     $modelPath = Join-Path $llamaModels 'Qwen3VL-2B-Instruct-Q4_K_M.gguf'
     $mmprojPath = Join-Path $llamaModels 'mmproj-Qwen3VL-2B-Instruct-F16.gguf'
     if (-not (Test-Path -LiteralPath $modelPath -PathType Leaf) -or -not (Test-Path -LiteralPath $mmprojPath -PathType Leaf)) {
-      throw "Modelo Qwen3-VL e mmproj ausentes em $llamaModels. Execute setup-local-voice.ps1 -WithLocalVlm -AcceptDownloads."
+      throw "Modelo Qwen3-VL e mmproj ausentes em $llamaModels. Execute scripts\setup-local-voice.ps1 -WithLocalVlm -AcceptDownloads -RuntimeDir '$runtimeDir'."
     }
     $port = Get-EndpointPort $brain.endpoint 8081
     $modelAlias = $brain.model
@@ -159,21 +177,42 @@ try {
   }
 
   $manifestPath = Join-Path $repoRoot 'apps\lowfly\Cargo.toml'
-  $binaryPath = Join-Path $repoRoot 'apps\lowfly\target\debug\deskdive.exe'
-  if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) {
+  $packageTargetDir = Join-Path (Split-Path -Parent $manifestPath) 'target'
+  $existingTargetDirs = @()
+  if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    $existingTargetDirs += [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+  }
+  if (Test-Path -LiteralPath 'E:\' -PathType Container) {
+    $existingTargetDirs += 'E:\lowfly-cargo\main'
+  }
+  $existingTargetDirs += $packageTargetDir
+  $binaryPath = Find-DeskDiveBinary $existingTargetDirs
+  if (-not $binaryPath -or -not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) {
     $cargo = Get-Command 'cargo.exe' -ErrorAction SilentlyContinue
     if (-not $cargo) { throw 'cargo.exe nao encontrado no PATH; instale Rust e tente novamente.' }
     $oldBuildJobs = $env:CARGO_BUILD_JOBS
+    $oldTargetDir = $env:CARGO_TARGET_DIR
+    if (Test-Path -LiteralPath 'E:\' -PathType Container) {
+      $buildTargetDir = 'E:\lowfly-cargo\main'
+    } elseif (-not [string]::IsNullOrWhiteSpace($oldTargetDir)) {
+      $buildTargetDir = [IO.Path]::GetFullPath($oldTargetDir)
+    } else {
+      $buildTargetDir = $packageTargetDir
+    }
     try {
       $env:CARGO_BUILD_JOBS = '1'
+      $env:CARGO_TARGET_DIR = $buildTargetDir
       & $cargo.Source 'build' '--locked' '--manifest-path' $manifestPath
       if ($LASTEXITCODE -ne 0) { throw "cargo build terminou com codigo $LASTEXITCODE." }
     } finally {
       if ($null -eq $oldBuildJobs) { Remove-Item Env:CARGO_BUILD_JOBS -ErrorAction SilentlyContinue }
       else { $env:CARGO_BUILD_JOBS = $oldBuildJobs }
+      if ($null -eq $oldTargetDir) { Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue }
+      else { $env:CARGO_TARGET_DIR = $oldTargetDir }
     }
+    $binaryPath = Find-DeskDiveBinary @($buildTargetDir, $packageTargetDir)
   }
-  if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) { throw "Binario DeskDive nao encontrado: $binaryPath" }
+  if (-not $binaryPath -or -not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) { throw "Binario DeskDive nao encontrado em $($existingTargetDirs -join ', ')." }
 
   Write-Output 'Verificando configuracao e dependencias com doctor --json:'
   & $binaryPath '--config' $ConfigPath 'doctor' '--json'
