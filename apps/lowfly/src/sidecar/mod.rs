@@ -248,6 +248,24 @@ mod tests {
     }
 
     #[test]
+    fn whisper_server_uses_transcription_route_and_auto_language() {
+        let args = command_args(
+            SidecarKind::Whisper,
+            std::path::Path::new("C:/models/whisper.bin"),
+            43125,
+        )
+        .unwrap();
+        let args = args
+            .iter()
+            .map(|argument| argument.to_string_lossy())
+            .collect::<Vec<_>>();
+        assert!(args.windows(2).any(|pair| pair == ["-l", "auto"]));
+        assert!(args.windows(2).any(|pair| {
+            pair == ["--inference-path", "/audio/transcriptions"]
+        }));
+    }
+
+    #[test]
     fn health_status_parser_requires_a_success_status() {
         assert!(health_is_ready("HTTP/1.1 200 OK"));
         assert!(health_is_ready("HTTP/1.1 204 No Content"));

@@ -293,7 +293,153 @@ fn warmup_whisper(address: SocketAddr) -> Result<(), ModelError> {
 mod tests {
     use std::io::{Read, Write};
 
-    use super::warmup_whisper;
+    use super::{Job, SidecarSupervisor, health, warmup_whisper};
+
+    #[test]
+    fn closing_the_job_terminates_the_managed_process() {
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .creation_flags(super::CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let job = Job::attached_to(&child).unwrap();
+        drop(job);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "child outlived its job");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn supervised_whisper_defaults_to_non_streaming_without_overriding_remote_routes() {
+        let mut app = crate::config::AppConfig::default();
+        app.providers.insert("local".into(), crate::config::ProviderConfig {
+            kind: "whisper".into(),
+            model: Some("large-v3".into()),
+            language: Some("pt-BR".into()),
+            ..Default::default()
+        });
+        app.providers.insert("remote".into(), crate::config::ProviderConfig {
+            kind: "openai-transcribe".into(),
+            endpoint: Some("https://example.com/v1".into()),
+            stream_sse: Some(true),
+            ..Default::default()
+        });
+        let supervisor = SidecarSupervisor {
+            children: Vec::new(),
+            whisper_endpoint: Some("http://127.0.0.1:43125".into()),
+            llama_endpoint: None,
+        };
+        supervisor.apply_endpoints(&mut app);
+        assert_eq!(app.providers["local"].endpoint.as_deref(), Some("http://127.0.0.1:43125"));
+        assert_eq!(app.providers["local"].stream_sse, Some(false));
+        assert_eq!(app.providers["remote"].endpoint.as_deref(), Some("https://example.com/v1"));
+        assert_eq!(app.providers["remote"].stream_sse, Some(true));
+    }
+
+    #[test]
+    fn supervisor_starts_warms_and_terminates_a_whisper_child() {
+        const FIXTURE: &str = r#"
+use std::{env, fs::{self, OpenOptions}, io::{Read, Write}, net::TcpListener};
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let port: u16 = args.windows(2).find(|p| p[0] == "--port").unwrap()[1].parse().unwrap();
+    fs::write("fixture.log", format!("cwd={}\nargs={:?}\n", env::current_dir().unwrap().display(), args)).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    for socket in listener.incoming() {
+        let mut socket = socket.unwrap();
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            header.push(byte[0]);
+        }
+        let header = String::from_utf8(header).unwrap();
+        let length = header.lines().find_map(|s| s.to_ascii_lowercase().strip_prefix("content-length: ").and_then(|v| v.parse::<usize>().ok())).unwrap_or(0);
+        let mut body = vec![0; length];
+        socket.read_exact(&mut body).unwrap();
+        let path = header.lines().next().unwrap();
+        writeln!(OpenOptions::new().append(true).open("fixture.log").unwrap(), "{path} wav={}", body.windows(8).any(|w| w == b"RIFF\x24\x7d\0\0")).unwrap();
+        let status = if path.starts_with("GET /health ") { "404 Not Found" } else { "200 OK" };
+        write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    }
+}
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let model_dir = dir.path().join("model directory");
+        std::fs::create_dir(&model_dir).unwrap();
+        let source = dir.path().join("fixture.rs");
+        let executable = dir.path().join("whisper-server.exe");
+        let model = model_dir.join("whisper.bin");
+        std::fs::write(&source, FIXTURE).unwrap();
+        std::fs::write(&model, []).unwrap();
+        let built = std::process::Command::new("rustc")
+            .args(["--edition=2024", "-o"])
+            .arg(&executable)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let port = super::available_port().unwrap();
+        let mut supervisor = SidecarSupervisor {
+            children: Vec::new(),
+            whisper_endpoint: None,
+            llama_endpoint: None,
+        };
+        let endpoint = supervisor.start(super::SidecarPlan {
+            kind: super::SidecarKind::Whisper,
+            executable,
+            model,
+            port: None,
+        }, port).unwrap();
+        assert_eq!(endpoint, format!("http://127.0.0.1:{port}"));
+        let log = std::fs::read_to_string(model_dir.join("fixture.log")).unwrap();
+        assert!(log.contains(&format!("cwd={}", model_dir.display())));
+        assert!(log.contains("GET /health HTTP/1.1"));
+        assert!(log.contains("GET / HTTP/1.1"));
+        assert!(log.contains("POST /audio/transcriptions HTTP/1.1 wav=true"));
+        drop(supervisor);
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(100)).is_ok() {
+            assert!(std::time::Instant::now() < deadline, "sidecar survived supervisor drop");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn whisper_readiness_falls_back_to_root_when_health_is_missing() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (path, status) in [("/health", "404 Not Found"), ("/", "200 OK")] {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() >= deadline {
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept failed: {error}"),
+                    }
+                };
+                let mut bytes = [0_u8; 1024];
+                let count = stream.read(&mut bytes).unwrap();
+                assert!(String::from_utf8_lossy(&bytes[..count]).starts_with(&format!("GET {path} ")));
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let ready = health(address);
+        server.join().unwrap();
+        assert!(ready);
+    }
 
     #[test]
     fn whisper_warmup_posts_one_second_of_16khz_silence() {
@@ -309,6 +455,7 @@ mod tests {
             let read = stream.read(&mut head).unwrap();
             bytes.extend_from_slice(&head[..read]);
             let headers = String::from_utf8_lossy(&bytes);
+            assert!(headers.starts_with("POST /audio/transcriptions HTTP/1.1\r\n"));
             let length = headers
                 .lines()
                 .find_map(|line| line.strip_prefix("Content-Length: "))

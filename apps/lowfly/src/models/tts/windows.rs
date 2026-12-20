@@ -143,6 +143,11 @@ mod tests {
     use super::synthesize_sync;
 
     #[test]
+    fn whitespace_synthesizes_to_silence() {
+        assert!(synthesize_sync(" \t\n", Some("pt-BR")).unwrap().is_empty());
+    }
+
+    #[test]
     fn windows_speech_smoke_test() {
         let pcm = synthesize_sync("Hello from DeskDive.", Some("en"))
             .expect("Windows should synthesize with an installed or default voice");

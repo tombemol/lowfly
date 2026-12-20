@@ -115,6 +115,16 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
 
+    #[test]
+    fn kokoro_uses_a_brazilian_portuguese_voice_when_requested() {
+        let profile: ProfileConfig = toml::from_str(
+            "adapter='openai-speech'\nmodel='kokoro'\nlanguage='pt-BR'\nendpoint='http://127.0.0.1:8880/v1'",
+        )
+        .unwrap();
+        let tts = OpenAiSpeechHttp::new(&profile, None).unwrap();
+        assert_eq!(tts.voice, "pf_dora");
+    }
+
     #[tokio::test]
     async fn openai_speech_posts_json_and_parses_raw_pcm() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -248,4 +248,19 @@ mod tests {
             [3, 4]
         );
     }
+
+    #[test]
+    fn wav_parser_skips_odd_metadata_chunks_and_respects_riff_boundaries() {
+        let original = wav(24_000, 1, &[3, -4]);
+        let mut bytes = original[..12].to_vec();
+        bytes.extend_from_slice(b"JUNK\x03\0\0\0abc\0");
+        bytes.extend_from_slice(&original[12..]);
+        let size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(parse_pcm_wav(&bytes).unwrap(), (24_000, vec![3, -4]));
+
+        // A data chunk beyond RIFF's declared end is not part of the WAVE.
+        bytes[4..8].copy_from_slice(&4_u32.to_le_bytes());
+        assert!(parse_pcm_wav(&bytes).is_err());
+    }
 }
