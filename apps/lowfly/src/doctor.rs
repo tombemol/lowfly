@@ -706,7 +706,11 @@ pub(crate) async fn models(
         let result = probe(&url).await;
         (url.origin().ascii_serialization(), result)
     });
+    let mut live_origins = BTreeSet::new();
     for (origin, result) in futures::future::join_all(probes).await {
+        if result.is_ok() {
+            live_origins.insert(origin.clone());
+        }
         match result {
             Ok(()) => report.check(origin, true, DoctorDetailConnected, ""),
             Err(error) => report.check(
@@ -722,7 +726,73 @@ pub(crate) async fn models(
             ),
         }
     }
+    capabilities(report, &selected, store, false, Some(&live_origins)).await;
     Ok(())
+}
+
+async fn capabilities(
+    report: &mut Report,
+    selected: &[(&str, deskdive::config::ProviderConfig)],
+    store: &dyn CredentialsStore,
+    authenticated: bool,
+    live_origins: Option<&BTreeSet<String>>,
+) {
+    use deskdive::diagnostics::{ProbeCache, ProbeTarget};
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return;
+    };
+    let cache = ProbeCache::new();
+    for (name, provider) in selected {
+        let profile = provider.profile();
+        if !matches!(profile.adapter.as_str(), "ollama" | "openai-compat") {
+            continue;
+        }
+        let Ok(url) = profile.probe_url() else {
+            continue;
+        };
+        if !authenticated
+            && (!local(&url)
+                || !live_origins
+                    .is_some_and(|set| set.contains(&url.origin().ascii_serialization())))
+        {
+            continue;
+        }
+        let Some(model) = deskdive::config::effective_model_id(provider) else {
+            continue;
+        };
+        let key = if authenticated {
+            match store.resolve(provider) {
+                Ok((key, _)) => key,
+                Err(_) => {
+                    report.check(
+                        format!("{name} capabilities"),
+                        false,
+                        "Credenciais indispon?veis.",
+                        "Confira a chave de API e as permiss?es do provedor.",
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let target = ProbeTarget {
+            endpoint: url.as_str(),
+            model,
+            ollama: profile.adapter == "ollama",
+            api_key: key.as_ref().map(|key| key.expose()),
+        };
+        let result = cache.probe(&client, &target).await;
+        report.check(
+            format!("{name} capabilities"),
+            result.text && result.vision && result.tools != deskdive::diagnostics::ToolSupport::None,
+            result.detail,
+            result.remediation_pt_br.unwrap_or_default(),
+        );
+    }
 }
 
 fn desktop_error_fix(message: &str) -> &'static str {
@@ -784,6 +854,7 @@ pub async fn run(
     if auth {
         let selected = selected_providers(config, all_routes)?;
         let mut report = Report::default();
+        capabilities(&mut report, &selected, &store, true, None).await;
         for (name, provider) in selected {
             if !matches!(
                 provider.profile().adapter.as_str(),

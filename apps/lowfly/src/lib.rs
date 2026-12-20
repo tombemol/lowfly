@@ -1,4 +1,4 @@
-pub mod audio;
+﻿pub mod audio;
 pub mod bench;
 pub mod cli;
 pub mod config;
@@ -13,6 +13,7 @@ pub mod i18n;
 pub mod mcp;
 pub mod models;
 pub mod overlay;
+pub mod probe;
 pub mod recording;
 #[cfg(target_os = "linux")]
 pub mod session;
