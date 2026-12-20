@@ -299,7 +299,12 @@ impl Codec for Protocol {
     fn text(reply: &Reply) -> &str {
         &reply.text
     }
-    fn finish(&self, reply: Reply, completed: bool, done: bool) -> Result<Assistant, ModelError> {
+    fn finish(
+        &self,
+        mut reply: Reply,
+        completed: bool,
+        done: bool,
+    ) -> Result<Assistant, ModelError> {
         if reply.truncated {
             return Err(ModelError::Protocol("Incomplete chat completion".into()));
         }
@@ -310,6 +315,11 @@ impl Codec for Protocol {
             return Err(ModelError::Protocol(
                 "Chat stream ended before completion".into(),
             ));
+        }
+        if reply.calls.is_empty() && matches!(self, Self::Ollama { .. } | Self::OpenAI { .. }) {
+            if let Some(call) = fallback_call(&reply.text) {
+                reply.calls.insert(0, call);
+            }
         }
         let mut assistant = match self {
             Self::Anthropic { .. } => anthropic::assistant(&reply)?,
@@ -324,5 +334,77 @@ impl Codec for Protocol {
             calls: reply.calls.into_values().collect(),
             items: vec![assistant],
         })
+    }
+}
+
+/// A text fallback is accepted only when the entire reply is a single wrapped,
+/// known function call. It still goes through the normal batch validation.
+fn fallback_call(text: &str) -> Option<Call> {
+    let text = text.trim();
+    let payload = if let Some(inner) = text.strip_prefix("<tool_call>") {
+        inner.strip_suffix("</tool_call>")?
+    } else if let Some(inner) = text.strip_prefix("```json") {
+        inner.strip_suffix("```")?
+    } else {
+        return None;
+    };
+    let value: Value = serde_json::from_str(payload.trim()).ok()?;
+    let object = value.as_object()?;
+    if object.len() != 2 || !object.contains_key("name") || !object.contains_key("arguments") {
+        return None;
+    }
+    let name = object.get("name")?.as_str()?;
+    if !super::tools::NAMES.contains(&name) {
+        return None;
+    }
+    let args = object.get("arguments")?;
+    if !args.is_object() {
+        return None;
+    }
+    Some(Call {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: name.to_owned(),
+        arguments: args.to_string(),
+        extra_content: None,
+    })
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    #[test]
+    fn fallback_requires_a_complete_wrapped_known_call() {
+        for text in [
+            r#"<tool_call>{"name":"click","arguments":{"target":{"point":{"x":0.5,"y":0.5}}}}</tool_call>"#,
+            "```json\n{\"name\":\"wait\",\"arguments\":{\"ms\":5}}\n```",
+        ] {
+            let call = fallback_call(text).unwrap();
+            assert!(
+                super::super::tools::batch(
+                    super::super::MotorMode::Direct,
+                    std::iter::once(&call),
+                    true
+                )
+                .is_ok()
+            );
+        }
+        for text in [
+            r#"{"name":"stop","arguments":{}}"#,
+            r#"<tool_call>{"name":"unknown","arguments":{}}</tool_call>"#,
+            r#"<tool_call>{"name":"click","arguments":[]}</tool_call>"#,
+            r#"prefix <tool_call>{"name":"stop","arguments":{}}</tool_call>"#,
+            r#"<tool_call>{"name":"stop","arguments":{},"extra":1}</tool_call>"#,
+        ] {
+            assert!(fallback_call(text).is_none());
+        }
+        let call = fallback_call(r#"<tool_call>{"name":"click","arguments":{"target":{"point":{"x":2,"y":0}}}}</tool_call>"#).unwrap();
+        assert!(
+            super::super::tools::batch(
+                super::super::MotorMode::Direct,
+                std::iter::once(&call),
+                true
+            )
+            .is_err()
+        );
     }
 }

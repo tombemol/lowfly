@@ -49,6 +49,116 @@ pub enum MotorMode {
     Unspecified,
 }
 
+/// Coordinate conventions used by vision models for image-relative points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CoordSpace {
+    #[default]
+    Auto,
+    Norm01,
+    Norm1000,
+    SentPixels,
+}
+
+pub fn infer_coord_space(model_id: &str) -> CoordSpace {
+    let id = model_id.to_ascii_lowercase();
+    let name = id.rsplit('/').next().unwrap_or(&id);
+    if name.starts_with("qwen3-vl") || name.starts_with("gemini") {
+        CoordSpace::Norm1000
+    } else if name.starts_with("qwen2.5-vl") || name.starts_with("ui-tars-1.5") {
+        CoordSpace::SentPixels
+    } else {
+        CoordSpace::Auto
+    }
+}
+
+impl CoordSpace {
+    /// Reject out-of-range values instead of silently moving a target.
+    pub fn normalize(
+        self,
+        x: f64,
+        y: f64,
+        sent: Option<(u32, u32)>,
+        inferred: CoordSpace,
+    ) -> Option<(f64, f64)> {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return None;
+        }
+        let space = match self {
+            Self::Auto if x <= 1.0 && y <= 1.0 => Self::Norm01,
+            Self::Auto
+                if inferred == Self::SentPixels
+                    && sent.is_some_and(|(w, h)| {
+                        w > 0 && h > 0 && x <= f64::from(w) && y <= f64::from(h)
+                    }) =>
+            {
+                Self::SentPixels
+            }
+            Self::Auto => Self::Norm1000,
+            other => other,
+        };
+        let (width, height) = match space {
+            Self::Norm01 => (1.0, 1.0),
+            Self::Norm1000 => (1000.0, 1000.0),
+            Self::SentPixels => {
+                let (w, h) = sent?;
+                if w == 0 || h == 0 {
+                    return None;
+                }
+                (f64::from(w), f64::from(h))
+            }
+            Self::Auto => unreachable!(),
+        };
+        (x <= width && y <= height).then_some((x / width, y / height))
+    }
+}
+
+#[cfg(test)]
+mod coordinate_tests {
+    use super::*;
+    #[test]
+    fn spaces_validate_and_convert_using_sent_dimensions() {
+        assert_eq!(infer_coord_space("Qwen/Qwen3-VL-8B"), CoordSpace::Norm1000);
+        assert_eq!(infer_coord_space("qwen2.5-vl:7b"), CoordSpace::SentPixels);
+        assert_eq!(infer_coord_space("unknown"), CoordSpace::Auto);
+        assert_eq!(
+            CoordSpace::Norm1000.normalize(500.0, 250.0, None, CoordSpace::Auto),
+            Some((0.5, 0.25))
+        );
+        assert_eq!(
+            CoordSpace::SentPixels.normalize(400.0, 150.0, Some((800, 600)), CoordSpace::Auto),
+            Some((0.5, 0.25))
+        );
+        assert_eq!(
+            CoordSpace::Auto.normalize(0.5, 1.0, None, CoordSpace::Auto),
+            Some((0.5, 1.0))
+        );
+        assert_eq!(
+            CoordSpace::Auto.normalize(400.0, 150.0, Some((800, 600)), CoordSpace::SentPixels),
+            Some((0.5, 0.25))
+        );
+        assert_eq!(
+            CoordSpace::Auto.normalize(400.0, 150.0, None, CoordSpace::Auto),
+            Some((0.4, 0.15))
+        );
+        assert_eq!(
+            CoordSpace::Auto.normalize(1001.0, 1.0, None, CoordSpace::Auto),
+            None
+        );
+        assert_eq!(
+            CoordSpace::SentPixels.normalize(1.0, 1.0, Some((0, 1)), CoordSpace::Auto),
+            None
+        );
+        assert_eq!(
+            CoordSpace::Norm01.normalize(-1.0, 0.0, None, CoordSpace::Auto),
+            None
+        );
+        assert_eq!(
+            CoordSpace::Norm01.normalize(f64::NAN, 0.0, None, CoordSpace::Auto),
+            None
+        );
+    }
+}
+
 struct Disabled;
 
 impl Brain for Disabled {
@@ -73,7 +183,7 @@ pub(crate) fn build_with_motor(
     build_with_vision(profile, api_key, motor, Vision::default())
 }
 
-pub use media::Vision;
+pub use media::{EncodedFrame, Vision, jpeg_sized};
 
 pub(crate) fn gemini_http_operational() -> bool {
     gemini_http::OPERATIONAL

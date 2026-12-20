@@ -5629,3 +5629,46 @@ async fn each_http_codec_honors_the_profile_edge_and_its_own_response_deadline()
         tokio::time::resume();
     }
 }
+
+#[tokio::test]
+async fn sent_jpeg_dimensions_and_coordinate_spaces() {
+    use brain::{CoordSpace, infer_coord_space, jpeg_sized};
+    let encoded = jpeg_sized(Arc::new(image::RgbaImage::new(1920, 1080)), 1024)
+        .await
+        .unwrap();
+    let jpeg = STANDARD.decode(&encoded.base64).unwrap();
+    let image = image::load_from_memory(&jpeg).unwrap();
+    assert_eq!((encoded.width, encoded.height), (1024, 576));
+    assert_eq!((image.width(), image.height()), (1024, 576));
+    assert_eq!(infer_coord_space("Qwen/Qwen3-VL-8B"), CoordSpace::Norm1000);
+    assert_eq!(
+        infer_coord_space("Qwen/Qwen2.5-VL-7B"),
+        CoordSpace::SentPixels
+    );
+    assert_eq!(
+        CoordSpace::Norm1000.normalize(500.0, 250.0, None, CoordSpace::Auto),
+        Some((0.5, 0.25))
+    );
+    assert_eq!(
+        CoordSpace::SentPixels.normalize(
+            512.0,
+            144.0,
+            Some((encoded.width, encoded.height)),
+            CoordSpace::Auto
+        ),
+        Some((0.5, 0.25))
+    );
+    assert_eq!(
+        CoordSpace::Auto.normalize(
+            512.0,
+            144.0,
+            Some((encoded.width, encoded.height)),
+            CoordSpace::SentPixels
+        ),
+        Some((0.5, 0.25))
+    );
+    assert_eq!(
+        CoordSpace::Auto.normalize(1001.0, 0.0, None, CoordSpace::Auto),
+        None
+    );
+}

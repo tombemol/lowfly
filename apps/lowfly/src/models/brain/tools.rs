@@ -13,6 +13,26 @@ use crate::{
     overlay::OverlayShape,
 };
 
+pub(in crate::models) const NAMES: &[&str] = &[
+    "move",
+    "click",
+    "drag",
+    "scroll",
+    "key",
+    "text",
+    "inspect",
+    "wait",
+    "stop",
+    "circle",
+    "box",
+    "arrow",
+    "label",
+    "annotate",
+    "action_block",
+    "clear",
+    "semantic_action",
+];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::models) enum FinishOnSuccess {
     #[default]

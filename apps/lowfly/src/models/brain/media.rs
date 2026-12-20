@@ -52,14 +52,30 @@ impl Vision {
 
 /// Encode off the async executor, preserving aspect ratio without upscaling.
 pub async fn jpeg(frame: Arc<RgbaImage>, limit: u32) -> Result<String, ModelError> {
-    encode(frame, limit, usize::MAX).await
+    Ok(jpeg_sized(frame, limit).await?.base64)
+}
+
+#[derive(Clone, Debug)]
+pub struct EncodedFrame {
+    pub base64: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub async fn jpeg_sized(frame: Arc<RgbaImage>, limit: u32) -> Result<EncodedFrame, ModelError> {
+    let (base64, (width, height)) = encode(frame, limit, usize::MAX).await?;
+    Ok(EncodedFrame {
+        base64,
+        width,
+        height,
+    })
 }
 
 pub(in crate::models) async fn realtime_jpeg(
     frame: Arc<RgbaImage>,
     limit: u32,
 ) -> Result<String, ModelError> {
-    encode(frame, limit, 256 * 1024).await
+    Ok(encode(frame, limit, 256 * 1024).await?.0)
 }
 
 fn fit_dimensions(width: u32, height: u32, limit: u32) -> (u32, u32) {
@@ -78,7 +94,11 @@ fn rgba_to_rgb(frame: &RgbaImage) -> RgbImage {
         .expect("rgb buffer length matches image dimensions")
 }
 
-async fn encode(frame: Arc<RgbaImage>, limit: u32, max_bytes: usize) -> Result<String, ModelError> {
+async fn encode(
+    frame: Arc<RgbaImage>,
+    limit: u32,
+    max_bytes: usize,
+) -> Result<(String, (u32, u32)), ModelError> {
     tokio::task::spawn_blocking(move || {
         let (width, height) = frame.dimensions();
         if width == 0 || height == 0 {
@@ -99,7 +119,7 @@ async fn encode(frame: Arc<RgbaImage>, limit: u32, max_bytes: usize) -> Result<S
                 .encode_image(&rgb)
                 .map_err(|_| ModelError::Protocol("Cannot encode screen capture".into()))?;
             if bytes.len().div_ceil(3) * 4 <= max_bytes {
-                return Ok(STANDARD.encode(&bytes));
+                return Ok((STANDARD.encode(&bytes), rgb.dimensions()));
             }
             rgb = image::imageops::resize(
                 &rgb,
@@ -135,6 +155,21 @@ pub(in crate::models) fn pcm(encoded: &str) -> Result<crate::models::Pcm, ModelE
 mod tests {
     use super::*;
     use image::DynamicImage;
+
+    #[tokio::test]
+    async fn sized_jpeg_reports_encoded_dimensions() {
+        for (width, height, limit, expected) in
+            [(1920, 1080, 1024, (1024, 576)), (10, 20, 1024, (10, 20))]
+        {
+            let frame = jpeg_sized(Arc::new(RgbaImage::new(width, height)), limit)
+                .await
+                .unwrap();
+            let bytes = STANDARD.decode(&frame.base64).unwrap();
+            let image = image::load_from_memory(&bytes).unwrap();
+            assert_eq!((frame.width, frame.height), expected);
+            assert_eq!((image.width(), image.height()), expected);
+        }
+    }
 
     #[tokio::test]
     async fn jpeg_encoding_matches_dynamic_image_reference_for_shared_frames() {
