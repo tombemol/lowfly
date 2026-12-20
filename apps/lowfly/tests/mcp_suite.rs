@@ -803,6 +803,8 @@ async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
         app: Some("Editor".into()),
         editable: Some(true),
         bounds: Some(monitors[0].bounds),
+        process_id: None,
+        process_start_time: None,
     };
     desktop.set_active_window(Some(window.clone()));
     desktop.inject_physical(InputKind::Motion { dx: 199., dy: 99. });

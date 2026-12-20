@@ -1285,6 +1285,8 @@ async fn live_commits_frame_then_drains_before_replacing_the_prefix() {
             monitors: vec![],
             active_window: None,
             pointer: None,
+            ui_elements: Vec::new(),
+            redacted_regions: Vec::new(),
         },
         scene_revision: 2,
     })

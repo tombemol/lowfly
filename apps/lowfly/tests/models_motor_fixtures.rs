@@ -55,6 +55,8 @@ pub fn observation(id: u64) -> Observation {
         active_window: None,
         pointer: None,
         monitors: vec![],
+        ui_elements: Vec::new(),
+        redacted_regions: Vec::new(),
     }
 }
 

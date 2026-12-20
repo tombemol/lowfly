@@ -182,6 +182,8 @@ mod tests {
             monitors: Vec::new(),
             active_window: window,
             pointer: None,
+            ui_elements: Vec::new(),
+            redacted_regions: Vec::new(),
         }
     }
 
@@ -347,6 +349,8 @@ mod tests {
             app: Some("editor.exe".into()),
             editable: None,
             bounds: None,
+            process_id: None,
+            process_start_time: None,
         }));
         assert!(matches!(
             verify_focused_window_id(&exact, "0x200"),
@@ -359,6 +363,8 @@ mod tests {
             app: Some("editor.exe".into()),
             editable: None,
             bounds: None,
+            process_id: None,
+            process_start_time: None,
         }));
         assert!(matches!(
             verify_focused_window_id(&same_title_other_id, "0x200"),
@@ -371,6 +377,8 @@ mod tests {
             app: Some("chrome.exe".into()),
             editable: None,
             bounds: None,
+            process_id: None,
+            process_start_time: None,
         }));
         assert!(matches!(
             verify_focused_window_id(&substring_title_other_id, "0x200"),

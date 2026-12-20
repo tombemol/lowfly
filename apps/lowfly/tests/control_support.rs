@@ -204,8 +204,12 @@ impl DesktopBackend for Harness {
                     title: "Draft".into(),
                     app: Some("Editor".into()),
                     bounds: Some(bounds),
+                    process_id: None,
+                    process_start_time: None,
                 }),
                 pointer: None,
+                ui_elements: Vec::new(),
+                redacted_regions: Vec::new(),
             })
         })
     }
@@ -261,6 +265,7 @@ impl DesktopBackend for Harness {
             input_injection: !self.capture_only.load(Ordering::Relaxed),
             physical_input_monitoring: true,
             keyboard_confirmation: false,
+            ui_automation_redaction: false,
             intervention: Some(deskdive::desktop::InterventionCapability {
                 source: deskdive::desktop::InterventionSource::Fake,
                 relinquishment_bound: std::time::Duration::from_millis(50),

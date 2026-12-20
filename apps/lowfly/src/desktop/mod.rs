@@ -9,6 +9,8 @@ use thiserror::Error;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+#[path = "win32/capture_plan.rs"]
+pub(crate) mod capture_plan;
 mod driver;
 pub mod fake;
 pub mod focus;
@@ -17,6 +19,10 @@ mod geometry;
 pub mod kwin;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[path = "win32/redact.rs"]
+pub(crate) mod redact;
+#[path = "win32/uia_plan.rs"]
+pub(crate) mod uia_plan;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod wayland;
 #[cfg(target_os = "windows")]
@@ -174,6 +180,12 @@ pub struct CaptureRequest {
     pub monitor_id: Option<String>,
     /// Maximum output (width, height) in pixels, preserving aspect ratio.
     pub max_size: Option<(u32, u32)>,
+    /// When present, capture only windows belonging to this exact process instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_process: Option<(u32, u64)>,
+    /// Include the cached UI Automation tree in the observation.
+    #[serde(default)]
+    pub include_ui_tree: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -186,6 +198,58 @@ pub struct Observation {
     pub active_window: Option<WindowInfo>,
     /// None when the pointer is outside the captured region.
     pub pointer: Option<PointerState>,
+    pub ui_elements: Vec<UiElement>,
+    pub redacted_regions: Vec<RedactedRegion>,
+}
+
+/// A UI Automation element. `bounds` stay in virtual desktop physical pixels;
+/// `frame_bounds` are local to the observation raster and account for scaling.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiElement {
+    pub name: Option<String>,
+    pub automation_id: Option<String>,
+    pub class_name: Option<String>,
+    pub help_text: Option<String>,
+    pub control_type: Option<i32>,
+    pub process_id: Option<u32>,
+    pub bounds: Option<Rect>,
+    pub frame_bounds: Option<Rect>,
+    pub is_enabled: Option<bool>,
+    pub is_password: Option<bool>,
+    pub is_offscreen: Option<bool>,
+    pub window_is_modal: Option<bool>,
+    pub children: Vec<UiElement>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedactionReason {
+    #[default]
+    UiaPassword,
+    Win32PasswordStyle,
+}
+
+/// Source-space privacy region and its current observation-raster projection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactedRegion {
+    pub bounds: Rect,
+    pub reason: RedactionReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_bounds: Option<Rect>,
+}
+
+/// Result from a context-aware native capture.
+#[derive(Clone, Debug)]
+pub struct CaptureOutput {
+    pub frame: RgbaImage,
+    pub active_window: Option<WindowInfo>,
+    pub ui_elements: Vec<UiElement>,
+    pub redacted_regions: Vec<RedactedRegion>,
 }
 
 /// Capture identity and source geometry survive eviction of the raster.
@@ -239,6 +303,10 @@ pub struct WindowInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editable: Option<bool>,
     pub bounds: Option<Rect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
 }
 
 /// Virtual desktop pixels. Monitors may extend left of or above the origin.
@@ -378,6 +446,8 @@ pub struct Capabilities {
     /// Requires proof of physical origin and exclusive chord consumption.
     #[serde(default)]
     pub keyboard_confirmation: bool,
+    #[serde(default)]
+    pub ui_automation_redaction: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intervention: Option<InterventionCapability>,
 }

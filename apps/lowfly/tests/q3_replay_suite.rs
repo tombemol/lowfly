@@ -316,8 +316,12 @@ fn synth_observation(
                 width,
                 height,
             }),
+            process_id: None,
+            process_start_time: None,
         }),
         pointer: None,
+        ui_elements: Vec::new(),
+        redacted_regions: Vec::new(),
     }
 }
 

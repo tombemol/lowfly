@@ -748,6 +748,8 @@ async fn monitor_roi_ignores_outside_pixels_but_invalidates_on_pointer_or_scale_
             CaptureRequest {
                 monitor_id: None,
                 max_size: Some((20, 20)),
+                target_process: None,
+                include_ui_tree: false,
             },
             roi,
             token,

@@ -137,6 +137,7 @@ impl MacDesktop {
             physical_input_monitoring: monitoring,
             // A listen-only event tap cannot consume Ctrl+Enter or prove its origin.
             keyboard_confirmation: false,
+            ui_automation_redaction: false,
             intervention: monitoring.then_some(crate::desktop::InterventionCapability {
                 source: crate::desktop::InterventionSource::QuartzEventTap,
                 relinquishment_bound: std::time::Duration::from_millis(100),

@@ -769,6 +769,8 @@ async fn standard_text_admission_skips_a_stalled_check_only_with_fresh_editable_
         app: None,
         editable,
         bounds: None,
+        process_id: None,
+        process_start_time: None,
     };
     for editable in [Some(true), None, Some(false)] {
         let desktop = Arc::new(FakeDesktop::new());

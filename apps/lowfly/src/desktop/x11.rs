@@ -295,6 +295,7 @@ impl X11Desktop {
                 .is_ok_and(|v| v.reply().is_ok()),
             physical_input_monitoring: monitoring,
             keyboard_confirmation: false,
+            ui_automation_redaction: false,
             intervention: monitoring.then_some(crate::desktop::InterventionCapability {
                 source: crate::desktop::InterventionSource::XInput2,
                 relinquishment_bound: std::time::Duration::from_millis(100),
@@ -477,6 +478,8 @@ impl X11Desktop {
                     width: geom.width.into(),
                     height: geom.height.into(),
                 }),
+                process_id: None,
+                process_start_time: None,
             }));
         }
         Ok(None)
