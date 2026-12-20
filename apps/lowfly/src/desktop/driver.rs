@@ -229,6 +229,11 @@ fn observe_inner(
     }
     let source_size = frame.dimensions();
     for region in &mut redacted_regions {
+        if region.bounds.width == 0 || region.bounds.height == 0 {
+            return Err(DesktopError::Unavailable(
+                "password redaction has invalid bounds".into(),
+            ));
+        }
         region.frame_bounds = capture_plan::project_rect(region.bounds, bounds, source_size);
     }
     capture_plan::project_ui_elements(&mut ui_elements, bounds, source_size);
@@ -701,6 +706,198 @@ impl<D: Driver> DesktopBackend for D {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[derive(Clone)]
+    struct PasswordCapture {
+        desktop: FakeDesktop,
+        region: RedactedRegion,
+    }
+
+    impl Driver for PasswordCapture {
+        fn core(&self) -> &DesktopCore {
+            self.desktop.core()
+        }
+        fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+            self.desktop.monitors()
+        }
+        fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
+            self.desktop.capture(bounds)
+        }
+        fn capture_with_context(
+            &self,
+            bounds: Rect,
+            _: &CaptureRequest,
+        ) -> Result<CaptureOutput, DesktopError> {
+            Ok(CaptureOutput {
+                frame: self.capture(bounds)?,
+                active_window: None,
+                ui_elements: Vec::new(),
+                redacted_regions: vec![self.region.clone()],
+            })
+        }
+        fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
+            Ok(None)
+        }
+        fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
+            Ok(None)
+        }
+        fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn wheel(&self, _: i32) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            unreachable!()
+        }
+        fn caps(&self) -> Capabilities {
+            self.desktop.caps()
+        }
+    }
+
+    #[tokio::test]
+    async fn resized_observations_repaint_passwords_across_negative_origin_monitors() {
+        use image::{Rgba, imageops};
+
+        let monitors = vec![
+            MonitorInfo {
+                id: "left".into(),
+                bounds: Rect {
+                    x: -11,
+                    y: -4,
+                    width: 11,
+                    height: 16,
+                },
+                scale_factor: 1.0,
+                primary: false,
+                work_area: None,
+            },
+            MonitorInfo {
+                id: "right".into(),
+                bounds: Rect {
+                    x: 0,
+                    y: -4,
+                    width: 13,
+                    height: 16,
+                },
+                scale_factor: 1.0,
+                primary: true,
+                work_area: None,
+            },
+        ];
+        let fixture = PasswordCapture {
+            desktop: FakeDesktop::with_monitors(monitors).unwrap(),
+            region: RedactedRegion {
+                bounds: Rect {
+                    x: -3,
+                    y: -1,
+                    width: 5,
+                    height: 7,
+                },
+                reason: RedactionReason::UiaPassword,
+                process_id: None,
+                automation_id: None,
+                frame_bounds: None,
+            },
+        };
+        let make_frame = |secret| {
+            let mut image = RgbaImage::from_pixel(24, 16, Rgba([200, 160, 120, 255]));
+            for y in 3..10 {
+                for x in 8..13 {
+                    image.put_pixel(x, y, Rgba(secret));
+                }
+            }
+            image
+        };
+        for monitor in [None, Some("left"), Some("right")] {
+            let request = CaptureRequest {
+                monitor_id: monitor.map(str::to_owned),
+                max_size: Some((10, 7)),
+                ..Default::default()
+            };
+            fixture
+                .desktop
+                .set_frame(make_frame([255, 0, 240, 255]))
+                .unwrap();
+            let observed = fixture.observe(request.clone()).await.unwrap();
+            let projected = observed.redacted_regions[0].frame_bounds.unwrap();
+            assert_eq!(
+                projected,
+                capture_plan::project_rect(
+                    fixture.region.bounds,
+                    observed.bounds,
+                    observed.frame.dimensions()
+                )
+                .unwrap()
+            );
+            for y in projected.y as u32..projected.y as u32 + projected.height {
+                for x in projected.x as u32..projected.x as u32 + projected.width {
+                    assert_eq!(*observed.frame.get_pixel(x, y), Rgba([0, 0, 0, 255]));
+                }
+            }
+            fixture
+                .desktop
+                .set_frame(make_frame([13, 255, 2, 255]))
+                .unwrap();
+            let other = fixture.observe_passive(request).await.unwrap();
+            assert_eq!(
+                *observed.frame, *other.frame,
+                "password pixels reached the output"
+            );
+
+            if monitor.is_none() {
+                let mut source = fixture.capture(observed.bounds).unwrap();
+                redact::paint(
+                    &mut source,
+                    observed.bounds,
+                    std::slice::from_ref(&fixture.region),
+                );
+                let filtered = imageops::resize(
+                    &source,
+                    observed.frame.width(),
+                    observed.frame.height(),
+                    imageops::FilterType::Triangle,
+                );
+                assert!(
+                    (projected.y as u32..projected.y as u32 + projected.height).any(|y| {
+                        (projected.x as u32..projected.x as u32 + projected.width)
+                            .any(|x| *filtered.get_pixel(x, y) != Rgba([0, 0, 0, 255]))
+                    }),
+                    "fixture must demonstrate why the repaint is necessary"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_redaction_geometry_fails_closed() {
+        let fixture = PasswordCapture {
+            desktop: FakeDesktop::new(),
+            region: RedactedRegion {
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 10,
+                },
+                reason: RedactionReason::UiaPassword,
+                process_id: None,
+                automation_id: None,
+                frame_bounds: None,
+            },
+        };
+        assert!(matches!(fixture.observe(CaptureRequest::default()).await,
+            Err(DesktopError::Unavailable(message)) if message.contains("invalid bounds")));
+    }
 
     #[derive(Clone, Default)]
     struct PartialPress {

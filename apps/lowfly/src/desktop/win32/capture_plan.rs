@@ -128,16 +128,23 @@ mod tests {
 
     #[test]
     fn chooses_gdi_only_for_explicit_wgc_unsupported_result() {
-        assert_eq!(
-            capture_mode(1, true, true),
-            Ok(CaptureMode::WindowsGraphicsCapture)
-        );
-        assert_eq!(
-            capture_mode(1, false, true),
-            Ok(CaptureMode::GdiUnsupportedFallback)
-        );
-        assert!(capture_mode(0, false, true).is_err());
-        assert!(capture_mode(1, true, false).is_err());
+        for supported in [false, true] {
+            for excluded in [false, true] {
+                assert!(capture_mode(0, supported, excluded).is_err());
+                if !excluded {
+                    assert!(capture_mode(1, supported, excluded).is_err());
+                } else {
+                    assert_eq!(
+                        capture_mode(1, supported, excluded),
+                        Ok(if supported {
+                            CaptureMode::WindowsGraphicsCapture
+                        } else {
+                            CaptureMode::GdiUnsupportedFallback
+                        })
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -202,6 +209,61 @@ mod tests {
                 (5, 5),
             ),
             None
+        );
+    }
+
+    #[test]
+    fn projection_clips_across_a_negative_origin_and_both_monitor_edges() {
+        let desktop = Rect {
+            x: -256,
+            y: -36,
+            width: 448,
+            height: 144,
+        };
+        let left = Rect {
+            x: -256,
+            y: -36,
+            width: 256,
+            height: 144,
+        };
+        let right = Rect {
+            x: 0,
+            y: 0,
+            width: 192,
+            height: 108,
+        };
+        let password = Rect {
+            x: -3,
+            y: -2,
+            width: 7,
+            height: 5,
+        };
+        assert_eq!(
+            project_rect(password, desktop, (112, 36)),
+            Some(Rect {
+                x: 63,
+                y: 8,
+                width: 2,
+                height: 2,
+            })
+        );
+        assert_eq!(
+            project_rect(password, left, (64, 36)),
+            Some(Rect {
+                x: 63,
+                y: 8,
+                width: 1,
+                height: 2,
+            })
+        );
+        assert_eq!(
+            project_rect(password, right, (48, 27)),
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            })
         );
     }
 }

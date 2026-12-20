@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use image::{Rgba, RgbaImage, imageops};
+use image::{Rgba, RgbaImage};
 use windows::{
     Foundation::Metadata::ApiInformation,
     Graphics::{
@@ -381,7 +381,7 @@ fn capture_desktop(d3d: &D3d, bounds: Rect) -> Result<RgbaImage, DesktopError> {
             continue;
         };
         let image = capture_monitor(d3d, monitor).map_err(unavailable)?;
-        blit(&mut result, bounds, monitor.rect, &image, part);
+        blit(&mut result, bounds, monitor.rect, &image, part)?;
         found = true;
     }
     if !found {
@@ -393,7 +393,7 @@ fn capture_desktop(d3d: &D3d, bounds: Rect) -> Result<RgbaImage, DesktopError> {
 }
 
 fn capture_target(d3d: &D3d, bounds: Rect, target: (u32, u64)) -> Result<RgbaImage, DesktopError> {
-    let mut windows = probe::visible_windows()
+    let mut windows = probe::visible_windows(bounds)?
         .into_iter()
         .filter(|window| {
             (window.process_id, window.process_start_time) == target
@@ -414,6 +414,7 @@ fn capture_target(d3d: &D3d, bounds: Rect, target: (u32, u64)) -> Result<RgbaIma
         if owner_before != target.0
             || root_before != window.root
             || probe::start_time(owner_before) != Some(target.1)
+            || probe::window_rect(window.hwnd) != Some(window.bounds)
         {
             return Err(DesktopError::Unavailable(
                 "target window ownership changed before capture".into(),
@@ -424,13 +425,14 @@ fn capture_target(d3d: &D3d, bounds: Rect, target: (u32, u64)) -> Result<RgbaIma
         if owner_after != target.0
             || root_after != window.root
             || probe::start_time(owner_after) != Some(target.1)
+            || probe::window_rect(window.hwnd) != Some(window.bounds)
         {
             return Err(DesktopError::Unavailable(
                 "target window ownership changed during capture".into(),
             ));
         }
         let part = intersection(window.bounds, bounds).expect("window was filtered above");
-        blit(&mut result, bounds, window.bounds, &image, part);
+        blit(&mut result, bounds, window.bounds, &image, part)?;
         copied = true;
     }
     if !copied {
@@ -460,17 +462,14 @@ fn blit(
     source_bounds: Rect,
     source: &RgbaImage,
     part: Rect,
-) {
-    let source = if source.dimensions() != (source_bounds.width, source_bounds.height) {
-        imageops::resize(
-            source,
-            source_bounds.width,
-            source_bounds.height,
-            imageops::FilterType::Triangle,
-        )
-    } else {
-        source.clone()
-    };
+) -> Result<(), DesktopError> {
+    // Scaling a frame whose native geometry changed could move password pixels
+    // outside the desktop-space rectangles that UIA reports.
+    if source.dimensions() != (source_bounds.width, source_bounds.height) {
+        return Err(DesktopError::Unavailable(
+            "native capture geometry changed".into(),
+        ));
+    }
     for y in 0..part.height {
         for x in 0..part.width {
             let source_x = (i64::from(part.x) - i64::from(source_bounds.x) + i64::from(x)) as u32;
@@ -489,5 +488,87 @@ fn blit(
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_denied_is_returned_as_unavailable_instead_of_falling_back() {
+        let error = windows::core::Error::from_hresult(windows::core::HRESULT(E_ACCESSDENIED));
+        assert!(
+            matches!(unavailable(error), DesktopError::Unavailable(message)
+            if message.contains("denied access"))
+        );
+    }
+
+    #[test]
+    fn blit_clips_negative_origin_monitors_without_crossing_boundaries() {
+        let bounds = Rect {
+            x: -3,
+            y: -2,
+            width: 6,
+            height: 4,
+        };
+        let left = Rect {
+            x: -5,
+            y: -3,
+            width: 5,
+            height: 5,
+        };
+        let right = Rect {
+            x: 0,
+            y: -1,
+            width: 4,
+            height: 3,
+        };
+        let mut output = RgbaImage::from_pixel(6, 4, Rgba([0, 0, 0, 255]));
+        let left_frame = RgbaImage::from_pixel(5, 5, Rgba([255, 0, 0, 255]));
+        let right_frame = RgbaImage::from_pixel(4, 3, Rgba([0, 255, 0, 255]));
+        blit(
+            &mut output,
+            bounds,
+            left,
+            &left_frame,
+            intersection(bounds, left).unwrap(),
+        )
+        .unwrap();
+        blit(
+            &mut output,
+            bounds,
+            right,
+            &right_frame,
+            intersection(bounds, right).unwrap(),
+        )
+        .unwrap();
+        for y in 0..4 {
+            for x in 0..6 {
+                let expected = if x < 3 {
+                    Rgba([255, 0, 0, 255])
+                } else if y > 0 {
+                    Rgba([0, 255, 0, 255])
+                } else {
+                    Rgba([0, 0, 0, 255])
+                };
+                assert_eq!(*output.get_pixel(x, y), expected, "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn mismatched_native_geometry_is_rejected_before_blitting() {
+        let bounds = Rect {
+            x: -1,
+            y: -1,
+            width: 4,
+            height: 4,
+        };
+        let mut output = RgbaImage::from_pixel(4, 4, Rgba([0, 0, 0, 255]));
+        let wrong_size = RgbaImage::from_pixel(2, 2, Rgba([255, 255, 255, 255]));
+        assert!(blit(&mut output, bounds, bounds, &wrong_size, bounds).is_err());
+        assert!(output.pixels().all(|pixel| *pixel == Rgba([0, 0, 0, 255])));
     }
 }

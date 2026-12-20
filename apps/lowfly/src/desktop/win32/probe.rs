@@ -17,7 +17,7 @@ use windows::{
     core::BOOL,
 };
 
-use crate::desktop::Rect;
+use crate::desktop::{DesktopError, Rect, capture_plan};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Window {
@@ -136,69 +136,82 @@ unsafe extern "system" fn collect_window(hwnd: HWND, data: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-/// Visible top-level windows in z-order, topmost first. Bounds are in physical
-/// virtual desktop coordinates because callers enter PhysicalPixels first.
-pub(crate) fn visible_windows() -> Vec<Window> {
+fn required_start_time(pid: u32, start: Option<u64>) -> Result<u64, DesktopError> {
+    start.ok_or_else(|| {
+        DesktopError::Unavailable(format!(
+            "cannot inspect the process instance for visible window (pid {pid})"
+        ))
+    })
+}
+
+/// Visible overlapping windows in z-order, topmost first. Do not silently
+/// omit a window whose geometry or process identity cannot be established.
+/// Callers enter PhysicalPixels before collecting virtual desktop bounds.
+pub(crate) fn visible_windows(capture: Rect) -> Result<Vec<Window>, DesktopError> {
     let mut collector = WindowCollector(Vec::new());
-    if unsafe {
+    unsafe {
         EnumWindows(
             Some(collect_window),
             LPARAM((&mut collector as *mut WindowCollector) as isize),
         )
     }
-    .is_err()
-    {
-        return Vec::new();
+    .map_err(|error| DesktopError::Unavailable(format!("EnumWindows: {error}")))?;
+    let mut windows = Vec::new();
+    for hwnd in collector.0 {
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            continue;
+        }
+        let mut raw = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut raw) }.map_err(|error| {
+            DesktopError::Unavailable(format!("visible window bounds unavailable: {error}"))
+        })?;
+        let width = i64::from(raw.right) - i64::from(raw.left);
+        let height = i64::from(raw.bottom) - i64::from(raw.top);
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let bounds = Rect {
+            x: raw.left,
+            y: raw.top,
+            width: u32::try_from(width).map_err(|_| {
+                DesktopError::Unavailable("visible window has invalid bounds".into())
+            })?,
+            height: u32::try_from(height).map_err(|_| {
+                DesktopError::Unavailable("visible window has invalid bounds".into())
+            })?,
+        };
+        if capture_plan::project_rect(bounds, capture, (capture.width, capture.height)).is_none() {
+            continue;
+        }
+        let (process_id, root) = owner_of(hwnd);
+        if class_name(hwnd) == "ApplicationFrameWindow" && root == hwnd {
+            return Err(DesktopError::Unavailable(
+                "cannot identify the owner of a visible application window".into(),
+            ));
+        }
+        let process_start_time = required_start_time(process_id, start_time(process_id))?;
+        windows.push(Window {
+            hwnd,
+            root,
+            process_id,
+            process_start_time,
+            bounds,
+        });
     }
-    collector
-        .0
-        .into_iter()
-        .filter_map(|hwnd| {
-            if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-                return None;
-            }
-            let mut raw = RECT::default();
-            if !unsafe { GetWindowRect(hwnd, &mut raw) }.is_ok() {
-                return None;
-            }
-            let width = raw.right - raw.left;
-            let height = raw.bottom - raw.top;
-            if width <= 0 || height <= 0 {
-                return None;
-            }
-            let (process_id, root) = owner_of(hwnd);
-            if class_name(hwnd) == "ApplicationFrameWindow" && root == hwnd {
-                return None;
-            }
-            let process_start_time = start_time(process_id)?;
-            Some(Window {
-                hwnd,
-                root,
-                process_id,
-                process_start_time,
-                bounds: Rect {
-                    x: raw.left,
-                    y: raw.top,
-                    width: width as u32,
-                    height: height as u32,
-                },
-            })
-        })
-        .collect()
+    Ok(windows)
 }
 
 pub(crate) fn hwnd_from_raw(raw: isize) -> HWND {
     HWND(raw as *mut c_void)
 }
 
-#[allow(dead_code)]
 pub(crate) fn window_rect(hwnd: HWND) -> Option<Rect> {
     let mut raw = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut raw) }.is_err() {
         return None;
     }
-    let width = raw.right - raw.left;
-    let height = raw.bottom - raw.top;
+    let width = i64::from(raw.right) - i64::from(raw.left);
+    let height = i64::from(raw.bottom) - i64::from(raw.top);
     (width > 0 && height > 0).then_some(Rect {
         x: raw.left,
         y: raw.top,
@@ -217,5 +230,14 @@ mod tests {
         let first = start_time(pid).expect("current process should be queryable");
         assert_eq!(start_time(pid), Some(first));
         assert_eq!(start_time(0), None);
+    }
+
+    #[test]
+    fn inaccessible_window_process_identity_is_an_error() {
+        assert_eq!(required_start_time(42, Some(123)).unwrap(), 123);
+        assert!(matches!(
+            required_start_time(42, None),
+            Err(DesktopError::Unavailable(message)) if message.contains("visible window")
+        ));
     }
 }

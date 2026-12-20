@@ -33,9 +33,9 @@ use windows_sys::{
 use super::native::{Surfaces, UiInput};
 use super::*;
 use crate::desktop::win32::{
-    PILL_PROPERTY, exclude_from_capture,
+    PILL_PROPERTY, destroy_hud_window, exclude_from_capture,
     gdi::{Dib, PhysicalPixels},
-    is_own_input, take_overlay_press,
+    is_own_input, register_hud_window, take_overlay_press,
 };
 
 const CLASS: PCWSTR = w!("DeskDive.Layer");
@@ -233,6 +233,10 @@ impl Layer {
                 io::Error::last_os_error().to_string(),
             ));
         }
+        if let Err(error) = register_hud_window(hwnd) {
+            unsafe { DestroyWindow(hwnd) };
+            return Err(backend(error));
+        }
         Ok(Self {
             hwnd,
             dib: None,
@@ -374,10 +378,10 @@ impl Layer {
 
 impl Drop for Layer {
     fn drop(&mut self) {
-        unsafe {
+        destroy_hud_window(self.hwnd, || unsafe {
             RemovePropW(self.hwnd, PILL_PROPERTY);
             DestroyWindow(self.hwnd);
-        }
+        });
     }
 }
 
@@ -679,6 +683,21 @@ impl Drop for Windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_hud_layer_is_registered_until_it_is_destroyed() {
+        use crate::desktop::win32::hud_window_is_registered;
+
+        let windows = Windows::new().unwrap();
+        let handles = [windows.canvas.hwnd, windows.pill.hwnd, windows.panel.hwnd];
+        for &hwnd in &handles {
+            assert!(hud_window_is_registered(hwnd));
+        }
+        drop(windows);
+        for hwnd in handles {
+            assert!(!hud_window_is_registered(hwnd));
+        }
+    }
 
     #[test]
     fn mouse_up_finishes_drag_before_capture_change() {

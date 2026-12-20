@@ -1,10 +1,17 @@
 //! UI Automation password discovery. All COM and HWND work stays on one MTA.
 
-use std::{sync::mpsc, thread};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
 
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, RECT},
+        Foundation::{GetLastError, HWND, LPARAM, RECT, SetLastError, WIN32_ERROR},
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -15,10 +22,9 @@ use windows::{
         UI::{
             Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-                TreeScope, TreeScope_Children, TreeScope_Element, UIA_AutomationIdPropertyId,
-                UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
-                UIA_ControlTypePropertyId, UIA_HelpTextPropertyId, UIA_IsEnabledPropertyId,
-                UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
+                TreeScope, TreeScope_Children, TreeScope_Element, UIA_BoundingRectanglePropertyId,
+                UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+                UIA_IsPasswordPropertyId, UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID,
                 UIA_ProcessIdPropertyId, UIA_WindowIsModalPropertyId,
             },
             WindowsAndMessaging::{
@@ -36,10 +42,39 @@ use crate::desktop::{
 };
 
 const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
+const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const MAX_ELEMENTS: usize = 20_000;
 const MAX_DEPTH: usize = 128;
+const INSPECTION_TIMEOUT: Duration = Duration::from_secs(3);
+static INSPECTION_BUSY: AtomicBool = AtomicBool::new(false);
+const CACHED_PROPERTIES: &[UIA_PROPERTY_ID] = &[
+    UIA_BoundingRectanglePropertyId,
+    UIA_ProcessIdPropertyId,
+    UIA_ControlTypePropertyId,
+    UIA_IsEnabledPropertyId,
+    UIA_IsPasswordPropertyId,
+    UIA_IsOffscreenPropertyId,
+    UIA_NativeWindowHandlePropertyId,
+    UIA_WindowIsModalPropertyId,
+];
 
 struct Apartment;
+
+struct InspectionLease(&'static AtomicBool);
+
+impl InspectionLease {
+    fn acquire(busy: &'static AtomicBool) -> Result<Self, DesktopError> {
+        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self(busy))
+            .map_err(|_| DesktopError::Unavailable("UI Automation inspection is busy".into()))
+    }
+}
+
+impl Drop for InspectionLease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 impl Apartment {
     fn enter() -> Result<Self, DesktopError> {
@@ -61,17 +96,31 @@ pub(super) fn inspect(
     include_tree: bool,
     target: Option<(u32, u64)>,
 ) -> Result<(Vec<UiElement>, Vec<RedactedRegion>), DesktopError> {
+    let lease = InspectionLease::acquire(&INSPECTION_BUSY)?;
     let (send, receive) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("lowfly-uia-mta".into())
         .spawn(move || {
             let result = inspect_on_worker(bounds, include_tree, target);
+            drop(lease);
             let _ = send.send(result);
         })
         .map_err(|error| DesktopError::Unavailable(format!("UIA worker: {error}")))?;
-    receive
-        .recv()
-        .map_err(|error| DesktopError::Unavailable(format!("UIA worker stopped: {error}")))?
+    receive_inspection(receive, INSPECTION_TIMEOUT)
+}
+
+fn receive_inspection<T>(
+    receive: mpsc::Receiver<Result<T, DesktopError>>,
+    timeout: Duration,
+) -> Result<T, DesktopError> {
+    receive.recv_timeout(timeout).map_err(|error| match error {
+        mpsc::RecvTimeoutError::Timeout => {
+            DesktopError::Unavailable("UI Automation inspection timed out".into())
+        }
+        mpsc::RecvTimeoutError::Disconnected => {
+            DesktopError::Unavailable("UI Automation worker stopped".into())
+        }
+    })?
 }
 
 fn inspect_on_worker(
@@ -92,7 +141,7 @@ fn inspect_on_worker(
     let mut elements = Vec::new();
     let mut regions = Vec::new();
     let mut count = 0usize;
-    let windows = probe::visible_windows();
+    let windows = probe::visible_windows(bounds)?;
     for window in windows {
         if capture_plan::project_rect(window.bounds, bounds, (bounds.width, bounds.height))
             .is_none()
@@ -151,6 +200,11 @@ fn inspect_on_worker(
                     "an elevated visible window blocks UI Automation inspection".into(),
                 ));
             }
+            Err(error) if error.code().0 == E_INVALIDARG => {
+                return Err(DesktopError::Unavailable(
+                    "a visible password control has invalid bounds".into(),
+                ));
+            }
             Err(_) => regions.push(redaction(
                 window.bounds,
                 RedactionReason::UiaPassword,
@@ -169,6 +223,7 @@ fn inspect_on_worker(
         }
         find_password_style_children(window.hwnd, bounds, window.process_id, &mut regions)?;
     }
+    uia_plan::strip_password_secrets(&mut elements, &regions, bounds);
     Ok((elements, regions))
 }
 
@@ -177,19 +232,7 @@ fn cache_request(automation: &IUIAutomation) -> Result<IUIAutomationCacheRequest
         .map_err(|error| DesktopError::Unavailable(format!("UIA cache request: {error}")))?;
     unsafe { cache.SetTreeScope(TreeScope(TreeScope_Element.0)) }
         .map_err(|error| DesktopError::Unavailable(format!("UIA cache scope: {error}")))?;
-    for property in [
-        UIA_BoundingRectanglePropertyId,
-        UIA_ProcessIdPropertyId,
-        UIA_ControlTypePropertyId,
-        UIA_NamePropertyId,
-        UIA_IsEnabledPropertyId,
-        UIA_AutomationIdPropertyId,
-        UIA_ClassNamePropertyId,
-        UIA_HelpTextPropertyId,
-        UIA_IsPasswordPropertyId,
-        UIA_IsOffscreenPropertyId,
-        UIA_WindowIsModalPropertyId,
-    ] {
+    for &property in CACHED_PROPERTIES {
         unsafe { cache.AddProperty(property) }
             .map_err(|error| DesktopError::Unavailable(format!("UIA cache property: {error}")))?;
     }
@@ -215,59 +258,82 @@ fn scan_element(
         )));
     }
 
-    let is_password = unsafe { element.CachedIsPassword() }
-        .ok()
-        .map(|value| value.as_bool());
-    let is_offscreen = unsafe { element.CachedIsOffscreen() }
-        .ok()
-        .map(|value| value.as_bool());
-    let bounds = unsafe { element.CachedBoundingRectangle() }
-        .ok()
-        .and_then(rect_from_raw);
-    let process_id = unsafe { element.CachedProcessId() }
-        .ok()
+    let mut is_password =
+        optional_property(unsafe { element.CachedIsPassword() })?.map(|value| value.as_bool());
+    let native = optional_property(unsafe { element.CachedNativeWindowHandle() })?;
+    let password_style = if let Some(hwnd) = native.filter(|hwnd| !hwnd.0.is_null()) {
+        unsafe { SetLastError(WIN32_ERROR(0)) };
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        if style == 0 && unsafe { GetLastError() }.0 != 0 {
+            return Err(windows::core::Error::from_hresult(HRESULT(E_ACCESSDENIED)));
+        }
+        style & 0x20 != 0
+    } else {
+        false
+    };
+    if password_style {
+        is_password = Some(true);
+    }
+    let is_offscreen =
+        optional_property(unsafe { element.CachedIsOffscreen() })?.map(|value| value.as_bool());
+    let bounds =
+        optional_property(unsafe { element.CachedBoundingRectangle() })?.and_then(rect_from_raw);
+    let process_id = optional_property(unsafe { element.CachedProcessId() })?
         .and_then(|value| u32::try_from(value).ok())
         .or(Some(fallback_pid));
-    let automation_id = bstr(unsafe { element.CachedAutomationId() }.ok());
-
     let plan = uia_plan::password_plan(is_password, is_offscreen, bounds, capture);
     let mut regions = Vec::new();
     match plan {
         PasswordPlan::Ignore => {}
         PasswordPlan::Redact(bounds) => regions.push(redaction(
             bounds,
-            RedactionReason::UiaPassword,
+            if password_style {
+                RedactionReason::Win32PasswordStyle
+            } else {
+                RedactionReason::UiaPassword
+            },
             process_id,
-            automation_id.clone(),
+            None,
         )),
         PasswordPlan::FailClosed => {
-            return Err(windows::core::Error::from_hresult(HRESULT(E_ACCESSDENIED)));
+            return Err(windows::core::Error::from_hresult(HRESULT(E_INVALIDARG)));
         }
     }
 
     let password = is_password.unwrap_or(true);
-    let mut output = include_tree.then(|| UiElement {
-        // Names of password elements are intentionally not included.
-        name: (!password)
-            .then(|| bstr(unsafe { element.CachedName() }.ok()))
-            .flatten(),
-        automation_id,
-        class_name: bstr(unsafe { element.CachedClassName() }.ok()),
-        help_text: bstr(unsafe { element.CachedHelpText() }.ok()),
-        control_type: unsafe { element.CachedControlType() }
-            .ok()
-            .map(|value| value.0),
-        process_id,
-        bounds,
-        frame_bounds: None,
-        is_enabled: unsafe { element.CachedIsEnabled() }
-            .ok()
-            .map(|value| value.as_bool()),
-        is_password: Some(password),
-        is_offscreen: Some(is_offscreen.unwrap_or(false)),
-        window_is_modal: cached_modal(element),
-        children: Vec::new(),
-    });
+    let mut output = if include_tree {
+        // Query textual properties only after confirming this is not a password.
+        // In particular, ValueValuePropertyId is never requested or cached.
+        let (name, automation_id, class_name, help_text) = if password {
+            (None, None, None, None)
+        } else {
+            (
+                bstr(optional_property(unsafe { element.CurrentName() })?),
+                bstr(optional_property(unsafe { element.CurrentAutomationId() })?),
+                bstr(optional_property(unsafe { element.CurrentClassName() })?),
+                bstr(optional_property(unsafe { element.CurrentHelpText() })?),
+            )
+        };
+        Some(UiElement {
+            name,
+            automation_id,
+            class_name,
+            help_text,
+            control_type: optional_property(unsafe { element.CachedControlType() })?
+                .map(|value| value.0),
+            process_id,
+            bounds,
+            frame_bounds: None,
+            is_enabled: optional_property(unsafe { element.CachedIsEnabled() })?
+                .map(|value| value.as_bool()),
+            is_password: Some(password),
+            is_offscreen: Some(is_offscreen.unwrap_or(false)),
+            window_is_modal: cached_modal(element)?,
+            children: Vec::new(),
+        })
+    } else {
+        None
+    };
 
     // Never enumerate or cache children below a password control.
     if !password {
@@ -298,8 +364,22 @@ fn scan_element(
     Ok((output, regions))
 }
 
-fn cached_modal(element: &IUIAutomationElement) -> Option<bool> {
-    let mut value = unsafe { element.GetCachedPropertyValue(UIA_WindowIsModalPropertyId) }.ok()?;
+fn optional_property<T>(
+    result: Result<T, windows::core::Error>,
+) -> Result<Option<T>, windows::core::Error> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.code().0 == E_ACCESSDENIED => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+fn cached_modal(element: &IUIAutomationElement) -> Result<Option<bool>, windows::core::Error> {
+    let Some(mut value) =
+        optional_property(unsafe { element.GetCachedPropertyValue(UIA_WindowIsModalPropertyId) })?
+    else {
+        return Ok(None);
+    };
     let result = unsafe {
         let variant = &*(&value.Anonymous.Anonymous as *const _ as *const VARIANT_0_0);
         (variant.vt == VT_BOOL).then(|| variant.Anonymous.boolVal.0 != 0)
@@ -307,7 +387,7 @@ fn cached_modal(element: &IUIAutomationElement) -> Option<bool> {
     unsafe {
         let _ = VariantClear(&mut value);
     }
-    result
+    Ok(result)
 }
 
 fn bstr(value: Option<windows::core::BSTR>) -> Option<String> {
@@ -317,8 +397,8 @@ fn bstr(value: Option<windows::core::BSTR>) -> Option<String> {
 }
 
 fn rect_from_raw(raw: RECT) -> Option<Rect> {
-    let width = raw.right - raw.left;
-    let height = raw.bottom - raw.top;
+    let width = i64::from(raw.right) - i64::from(raw.left);
+    let height = i64::from(raw.bottom) - i64::from(raw.top);
     (width > 0 && height > 0).then_some(Rect {
         x: raw.left,
         y: raw.top,
@@ -350,8 +430,21 @@ struct PasswordChildren {
 
 unsafe extern "system" fn inspect_password_child(hwnd: HWND, data: LPARAM) -> BOOL {
     let context = unsafe { &mut *(data.0 as *mut PasswordChildren) };
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
     let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    if !visible {
+        return BOOL(1);
+    }
+    unsafe { SetLastError(WIN32_ERROR(0)) };
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    if style == 0 && unsafe { GetLastError() }.0 != 0 {
+        context.regions.push(redaction(
+            context.capture,
+            RedactionReason::Win32PasswordStyle,
+            Some(context.process_id),
+            None,
+        ));
+        return BOOL(1);
+    }
     let mut raw = RECT::default();
     let bounds = unsafe { GetWindowRect(hwnd, &mut raw) }
         .ok()
@@ -386,6 +479,11 @@ fn find_password_style_children(
         regions: Vec::new(),
     };
     unsafe {
+        // The root can itself be an EDIT control, not just a container.
+        let _ = inspect_password_child(
+            hwnd,
+            LPARAM((&mut context as *mut PasswordChildren) as isize),
+        );
         let _ = EnumChildWindows(
             Some(hwnd),
             Some(inspect_password_child),
@@ -403,5 +501,137 @@ mod tests {
     #[test]
     fn start_time_and_uia_initialization_are_available_on_interactive_windows() {
         assert!(probe::start_time(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn password_values_and_textual_properties_are_never_cached() {
+        use windows::Win32::UI::Accessibility::{
+            UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId, UIA_HelpTextPropertyId,
+            UIA_NamePropertyId, UIA_ValueValuePropertyId,
+        };
+        for property in [
+            UIA_AutomationIdPropertyId,
+            UIA_ClassNamePropertyId,
+            UIA_HelpTextPropertyId,
+            UIA_NamePropertyId,
+            UIA_ValueValuePropertyId,
+        ] {
+            assert!(!CACHED_PROPERTIES.contains(&property));
+        }
+    }
+
+    #[test]
+    fn access_denied_property_errors_are_not_treated_as_missing() {
+        let denied = windows::core::Error::from_hresult(HRESULT(E_ACCESSDENIED));
+        assert!(optional_property::<bool>(Err(denied)).is_err());
+        let other = windows::core::Error::from_hresult(HRESULT(0x8000_4005u32 as i32));
+        assert_eq!(optional_property::<bool>(Err(other)).unwrap(), None);
+    }
+
+    #[test]
+    fn timed_out_inspection_keeps_its_gate_until_the_worker_exits() {
+        static TEST_BUSY: AtomicBool = AtomicBool::new(false);
+        let lease = InspectionLease::acquire(&TEST_BUSY).unwrap();
+        let (send_result, receive_result) = mpsc::sync_channel(1);
+        let (release, wait) = mpsc::sync_channel::<()>(1);
+        let worker = thread::spawn(move || {
+            wait.recv().unwrap();
+            drop(lease);
+            let _ = send_result.send(Ok(()));
+        });
+        assert!(matches!(
+            receive_inspection(receive_result, Duration::from_millis(20)),
+            Err(DesktopError::Unavailable(message)) if message.contains("timed out")
+        ));
+        assert!(InspectionLease::acquire(&TEST_BUSY).is_err());
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(InspectionLease::acquire(&TEST_BUSY).is_ok());
+    }
+
+    #[test]
+    fn native_password_edit_is_discovered_without_uia() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, ES_PASSWORD, WS_CHILD, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+            },
+            core::w,
+        };
+
+        let _pixels = PhysicalPixels::enter().unwrap();
+        let parent = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                null(),
+                WS_POPUP | WS_VISIBLE,
+                -32000,
+                -32000,
+                300,
+                100,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!parent.is_null(), "could not create native test window");
+        let child = unsafe {
+            CreateWindowExW(
+                0,
+                w!("EDIT"),
+                w!("test-secret"),
+                WS_CHILD | WS_VISIBLE | ES_PASSWORD as u32,
+                10,
+                10,
+                120,
+                24,
+                parent,
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!child.is_null(), "could not create native password edit");
+        let capture = probe::window_rect(HWND(parent)).unwrap();
+        let child_bounds = probe::window_rect(HWND(child)).unwrap();
+        let mut regions = Vec::new();
+        find_password_style_children(HWND(parent), capture, std::process::id(), &mut regions)
+            .unwrap();
+        unsafe { DestroyWindow(parent) };
+        assert!(regions.iter().any(|region| {
+            region.reason == RedactionReason::Win32PasswordStyle
+                && region.bounds == child_bounds
+                && region.automation_id.is_none()
+        }));
+    }
+
+    #[test]
+    fn invalid_and_extreme_uia_rectangles_do_not_overflow() {
+        assert!(
+            rect_from_raw(RECT {
+                left: 1,
+                top: 0,
+                right: 0,
+                bottom: 1
+            })
+            .is_none()
+        );
+        assert_eq!(
+            rect_from_raw(RECT {
+                left: i32::MIN,
+                top: 0,
+                right: i32::MAX,
+                bottom: 1,
+            }),
+            Some(Rect {
+                x: i32::MIN,
+                y: 0,
+                width: u32::MAX,
+                height: 1
+            })
+        );
     }
 }

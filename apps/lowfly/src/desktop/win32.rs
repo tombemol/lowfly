@@ -1,4 +1,4 @@
-//! Physical-pixel Win32 desktop. No window handles cross thread boundaries.
+//! Physical-pixel Win32 desktop with process-local HUD affinity tracking.
 
 mod capture;
 mod focus;
@@ -9,9 +9,10 @@ mod probe;
 mod uia;
 
 use std::{
+    collections::HashSet,
     io,
     ptr::{null, null_mut},
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, OnceLock, RwLock},
 };
 use windows_sys::{
     Win32::{
@@ -31,6 +32,10 @@ use gdi::{Dib, PhysicalPixels};
 pub(crate) use input::{is_own_input, take_overlay_press};
 
 pub(crate) const PILL_PROPERTY: PCWSTR = w!("DeskDive.Pill");
+// Keep every HUD HWND registered from its creation until it is destroyed.
+// Capture holds a read lock while obtaining a frame, so a new HUD cannot be
+// shown and an existing one cannot disappear between the affinity checks.
+static HUD_WINDOWS: RwLock<Vec<isize>> = RwLock::new(Vec::new());
 // Back-to-back VK_PACKET bursts drop or repeat characters in Win11 Notepad; 5 ms still fails, 10 ms holds, 15 ms adds margin.
 const TEXT_CHAR_GAP: std::time::Duration = std::time::Duration::from_millis(15);
 
@@ -160,6 +165,39 @@ pub(crate) fn exclude_from_capture(hwnd: HWND) -> bool {
     }
 }
 
+pub(crate) fn register_hud_window(hwnd: HWND) -> io::Result<()> {
+    HUD_WINDOWS
+        .write()
+        .map_err(|_| io::Error::other("HUD window registry is unavailable"))?
+        .push(hwnd as isize);
+    Ok(())
+}
+
+pub(crate) fn destroy_hud_window(hwnd: HWND, destroy: impl FnOnce()) {
+    let mut windows = HUD_WINDOWS
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    destroy();
+    windows.retain(|&handle| handle != hwnd as isize);
+}
+
+#[cfg(test)]
+pub(crate) fn hud_window_is_registered(hwnd: HWND) -> bool {
+    HUD_WINDOWS
+        .read()
+        .is_ok_and(|windows| windows.contains(&(hwnd as isize)))
+}
+
+fn hud_windows_are_excluded(windows: &[isize]) -> bool {
+    windows.iter().all(|&handle| {
+        let mut actual = WDA_NONE;
+        unsafe {
+            GetWindowDisplayAffinity(handle as HWND, &mut actual) != 0
+                && actual == WDA_EXCLUDEFROMCAPTURE
+        }
+    })
+}
+
 fn probe_exclusion() -> bool {
     unsafe {
         let hwnd = CreateWindowExW(
@@ -275,10 +313,44 @@ impl Driver for Win32Desktop {
         bounds: Rect,
         request: &CaptureRequest,
     ) -> Result<CaptureOutput, DesktopError> {
-        let hud_excluded = self.hud_excluded.load(std::sync::atomic::Ordering::Acquire);
-        let frame = capture::capture(bounds, request, hud_excluded)?;
-        let (ui_elements, redacted_regions) =
+        if !self.hud_excluded.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(DesktopError::Unavailable(
+                "HUD capture exclusion could not be confirmed".into(),
+            ));
+        }
+        // Keep regions seen on either side of the pixel capture. A password
+        // control can move or disappear while the frame is being acquired.
+        let (_, mut redacted_regions) = uia::inspect(bounds, false, request.target_process)?;
+        let windows = HUD_WINDOWS
+            .read()
+            .map_err(|_| DesktopError::Unavailable("HUD window registry is unavailable".into()))?;
+        let excluded = || {
+            self.hud_excluded.load(std::sync::atomic::Ordering::Acquire)
+                && hud_windows_are_excluded(&windows)
+        };
+        let frame = capture::capture(bounds, request, excluded())?;
+        if !excluded() {
+            return Err(DesktopError::Unavailable(
+                "HUD capture exclusion changed during capture".into(),
+            ));
+        }
+        drop(windows);
+        let (mut ui_elements, mut after_capture) =
             uia::inspect(bounds, request.include_ui_tree, request.target_process)?;
+        redacted_regions.append(&mut after_capture);
+        let mut seen = HashSet::new();
+        redacted_regions.retain(|region| {
+            seen.insert((
+                region.bounds.x,
+                region.bounds.y,
+                region.bounds.width,
+                region.bounds.height,
+                region.reason == RedactionReason::Win32PasswordStyle,
+                region.process_id,
+                region.automation_id.clone(),
+            ))
+        });
+        uia_plan::strip_password_secrets(&mut ui_elements, &redacted_regions, bounds);
         Ok(CaptureOutput {
             frame,
             active_window: self.active_window()?,
@@ -408,17 +480,30 @@ mod tests {
         if hwnd.is_null() {
             return;
         }
+        assert!(!hud_windows_are_excluded(&[hwnd as isize]));
         assert!(exclude_from_capture(hwnd));
+        assert!(hud_windows_are_excluded(&[hwnd as isize]));
+        assert_ne!(unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) }, 0);
+        assert!(!hud_windows_are_excluded(&[hwnd as isize]));
         unsafe { DestroyWindow(hwnd) };
     }
 
     #[tokio::test]
     async fn desktop_initializes_and_observes_a_frame_when_interactive_capture_is_available() {
-        let Ok(desktop) = Win32Desktop::new() else {
-            return;
+        let desktop = match Win32Desktop::new() {
+            Ok(desktop) => desktop,
+            Err(error) => {
+                eprintln!("interactive Windows desktop unavailable: {error}");
+                return;
+            }
         };
-        let Ok(observation) = desktop.observe(CaptureRequest::default()).await else {
-            return;
+        let observation = match desktop.observe(CaptureRequest::default()).await {
+            Ok(observation) => observation,
+            Err(DesktopError::Unavailable(reason)) => {
+                eprintln!("Windows capture failed closed: {reason}");
+                return;
+            }
+            Err(error) => panic!("unexpected Windows capture error: {error}"),
         };
         assert_eq!(
             observation.frame.dimensions(),

@@ -8,6 +8,25 @@ use deskdive::desktop::{
     win32_plan::{self, Keys},
 };
 
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn win32_desktop_rejects_observation_when_hud_exclusion_is_withdrawn() {
+    use deskdive::desktop::{CaptureRequest, DesktopBackend, DesktopError, Win32Desktop};
+
+    let desktop = match Win32Desktop::new() {
+        Ok(desktop) => desktop,
+        Err(error) => {
+            eprintln!("interactive Windows desktop unavailable: {error}");
+            return;
+        }
+    };
+    desktop.set_hud_excluded(false);
+    assert!(matches!(
+        desktop.observe(CaptureRequest::default()).await,
+        Err(DesktopError::Unavailable(_))
+    ));
+}
+
 #[test]
 fn failed_modifier_rollback_retries_only_outstanding_strokes() {
     let mut keys = Keys::default();
