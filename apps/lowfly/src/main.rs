@@ -24,8 +24,7 @@ use deskdive::{
     i18n::{I18nCatalog, Locale, MsgKey},
     mcp,
     models::{
-        BrainPlan, Catalog, DecisionPlan, ModelBundle, ModelError, RoutePlan, SessionMeter,
-        routing::RoutingConfig,
+        BrainPlan, DecisionPlan, ModelBundle, ModelError, SessionMeter, routing::RoutingConfig,
     },
     overlay::{self, Overlay},
     recording,

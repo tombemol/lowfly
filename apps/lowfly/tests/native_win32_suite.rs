@@ -1,4 +1,4 @@
-use deskdive::{i18n, overlay, tray};
+use deskdive::{control, i18n, overlay, tray};
 #[path = "../src/tray/win32.rs"]
 pub mod win32;
 use tray::TrayAvailability::{Available, Unavailable};

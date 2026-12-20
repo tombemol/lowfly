@@ -75,6 +75,7 @@ impl Drop for Job {
 
 struct ManagedSidecar {
     // Closing the job first terminates the process before its handles are released.
+    #[allow(dead_code)]
     job: Job,
     child: Child,
     _stdin: Option<ChildStdin>,
@@ -290,6 +291,8 @@ fn warmup_whisper(address: SocketAddr) -> Result<(), ModelError> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+
     use super::warmup_whisper;
 
     #[test]
