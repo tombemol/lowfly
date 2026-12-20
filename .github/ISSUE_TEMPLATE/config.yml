@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Política de segurança e privacidade
+    url: https://github.com/tombemol/lowfly/blob/master/docs/SECURITY.md
+    about: Não publique vulnerabilidades exploráveis ou segredos em issues públicas; consulte SECURITY.md.

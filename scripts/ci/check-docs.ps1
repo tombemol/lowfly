@@ -2,11 +2,14 @@ $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $files = @(
+  'README.md',
+  'THIRD_PARTY_NOTICES.md',
   'docs/ARCHITECTURE.md',
   'docs/UPSTREAM_AUDIT.md',
   'docs/SECURITY.md',
   'docs/ROADMAP.md',
-  'docs/COMPATIBILITY.md'
+  'docs/COMPATIBILITY.md',
+  'docs/FORK_EVALUATION.md'
 )
 
 foreach ($relativePath in $files) {
