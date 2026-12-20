@@ -2,15 +2,15 @@
 """Deterministic loopback voice and desktop verification harness.
 
 This Python 3.11+ script uses only the standard library. The self-test runs
-without a DeskDive build or a desktop. The optional Windows binary mode starts
+without a LowFly build or a desktop. The optional Windows binary mode starts
 loopback Whisper, OpenAI-compatible Brain, and PCM TTS fixtures, writes a
-temporary v1 deskdive.toml, and runs ``doctor --json`` and a text-only command
+temporary v1 lowfly.toml, and runs ``doctor --probe --json`` and a text-only command
 with ``execution_mode = "dry_run"``. It keeps a small Tk window visible so a
 screen capture can be checked for an image and for the masked password canary.
 
 Usage:
   python scripts/ci/test-voice-e2e.py --self-test
-  python scripts/ci/test-voice-e2e.py --binary path\\to\\deskdive.exe
+  python scripts/ci/test-voice-e2e.py --binary path\\to\\lowfly.exe
 """
 
 from __future__ import annotations
@@ -724,14 +724,14 @@ def run_binary(binary: Path) -> int:
         raise RuntimeError("--binary is a Windows desktop verification mode")
     binary = binary.expanduser().resolve()
     if not binary.is_file():
-        raise FileNotFoundError(f"DeskDive binary not found: {binary}")
+        raise FileNotFoundError(f"LowFly binary not found: {binary}")
 
     state = MockState()
     with running_server(BrainHandler, state) as brain, running_server(
         WhisperHandler, state
     ) as whisper, running_server(TTSHandler, state) as tts:
         with tempfile.TemporaryDirectory(prefix="lowfly-voice-e2e-") as temp_dir:
-            config_path = Path(temp_dir) / "deskdive.toml"
+            config_path = Path(temp_dir) / "lowfly.toml"
             config_path.write_text(
                 make_config(
                     brain.base_url + "/v1",
@@ -816,18 +816,18 @@ def run_binary(binary: Path) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run deterministic loopback Voice + Desktop verification for DeskDive."
+        description="Run deterministic loopback Voice + Desktop verification for LowFly."
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
         "--self-test",
         action="store_true",
-        help="run stdlib unit tests; no DeskDive binary or display is required",
+        help="run stdlib unit tests; no LowFly binary or display is required",
     )
     mode.add_argument(
         "--binary",
         type=Path,
-        metavar="DESKDIVE.EXE",
+        metavar="LOWFLY.EXE",
         help="run the full Windows E2E check against a compiled binary",
     )
     args = parser.parse_args(argv)

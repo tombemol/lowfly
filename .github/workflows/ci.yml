@@ -46,10 +46,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      - name: Test DeskDive Rust base
+      - name: Test LowFly Rust core
         run: cargo test --manifest-path apps/lowfly/Cargo.toml --locked
 
-      - name: Lint DeskDive Rust base
+      - name: Build LowFly binary
+        run: cargo build --manifest-path apps/lowfly/Cargo.toml --locked --bin lowfly
+
+      - name: Lint LowFly Rust core
         run: cargo clippy --manifest-path apps/lowfly/Cargo.toml --locked --all-targets -- -D warnings
 
   windows-mvp:

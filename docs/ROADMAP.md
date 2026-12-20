@@ -1,4 +1,6 @@
-# Roadmap e gates de verificação
+# LowFly — Roadmap e gates de verificação
+
+LowFly se baseia no fork `lymvista/DeskDive` v0.4.1, licenciado sob MIT; consulte [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) e `NOTICE` para a atribuição da origem.
 
 ## Estado atual
 
@@ -24,7 +26,7 @@ Um script que passa em CheckOnly ou DryRun não comprova execução de um modelo
 ### O que os checks determinísticos verificam
 
 - check-docs.ps1 valida documentos obrigatórios e links Markdown locais.
-- test-onboarding.ps1 analisa scripts PowerShell, exercita CheckOnly e DryRun, gera exemplos de configuração, valida sintaxe TOML com Python e chama o parser de configuração do binário compilado.
+- test-onboarding.ps1 analisa scripts PowerShell, exercita CheckOnly e DryRun, gera exemplos de configuração e valida a sintaxe TOML com Python. Sem -SkipBuild, também compila lowfly.exe e chama o parser de configuração do binário; com -SkipBuild, essa compilação e validação de schema são omitidas.
 - test-voice-e2e.py --self-test testa funções do harness sem abrir serviços reais. Seu modo --binary usa servidores de fixture em loopback e uma janela temporária; a execução do binário é text-only e dry-run.
 
 Essas etapas não pedem chave de API nem precisam baixar pesos de inferência. O setup em CheckOnly consulta metadados de release para montar a verificação, mas não instala binário ou modelo.

@@ -1,3 +1,8 @@
+[CmdletBinding()]
+param(
+  [switch]$SkipBuild
+)
+
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $scriptsRoot = Join-Path $root 'scripts'
@@ -20,7 +25,7 @@ $configurePath = Join-Path $scriptsRoot 'configure-lowfly.ps1'
 & $setupPath -CheckOnly -WhisperModel base
 & $setupPath -DryRun -WhisperModel turbo -WithLocalVlm
 foreach ($preset in @('gemini-live', 'openai-realtime', 'api-plus-whisper', 'local-rx580')) {
-  & $configurePath -Preset $preset -DryRun -ConfigPath (Join-Path $env:TEMP "deskdive-$preset.toml")
+  & $configurePath -Preset $preset -DryRun -ConfigPath (Join-Path $env:TEMP "lowfly-$preset.toml")
 }
 & $configurePath -Preset api-plus-whisper -ApiProvider openrouter -DryRun
 & $configurePath -Preset local-rx580 -LocalBackend ollama -DryRun
@@ -28,11 +33,11 @@ Write-Output 'Setup CheckOnly and all onboarding DryRun presets completed.'
 
 $generatedConfigs = @()
 foreach ($apiProvider in @('deepseek', 'openai', 'anthropic', 'gemini-http', 'openrouter')) {
-  $generatedPath = Join-Path $env:TEMP ('deskdive-onboarding-' + [guid]::NewGuid().ToString('N') + '.toml')
+  $generatedPath = Join-Path $env:TEMP ('lowfly-onboarding-' + [guid]::NewGuid().ToString('N') + '.toml')
   & $configurePath -Preset api-plus-whisper -ApiProvider $apiProvider -NoApiKeyPrompt -ConfigPath $generatedPath
   $generatedConfigs += $generatedPath
 }
-$ollamaConfig = Join-Path $env:TEMP ('deskdive-onboarding-' + [guid]::NewGuid().ToString('N') + '.toml')
+$ollamaConfig = Join-Path $env:TEMP ('lowfly-onboarding-' + [guid]::NewGuid().ToString('N') + '.toml')
 & $configurePath -Preset local-rx580 -LocalBackend ollama -NoApiKeyPrompt -ConfigPath $ollamaConfig
 $generatedConfigs += $ollamaConfig
 
@@ -44,8 +49,8 @@ $examples = @(
   (Join-Path $exampleDir 'local-rx580-ptbr.toml')
 )
 $validationConfigs = @($examples) + @($generatedConfigs)
-$pythonCode = "import pathlib,sys,tomllib`n[ tomllib.loads(pathlib.Path(p).read_text(encoding='utf-8')) for p in sys.argv[1:] ]`nprint('Validated TOML syntax for', len(sys.argv)-1, 'examples.')"
-$pythonCheckPath = Join-Path $env:TEMP ('deskdive-toml-check-' + [guid]::NewGuid().ToString('N') + '.py')
+$pythonCode = "import pathlib,sys,tomllib`n[ tomllib.loads(pathlib.Path(p).read_text(encoding='utf-8')) for p in sys.argv[1:] ]`nprint('Validated TOML syntax for', len(sys.argv)-1, 'configs.')"
+$pythonCheckPath = Join-Path $env:TEMP ('lowfly-toml-check-' + [guid]::NewGuid().ToString('N') + '.py')
 [IO.File]::WriteAllText($pythonCheckPath, $pythonCode, [Text.UTF8Encoding]::new($false))
 $pythonLauncher = Get-Command 'py.exe' -ErrorAction SilentlyContinue
 try {
@@ -62,38 +67,36 @@ try {
 if ($LASTEXITCODE -ne 0) { throw 'Python tomllib rejected an onboarding TOML example.' }
 
 $manifestPath = Join-Path $root 'apps\lowfly\Cargo.toml'
-$cargo = Get-Command 'cargo.exe' -ErrorAction SilentlyContinue
-if (-not $cargo) { throw 'cargo.exe is required for AppConfig schema validation.' }
-$oldBuildJobs = $env:CARGO_BUILD_JOBS
-$oldTargetDir = $env:CARGO_TARGET_DIR
-$cargoTargetDir = $env:CARGO_TARGET_DIR
-if ([string]::IsNullOrWhiteSpace($cargoTargetDir)) {
-  $cargoTargetDir = 'E:\lowfly-cargo\f4'
-}
-$cargoTargetDir = [IO.Path]::GetFullPath($cargoTargetDir)
-try {
-  $env:CARGO_BUILD_JOBS = '1'
+if ($SkipBuild) {
+  Write-Output 'Skipped Cargo build and AppConfig schema validation (-SkipBuild).'
+} else {
+  $cargo = Get-Command 'cargo.exe' -ErrorAction SilentlyContinue
+  if (-not $cargo) { throw 'cargo.exe is required for AppConfig schema validation.' }
+  $oldBuildJobs = $env:CARGO_BUILD_JOBS
+  $oldTargetDir = $env:CARGO_TARGET_DIR
   if ([string]::IsNullOrWhiteSpace($oldTargetDir)) {
-    $env:CARGO_TARGET_DIR = $cargoTargetDir
+    $cargoTargetDir = Join-Path $root 'apps\lowfly\target'
+  } else {
+    $cargoTargetDir = [IO.Path]::GetFullPath($oldTargetDir)
   }
-  & $cargo.Source 'build' '--locked' '--manifest-path' $manifestPath
-  if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
-} finally {
-  if ($null -eq $oldBuildJobs) { Remove-Item Env:CARGO_BUILD_JOBS -ErrorAction SilentlyContinue }
-  else { $env:CARGO_BUILD_JOBS = $oldBuildJobs }
-  if ($null -eq $oldTargetDir) { Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue }
-  else { $env:CARGO_TARGET_DIR = $oldTargetDir }
-}
-$binaryPath = $null
-foreach ($binaryName in @('lowfly.exe', 'deskdive.exe')) {
-  $candidate = Join-Path (Join-Path $cargoTargetDir 'debug') $binaryName
-  if (Test-Path -LiteralPath $candidate -PathType Leaf) { $binaryPath = $candidate; break }
-}
-if (-not $binaryPath) { throw "Cargo build completed without producing lowfly.exe or deskdive.exe in $(Join-Path $cargoTargetDir 'debug')." }
-foreach ($example in $validationConfigs) {
-  & $binaryPath '--config' $example 'config' 'show' '--json' *> $null
-  if ($LASTEXITCODE -ne 0) { throw "AppConfig rejected $example (exit code $LASTEXITCODE)." }
-  Write-Output "AppConfig schema accepted $([IO.Path]::GetFileName($example))."
+  try {
+    $env:CARGO_BUILD_JOBS = '1'
+    $env:CARGO_TARGET_DIR = $cargoTargetDir
+    & $cargo.Source 'build' '--locked' '--manifest-path' $manifestPath '--bin' 'lowfly'
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
+  } finally {
+    if ($null -eq $oldBuildJobs) { Remove-Item Env:CARGO_BUILD_JOBS -ErrorAction SilentlyContinue }
+    else { $env:CARGO_BUILD_JOBS = $oldBuildJobs }
+    if ($null -eq $oldTargetDir) { Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue }
+    else { $env:CARGO_TARGET_DIR = $oldTargetDir }
+  }
+  $binaryPath = Join-Path (Join-Path $cargoTargetDir 'debug') 'lowfly.exe'
+  if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) { throw "Cargo build completed without producing lowfly.exe in $(Join-Path $cargoTargetDir 'debug')." }
+  foreach ($example in $validationConfigs) {
+    & $binaryPath '--config' $example 'config' 'show' '--json' *> $null
+    if ($LASTEXITCODE -ne 0) { throw "AppConfig rejected $example (exit code $LASTEXITCODE)." }
+    Write-Output "AppConfig schema accepted $([IO.Path]::GetFileName($example))."
+  }
 }
 
 foreach ($generatedPath in $generatedConfigs) { Remove-Item -LiteralPath $generatedPath -Force -ErrorAction SilentlyContinue }
