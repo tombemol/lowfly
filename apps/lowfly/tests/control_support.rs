@@ -112,6 +112,7 @@ impl Harness {
             overlay,
             Some(self.clone()),
             ModelBundle {
+                tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
                 decider: Arc::new(NoopDecider),
                 speech: self.clone(),
                 brain: self.clone(),
@@ -575,6 +576,7 @@ impl Recorder {
             self.clone(),
             Some(self.io.clone()),
             ModelBundle {
+                tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
                 decider: Arc::new(NoopDecider),
                 speech: self.clone(),
                 brain: self.io.clone(),

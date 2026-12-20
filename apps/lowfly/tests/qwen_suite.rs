@@ -94,6 +94,8 @@ impl Client {
             thinking: None,
             reasoning_effort: None,
             api_key_env: None,
+            language: None,
+            stream_sse: None,
             cache: None,
             timeout_secs: None,
             vision_max_edge: None,

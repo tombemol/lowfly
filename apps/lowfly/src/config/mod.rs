@@ -84,6 +84,8 @@ pub struct AppConfig {
     pub providers: BTreeMap<String, ProviderConfig>,
     pub routing: RoleRoutes,
     #[serde(default)]
+    pub sidecars: crate::sidecar::SidecarSettings,
+    #[serde(default)]
     pub control: ControlSettings,
     #[serde(default)]
     pub ui: UiSettings,
@@ -103,6 +105,7 @@ impl Default for AppConfig {
             version: Some(1),
             providers: BTreeMap::new(),
             routing: RoleRoutes::default(),
+            sidecars: crate::sidecar::SidecarSettings::default(),
             control: ControlSettings::default(),
             ui: UiSettings::default(),
             memory: MemoryConfig::default(),
@@ -131,6 +134,10 @@ pub struct ProviderConfig {
     pub workspace_id: Option<String>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_sse: Option<bool>,
     pub api_key_env: Option<String>,
     pub credential_name: Option<String>,
     pub thinking: Option<bool>,
@@ -171,6 +178,7 @@ impl From<&str> for RoleRoute {
 #[serde(default, deny_unknown_fields)]
 pub struct RoleRoutes {
     pub speech: RoleRoute,
+    pub tts: RoleRoute,
     pub brain: RoleRoute,
     pub decide: RoleRoute,
     pub motor: RoleRoute,
@@ -181,6 +189,7 @@ impl Default for RoleRoutes {
     fn default() -> Self {
         Self {
             speech: "disabled".into(),
+            tts: "disabled".into(),
             brain: "disabled".into(),
             decide: "local".into(),
             motor: "direct".into(),
@@ -349,7 +358,7 @@ fn invalid(message: &str) -> ModelError {
     ModelError::Config(message.into())
 }
 
-fn looks_secret(value: &str) -> bool {
+pub(crate) fn looks_secret(value: &str) -> bool {
     value
         .split(|c: char| {
             c.is_whitespace()
@@ -534,6 +543,8 @@ impl ProviderConfig {
             api_key_env: self.api_key_env.clone(),
             thinking: self.thinking,
             reasoning_effort: self.reasoning_effort.clone(),
+            language: self.language.clone(),
+            stream_sse: self.stream_sse,
             timeout_secs: self.timeout_secs,
             vision_max_edge: self.vision_max_edge,
         }
@@ -567,6 +578,13 @@ impl ProviderConfig {
         .any(looks_secret)
         {
             return Err(invalid("Remove literal credentials from provider settings"));
+        }
+        if self
+            .language
+            .as_deref()
+            .is_some_and(|language| looks_secret(language) || !valid_language(language))
+        {
+            return Err(invalid("Invalid speech language"));
         }
         self.validate_references()?;
         if self.kind.trim().is_empty()
@@ -605,6 +623,7 @@ impl RoleRoutes {
     pub fn iter(&self) -> impl Iterator<Item = (&'static str, &RoleRoute)> {
         [
             ("speech", &self.speech),
+            ("tts", &self.tts),
             ("brain", &self.brain),
             ("decide", &self.decide),
             ("motor", &self.motor),
@@ -612,6 +631,24 @@ impl RoleRoutes {
         ]
         .into_iter()
     }
+}
+
+fn valid_language(language: &str) -> bool {
+    if language.eq_ignore_ascii_case("auto") {
+        return true;
+    }
+    let mut parts = language.split('-');
+    let primary = parts.next().unwrap_or_default();
+    let valid_primary =
+        (2..=3).contains(&primary.len()) && primary.bytes().all(|byte| byte.is_ascii_alphabetic());
+    let valid_region = parts.next().is_none_or(|region| {
+        (2..=3).contains(&region.len()) && region.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    });
+    valid_primary && valid_region && parts.next().is_none()
+}
+
+pub(crate) fn valid_speech_language(language: &str) -> bool {
+    valid_language(language)
 }
 
 impl RoleRoute {
@@ -645,13 +682,16 @@ pub(crate) fn is_v1(doc: &toml_edit::DocumentMut) -> bool {
             "recording",
             "watch",
             "uplinks",
+            "sidecars",
         ]
         .iter()
         .any(|key| doc.contains_key(key))
             || doc
                 .get("routing")
                 .and_then(toml_edit::Item::as_table_like)
-                .is_some_and(|routing| routing.contains_key("decide")))
+                .is_some_and(|routing| {
+                    routing.contains_key("decide") || routing.contains_key("tts")
+                }))
 }
 
 impl AppConfig {
@@ -679,6 +719,7 @@ impl AppConfig {
         if self.version.is_some_and(|v| v != 1) {
             return Err(invalid("Unsupported configuration version"));
         }
+        self.sidecars.validate()?;
         ControlValidation::model_timeout_secs(self.control.model_timeout_secs)
             .map_err(|_| invalid("model_timeout_secs must be positive"))?;
         if self
@@ -792,6 +833,7 @@ impl AppConfig {
         if matches!(
             (role, name),
             (_, "disabled")
+                | ("tts", "windows-tts")
                 | ("speech", "passthrough")
                 | ("decide", "local")
                 | ("motor", "direct")
@@ -811,6 +853,19 @@ impl AppConfig {
             provider.model = Some(model.clone());
         }
         provider.validate()?;
+        if role == "tts" {
+            if !matches!(provider.kind.as_str(), "windows-tts" | "openai-speech") {
+                return Err(invalid(
+                    "TTS providers must use windows-tts or openai-speech",
+                ));
+            }
+            if provider.kind == "openai-speech"
+                && provider.model.as_deref().is_some_and(str::is_empty)
+            {
+                return Err(invalid("TTS model cannot be empty"));
+            }
+            return Ok(Some(provider));
+        }
         if provider.protocol.is_none()
             && matches!(
                 (role, provider.kind.as_str()),
@@ -868,10 +923,11 @@ impl Serialize for AppConfig {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::{ser::Error, ser::SerializeStruct};
         self.validate().map_err(S::Error::custom)?;
-        let mut state = serializer.serialize_struct("AppConfig", 9)?;
+        let mut state = serializer.serialize_struct("AppConfig", 10)?;
         state.serialize_field("version", &self.version)?;
         state.serialize_field("providers", &self.providers)?;
         state.serialize_field("routing", &self.routing)?;
+        state.serialize_field("sidecars", &self.sidecars)?;
         state.serialize_field("control", &self.control)?;
         state.serialize_field("ui", &self.ui)?;
         state.serialize_field("memory", &self.memory)?;
@@ -879,5 +935,57 @@ impl Serialize for AppConfig {
         state.serialize_field("watch", &self.watch)?;
         state.serialize_field("uplinks", &self.uplinks)?;
         state.end()
+    }
+}
+
+#[cfg(test)]
+mod track_b_config_tests {
+    use super::{AppConfig, RoleRoute};
+
+    #[test]
+    fn tts_route_and_pt_br_speech_settings_parse_from_toml() {
+        let config = AppConfig::from_toml_str(
+            r#"
+            version = 1
+            [routing]
+            speech = "transcription"
+            tts = "voice"
+            [providers.transcription]
+            kind = "whisper"
+            language = "pt-BR"
+            stream_sse = false
+            [providers.voice]
+            kind = "windows-tts"
+            language = "pt-BR"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.routing.tts, RoleRoute::Named("voice".into()));
+        assert_eq!(
+            config.providers["transcription"].language.as_deref(),
+            Some("pt-BR")
+        );
+        assert_eq!(config.providers["transcription"].stream_sse, Some(false));
+        assert_eq!(config.providers["voice"].language.as_deref(), Some("pt-BR"));
+    }
+
+    #[test]
+    fn old_configs_default_tts_to_disabled_and_auto_language_is_valid() {
+        let config = AppConfig::from_toml_str(
+            "version=1\n[routing]\nbrain='disabled'\n[providers.stt]\nkind='whisper'\nlanguage='auto'",
+        )
+        .unwrap();
+        assert_eq!(config.routing.tts.provider(), "disabled");
+        assert_eq!(config.providers["stt"].language.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn invalid_or_secret_like_speech_languages_are_rejected() {
+        for language in ["english please", "sk-live-secret", "p", "pt-BR-extra"] {
+            let source = format!(
+                "version=1\n[routing]\nspeech='stt'\n[providers.stt]\nkind='whisper'\nlanguage='{language}'"
+            );
+            assert!(AppConfig::from_toml_str(&source).is_err(), "{language}");
+        }
     }
 }

@@ -77,6 +77,7 @@ pub(super) struct Gateway {
 pub fn build(profile: &ProfileConfig, api_key: Option<&str>) -> Result<ModelBundle, ModelError> {
     let gateway = Gateway::new(profile, api_key, Billing::default())?;
     Ok(ModelBundle {
+        tts: std::sync::Arc::new(crate::models::tts::Disabled),
         speech: gateway.clone(),
         brain: gateway.clone(),
         decider: Arc::new(NoopDecider),

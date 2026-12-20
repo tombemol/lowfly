@@ -400,10 +400,18 @@ pub enum VerificationPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutePlan {
     pub speech: SpeechPlan,
+    pub tts: TtsPlan,
     pub brain: BrainPlan,
     pub decide: DecisionPlan,
     pub motor: MotorPlan,
     pub verify: VerificationPlan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TtsPlan {
+    Disabled,
+    Windows(Option<String>),
+    OpenAiSpeech(String),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1142,6 +1150,26 @@ impl RoutePlan {
             name if is_builtin_kind(name, "passthrough") => SpeechPlan::Passthrough,
             _ => SpeechPlan::Remote(resolve_named(CapabilityRole::Speech, &app.routing.speech)?),
         };
+        let tts = match app.routing.tts.provider() {
+            "disabled" => {
+                reject_override(&app.routing.tts)?;
+                TtsPlan::Disabled
+            }
+            "windows-tts" => {
+                reject_override(&app.routing.tts)?;
+                TtsPlan::Windows(None)
+            }
+            name => {
+                let provider = app
+                    .active_provider("tts", &app.routing.tts)?
+                    .ok_or_else(|| ModelError::Config("TTS provider is unavailable".into()))?;
+                match provider.kind.as_str() {
+                    "windows-tts" => TtsPlan::Windows(Some(name.to_owned())),
+                    "openai-speech" => TtsPlan::OpenAiSpeech(name.to_owned()),
+                    _ => return Err(ModelError::Config("Unsupported TTS provider".into())),
+                }
+            }
+        };
         let brain = match app.routing.brain.provider() {
             "disabled" => {
                 reject_override(&app.routing.brain)?;
@@ -1213,6 +1241,7 @@ impl RoutePlan {
         }
         Ok(Self {
             speech,
+            tts,
             brain,
             decide,
             motor,

@@ -125,6 +125,7 @@ async fn q3_tier1_voice_routing_and_wake_gating() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: decider.clone(),
             speech: recorder.clone(),
             brain: io.clone(),
@@ -597,6 +598,7 @@ async fn q3_tier1_100_interruption_races_and_playback_cut() {
             io.clone(),
             Some(io.clone()),
             ModelBundle {
+                tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
                 decider: Arc::new(NoopDecider),
                 speech: io.clone(),
                 brain: io.clone(),
@@ -640,6 +642,7 @@ async fn q3_tier1_100_interruption_races_and_playback_cut() {
             rec.io.clone(),
             Some(rec.io.clone()),
             ModelBundle {
+                tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
                 decider: Arc::new(NoopDecider),
                 speech: rec.clone(),
                 brain: rec.io.clone(),
@@ -692,6 +695,7 @@ async fn q3_tier1_100_interruption_races_and_playback_cut() {
         duplex_rec.io.clone(),
         Some(audio.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             speech: duplex_rec.clone(),
             brain: duplex_rec.io.clone(),
@@ -872,6 +876,7 @@ async fn q3_tier1_200_event_3tier_memory_reset_editor_and_3h_budget() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: brain.clone(),
             speech: io.clone(),

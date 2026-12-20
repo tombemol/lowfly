@@ -72,6 +72,8 @@ fn profile(listener: &TcpListener) -> ProfileConfig {
         model: Some("fixture".into()),
         endpoint: Some(format!("http://{}/v1/", listener.local_addr().unwrap())),
         api_key_env: None,
+        language: None,
+        stream_sse: None,
         thinking: None,
         reasoning_effort: None,
         cache: None,

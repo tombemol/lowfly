@@ -136,6 +136,7 @@ async fn only_committed_local_memory_rotates_an_existing_epoch() {
         recorder.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             speech: recorder.clone(),
             brain: io.clone(),
             motor: io.clone(),

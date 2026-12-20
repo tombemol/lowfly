@@ -2054,6 +2054,8 @@ async fn qwen_auth_requires_session_updated_even_after_session_created() {
         kind: "qwen-omni-realtime".into(),
         endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
         api_key_env: Some("CARGO_PKG_NAME".into()),
+        language: None,
+        stream_sse: None,
         ..Default::default()
     };
     let serve = async {
@@ -2796,6 +2798,8 @@ fn fixed_endpoint_defaults_match_catalog_and_pricing() {
         model: None,
         endpoint: Some("wss://example.invalid".into()),
         api_key_env: Some("CARGO_PKG_NAME".into()),
+        language: None,
+        stream_sse: None,
         thinking: None,
         reasoning_effort: None,
         cache: None,

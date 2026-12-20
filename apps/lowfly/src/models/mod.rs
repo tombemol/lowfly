@@ -19,13 +19,14 @@ pub mod exchange;
 pub mod motor;
 pub mod routing;
 pub mod speech;
+pub mod tts;
 pub mod verify;
 pub mod wire;
 
 pub use catalog::{
     BrainPlan, Capabilities as RouteCapabilities, CapabilityRole, Catalog, CredentialRef,
     DecisionPlan, DisclosureTier, Endpoint, EnginePresetId, ExchangeKind, MotorPlan, ResolvedRoute,
-    RoutePlan, SessionMeter, SpeechPlan, SpendReservation, Tariff, UsageEvent, UsageSink,
+    RoutePlan, SessionMeter, SpeechPlan, SpendReservation, Tariff, TtsPlan, UsageEvent, UsageSink,
     VerificationPlan, WireProtocol,
 };
 pub use decider::{
@@ -394,6 +395,10 @@ pub struct ProfileConfig {
     pub model: Option<String>,
     pub endpoint: Option<String>,
     pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_sse: Option<bool>,
     pub thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -415,6 +420,7 @@ pub struct ModelCapabilities {
 #[derive(Clone)]
 pub struct ModelBundle {
     pub speech: Arc<dyn Speech>,
+    pub tts: Arc<dyn tts::Tts>,
     pub brain: Arc<dyn Brain>,
     pub decider: Arc<dyn Decider>,
     pub motor: Arc<dyn Motor>,
