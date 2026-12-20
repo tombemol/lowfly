@@ -188,6 +188,13 @@ pub(crate) fn hud_window_is_registered(hwnd: HWND) -> bool {
         .is_ok_and(|windows| windows.contains(&(hwnd as isize)))
 }
 
+pub(crate) fn registered_hud_windows()
+-> Result<std::sync::RwLockReadGuard<'static, Vec<isize>>, DesktopError> {
+    HUD_WINDOWS
+        .read()
+        .map_err(|_| DesktopError::Unavailable("HUD window registry is unavailable".into()))
+}
+
 fn hud_windows_are_excluded(windows: &[isize]) -> bool {
     windows.iter().all(|&handle| {
         let mut actual = WDA_NONE;
@@ -328,7 +335,7 @@ impl Driver for Win32Desktop {
             self.hud_excluded.load(std::sync::atomic::Ordering::Acquire)
                 && hud_windows_are_excluded(&windows)
         };
-        let frame = capture::capture(bounds, request, excluded())?;
+        let frame = capture::capture(bounds, request, excluded(), windows.clone())?;
         if !excluded() {
             return Err(DesktopError::Unavailable(
                 "HUD capture exclusion changed during capture".into(),

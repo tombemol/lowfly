@@ -76,13 +76,14 @@ pub(super) fn capture(
     bounds: Rect,
     request: &CaptureRequest,
     hud_excluded: bool,
+    hud_windows: Vec<isize>,
 ) -> Result<RgbaImage, DesktopError> {
     let request = request.clone();
     let (send, receive) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("lowfly-wgc-mta".into())
         .spawn(move || {
-            let result = capture_on_worker(bounds, &request, hud_excluded);
+            let result = capture_on_worker(bounds, &request, hud_excluded, &hud_windows);
             let _ = send.send(result);
         })
         .map_err(|error| DesktopError::Unavailable(format!("capture worker: {error}")))?;
@@ -95,6 +96,7 @@ fn capture_on_worker(
     bounds: Rect,
     request: &CaptureRequest,
     hud_excluded: bool,
+    hud_windows: &[isize],
 ) -> Result<RgbaImage, DesktopError> {
     let _apartment = Apartment::enter()?;
     let _pixels = PhysicalPixels::enter().map_err(backend)?;
@@ -114,7 +116,7 @@ fn capture_on_worker(
     }
     let d3d = D3d::new().map_err(unavailable)?;
     match request.target_process {
-        Some(target) => capture_target(&d3d, bounds, target),
+        Some(target) => capture_target(&d3d, bounds, target, hud_windows),
         None => capture_desktop(&d3d, bounds),
     }
 }
@@ -392,8 +394,13 @@ fn capture_desktop(d3d: &D3d, bounds: Rect) -> Result<RgbaImage, DesktopError> {
     Ok(result)
 }
 
-fn capture_target(d3d: &D3d, bounds: Rect, target: (u32, u64)) -> Result<RgbaImage, DesktopError> {
-    let mut windows = probe::visible_windows(bounds)?
+fn capture_target(
+    d3d: &D3d,
+    bounds: Rect,
+    target: (u32, u64),
+    hud_windows: &[isize],
+) -> Result<RgbaImage, DesktopError> {
+    let mut windows = probe::visible_windows_with_hud_windows(bounds, hud_windows)?
         .into_iter()
         .filter(|window| {
             (window.process_id, window.process_start_time) == target
