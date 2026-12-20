@@ -6,7 +6,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use windows::{
@@ -23,10 +23,11 @@ use windows::{
             Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
                 TreeScope, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
-                UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+                UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+                UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_HelpTextPropertyId,
                 UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-                UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
-                UIA_WindowIsModalPropertyId,
+                UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID,
+                UIA_ProcessIdPropertyId, UIA_WindowIsModalPropertyId,
             },
             WindowsAndMessaging::{
                 EnumChildWindows, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
@@ -47,7 +48,8 @@ const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
 const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const MAX_ELEMENTS: usize = 400;
 const MAX_DEPTH: usize = 16;
-const INSPECTION_TIMEOUT: Duration = Duration::from_secs(3);
+const INSPECTION_TIMEOUT: Duration = Duration::from_secs(6);
+const TREE_TIME_BUDGET: Duration = Duration::from_millis(1200);
 static INSPECTION_BUSY: AtomicBool = AtomicBool::new(false);
 const CACHED_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_BoundingRectanglePropertyId,
@@ -58,6 +60,12 @@ const CACHED_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_IsOffscreenPropertyId,
     UIA_NativeWindowHandlePropertyId,
     UIA_WindowIsModalPropertyId,
+];
+const TEXT_PROPERTIES: &[UIA_PROPERTY_ID] = &[
+    UIA_NamePropertyId,
+    UIA_AutomationIdPropertyId,
+    UIA_ClassNamePropertyId,
+    UIA_HelpTextPropertyId,
 ];
 
 struct Apartment;
@@ -137,7 +145,12 @@ fn inspect_on_worker(
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(
             |error| DesktopError::Unavailable(format!("UI Automation initialization: {error}")),
         )?;
-    let cache = cache_request(&automation)?;
+    let cache = cache_request(&automation, CACHED_PROPERTIES)?;
+    let text_cache = if include_tree {
+        Some(cache_request(&automation, TEXT_PROPERTIES)?)
+    } else {
+        None
+    };
     let control_condition = unsafe { automation.ControlViewCondition() }
         .map_err(|error| DesktopError::Unavailable(format!("UIA control condition: {error}")))?;
     let password_value = VARIANT::from(true);
@@ -215,15 +228,18 @@ fn inspect_on_worker(
             && (target.is_some() || window.hwnd == foreground || window.root == foreground);
         if include_window_tree {
             let mut count = 0usize;
+            let tree_deadline = Instant::now() + TREE_TIME_BUDGET;
             match scan_element(
                 &control_condition,
                 &cache,
+                text_cache.as_ref(),
                 &root,
                 bounds,
                 window.process_id,
                 0,
                 &mut count,
                 true,
+                Some(tree_deadline),
             ) {
                 Ok((element, mut found)) => {
                     regions.append(&mut found);
@@ -264,12 +280,15 @@ fn inspect_on_worker(
     Ok((elements, regions))
 }
 
-fn cache_request(automation: &IUIAutomation) -> Result<IUIAutomationCacheRequest, DesktopError> {
+fn cache_request(
+    automation: &IUIAutomation,
+    properties: &[UIA_PROPERTY_ID],
+) -> Result<IUIAutomationCacheRequest, DesktopError> {
     let cache = unsafe { automation.CreateCacheRequest() }
         .map_err(|error| DesktopError::Unavailable(format!("UIA cache request: {error}")))?;
     unsafe { cache.SetTreeScope(TreeScope(TreeScope_Element.0)) }
         .map_err(|error| DesktopError::Unavailable(format!("UIA cache scope: {error}")))?;
-    for &property in CACHED_PROPERTIES {
+    for &property in properties {
         unsafe { cache.AddProperty(property) }
             .map_err(|error| DesktopError::Unavailable(format!("UIA cache property: {error}")))?;
     }
@@ -294,12 +313,14 @@ fn find_password_regions(
         let (_, mut found) = scan_element(
             password_condition,
             cache,
+            None,
             &control,
             capture,
             fallback_pid,
             0,
             &mut count,
             false,
+            None,
         )?;
         regions.append(&mut found);
     }
@@ -310,15 +331,20 @@ fn find_password_regions(
 fn scan_element(
     condition: &windows::Win32::UI::Accessibility::IUIAutomationCondition,
     cache: &IUIAutomationCacheRequest,
+    text_cache: Option<&IUIAutomationCacheRequest>,
     element: &IUIAutomationElement,
     capture: Rect,
     fallback_pid: u32,
     depth: usize,
     count: &mut usize,
     include_tree: bool,
+    tree_deadline: Option<Instant>,
 ) -> Result<(Option<UiElement>, Vec<RedactedRegion>), windows::core::Error> {
     if include_tree {
-        if *count >= MAX_ELEMENTS || depth > MAX_DEPTH {
+        if *count >= MAX_ELEMENTS
+            || depth > MAX_DEPTH
+            || tree_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Ok((None, Vec::new()));
         }
         *count += 1;
@@ -367,11 +393,23 @@ fn scan_element(
     }
 
     let password = is_password.unwrap_or(true);
+    let offscreen = is_offscreen == Some(true);
     let mut output = if include_tree {
         // Query textual properties only after confirming this is not a password.
         // In particular, ValueValuePropertyId is never requested or cached.
-        let (name, automation_id, class_name, help_text) = if password {
+        let (name, automation_id, class_name, help_text) = if password || offscreen || bounds.is_none() {
             (None, None, None, None)
+        } else if let Some(text_cache) = text_cache {
+            if let Some(updated) = optional_property(unsafe { element.BuildUpdatedCache(text_cache) })? {
+                (
+                    bstr(optional_property(unsafe { updated.CachedName() })?),
+                    bstr(optional_property(unsafe { updated.CachedAutomationId() })?),
+                    bstr(optional_property(unsafe { updated.CachedClassName() })?),
+                    bstr(optional_property(unsafe { updated.CachedHelpText() })?),
+                )
+            } else {
+                (None, None, None, None)
+            }
         } else {
             (
                 bstr(optional_property(unsafe { element.CurrentName() })?),
@@ -401,26 +439,35 @@ fn scan_element(
         None
     };
 
-    // Never enumerate or cache children below a password control.
-    if include_tree && !password && depth < MAX_DEPTH {
+    // Never enumerate or cache children below a password control or outside the time budget.
+    if include_tree
+        && !password
+        && !offscreen
+        && depth < MAX_DEPTH
+        && !tree_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    {
         let children = unsafe {
             element.FindAllBuildCache(TreeScope(TreeScope_Children.0), condition, cache)
         }?;
         let length = unsafe { children.Length() }?;
         for index in 0..length {
-            if *count >= MAX_ELEMENTS {
+            if *count >= MAX_ELEMENTS
+                || tree_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
                 break;
             }
             let child = unsafe { children.GetElement(index) }?;
             let (child_output, mut child_regions) = scan_element(
                 condition,
                 cache,
+                text_cache,
                 &child,
                 capture,
                 fallback_pid,
                 depth + 1,
                 count,
                 true,
+                tree_deadline,
             )?;
             regions.append(&mut child_regions);
             if let (Some(parent), Some(child)) = (&mut output, child_output) {

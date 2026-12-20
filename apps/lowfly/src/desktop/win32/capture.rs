@@ -103,7 +103,8 @@ fn capture_on_worker(
     let mut session_id = u32::MAX;
     unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) }
         .map_err(|error| DesktopError::Unavailable(format!("ProcessIdToSessionId: {error}")))?;
-    let supported = GraphicsCaptureSession::IsSupported().map_err(unavailable)?;
+    let supported =
+        GraphicsCaptureSession::IsSupported().map_err(|error| unavailable_step("IsSupported", error))?;
     let mode = capture_plan::capture_mode(session_id, supported, hud_excluded)
         .map_err(|reason| DesktopError::Unavailable(reason.into()))?;
     if mode == CaptureMode::GdiUnsupportedFallback {
@@ -114,19 +115,24 @@ fn capture_on_worker(
         }
         return super::gdi::Dib::capture(bounds).map_err(backend);
     }
-    let d3d = D3d::new().map_err(unavailable)?;
+    let d3d = D3d::new().map_err(|error| unavailable_step("D3d::new", error))?;
     match request.target_process {
         Some(target) => capture_target(&d3d, bounds, target, hud_windows),
         None => capture_desktop(&d3d, bounds),
     }
 }
 
-fn unavailable(error: windows::core::Error) -> DesktopError {
+fn unavailable_step(step: &str, error: windows::core::Error) -> DesktopError {
     if error.code().0 == E_ACCESSDENIED {
         DesktopError::Unavailable("Windows.Graphics.Capture denied access".into())
     } else {
-        DesktopError::Unavailable(format!("Windows.Graphics.Capture: {error}"))
+        DesktopError::Unavailable(format!("Windows.Graphics.Capture ({step}): {error}"))
     }
+}
+
+#[cfg(test)]
+fn unavailable(error: windows::core::Error) -> DesktopError {
+    unavailable_step("test", error)
 }
 
 fn backend(error: io::Error) -> DesktopError {
@@ -290,13 +296,22 @@ struct Stream {
     last: Option<RgbaImage>,
 }
 
+fn is_frame_pending(error: &windows::core::Error) -> bool {
+    error.code().0 == 0 || error.code().0 == E_PENDING
+}
+
 impl Stream {
-    fn open(d3d: &D3d, item: GraphicsCaptureItem) -> Result<Self, windows::core::Error> {
-        let size = item.Size()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size)?;
-        let session = pool.CreateCaptureSession(&item)?;
+    fn open(d3d: &D3d, item: GraphicsCaptureItem) -> Result<Self, DesktopError> {
+        let size = item.Size().map_err(|e| unavailable_step("item.Size", e))?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size)
+            .map_err(|e| unavailable_step("CreateFreeThreaded", e))?;
+        let session = pool
+            .CreateCaptureSession(&item)
+            .map_err(|e| unavailable_step("CreateCaptureSession", e))?;
         keep_capture_border(&session)?;
-        session.StartCapture()?;
+        session
+            .StartCapture()
+            .map_err(|e| unavailable_step("StartCapture", e))?;
         Ok(Self {
             pool,
             session,
@@ -305,36 +320,50 @@ impl Stream {
         })
     }
 
-    fn latest(&mut self, d3d: &D3d) -> Result<&RgbaImage, windows::core::Error> {
+    fn latest(&mut self, d3d: &D3d) -> Result<&RgbaImage, DesktopError> {
         let deadline = Instant::now() + FIRST_FRAME_WAIT;
         loop {
             match self.pool.TryGetNextFrame() {
                 Ok(frame) => {
-                    let content = frame.ContentSize()?;
+                    let content = frame
+                        .ContentSize()
+                        .map_err(|e| unavailable_step("frame.ContentSize", e))?;
                     if content.Width > 0 && content.Height > 0 {
-                        let surface = frame.Surface()?;
+                        let surface = frame
+                            .Surface()
+                            .map_err(|e| unavailable_step("frame.Surface", e))?;
                         let access: windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess =
-                            surface.cast()?;
-                        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
-                        let image = d3d.read(&texture, content)?;
+                            surface
+                                .cast()
+                                .map_err(|e| unavailable_step("IDirect3DDxgiInterfaceAccess::cast", e))?;
+                        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }
+                            .map_err(|e| unavailable_step("GetInterface", e))?;
+                        let image = d3d
+                            .read(&texture, content)
+                            .map_err(|e| unavailable_step("d3d.read", e))?;
                         if content.Width != self.size.Width || content.Height != self.size.Height {
-                            self.pool.Recreate(&d3d.winrt, FORMAT, 2, content)?;
+                            self.pool
+                                .Recreate(&d3d.winrt, FORMAT, 2, content)
+                                .map_err(|e| unavailable_step("pool.Recreate", e))?;
                             self.size = content;
                         }
                         self.last = Some(image);
                     }
                 }
-                Err(error) if error.code().0 == E_PENDING => {}
-                Err(error) => return Err(error),
+                Err(error) if is_frame_pending(&error) => {}
+                Err(error) => return Err(unavailable_step("TryGetNextFrame", error)),
             }
             if self.last.is_some() || Instant::now() >= deadline {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        self.last
-            .as_ref()
-            .ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(E_PENDING)))
+        self.last.as_ref().ok_or_else(|| {
+            unavailable_step(
+                "first_frame_timeout",
+                windows::core::Error::from_hresult(windows::core::HRESULT(E_PENDING)),
+            )
+        })
     }
 }
 
@@ -345,23 +374,32 @@ impl Drop for Stream {
     }
 }
 
-fn keep_capture_border(session: &GraphicsCaptureSession) -> Result<(), windows::core::Error> {
+fn keep_capture_border(session: &GraphicsCaptureSession) -> Result<(), DesktopError> {
     let supported = ApiInformation::IsPropertyPresent(
         &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"),
         &HSTRING::from("IsBorderRequired"),
-    )?;
-    if supported && !session.IsBorderRequired()? {
-        session.SetIsBorderRequired(true)?;
+    )
+    .map_err(|e| unavailable_step("ApiInformation::IsPropertyPresent", e))?;
+    if supported
+        && !session
+            .IsBorderRequired()
+            .map_err(|e| unavailable_step("IsBorderRequired", e))?
+    {
+        session
+            .SetIsBorderRequired(true)
+            .map_err(|e| unavailable_step("SetIsBorderRequired", e))?;
     }
     Ok(())
 }
 
-fn interop() -> Result<IGraphicsCaptureItemInterop, windows::core::Error> {
+fn interop() -> Result<IGraphicsCaptureItemInterop, DesktopError> {
     factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+        .map_err(|e| unavailable_step("IGraphicsCaptureItemInterop::factory", e))
 }
 
-fn capture_monitor(d3d: &D3d, monitor: Monitor) -> Result<RgbaImage, windows::core::Error> {
-    let item: GraphicsCaptureItem = unsafe { interop()?.CreateForMonitor(monitor.handle) }?;
+fn capture_monitor(d3d: &D3d, monitor: Monitor) -> Result<RgbaImage, DesktopError> {
+    let item: GraphicsCaptureItem = unsafe { interop()?.CreateForMonitor(monitor.handle) }
+        .map_err(|e| unavailable_step("CreateForMonitor", e))?;
     let mut stream = Stream::open(d3d, item)?;
     Ok(stream.latest(d3d)?.clone())
 }
@@ -369,8 +407,9 @@ fn capture_monitor(d3d: &D3d, monitor: Monitor) -> Result<RgbaImage, windows::co
 fn capture_window(
     d3d: &D3d,
     hwnd: windows::Win32::Foundation::HWND,
-) -> Result<RgbaImage, windows::core::Error> {
-    let item: GraphicsCaptureItem = unsafe { interop()?.CreateForWindow(hwnd) }?;
+) -> Result<RgbaImage, DesktopError> {
+    let item: GraphicsCaptureItem = unsafe { interop()?.CreateForWindow(hwnd) }
+        .map_err(|e| unavailable_step("CreateForWindow", e))?;
     let mut stream = Stream::open(d3d, item)?;
     Ok(stream.latest(d3d)?.clone())
 }
@@ -382,7 +421,7 @@ fn capture_desktop(d3d: &D3d, bounds: Rect) -> Result<RgbaImage, DesktopError> {
         let Some(part) = intersection(monitor.rect, bounds) else {
             continue;
         };
-        let image = capture_monitor(d3d, monitor).map_err(unavailable)?;
+        let image = capture_monitor(d3d, monitor)?;
         blit(&mut result, bounds, monitor.rect, &image, part)?;
         found = true;
     }
@@ -427,7 +466,7 @@ fn capture_target(
                 "target window ownership changed before capture".into(),
             ));
         }
-        let image = capture_window(d3d, window.hwnd).map_err(unavailable)?;
+        let image = capture_window(d3d, window.hwnd)?;
         let (owner_after, root_after) = probe::owner_of(window.hwnd);
         if owner_after != target.0
             || root_after != window.root
@@ -502,6 +541,17 @@ fn blit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_wgc_frame_is_treated_as_pending() {
+        assert!(is_frame_pending(&windows::core::Error::empty()));
+        assert!(is_frame_pending(&windows::core::Error::from_hresult(
+            windows::core::HRESULT(E_PENDING),
+        )));
+        assert!(!is_frame_pending(&windows::core::Error::from_hresult(
+            windows::core::HRESULT(E_ACCESSDENIED),
+        )));
+    }
 
     #[test]
     fn access_denied_is_returned_as_unavailable_instead_of_falling_back() {

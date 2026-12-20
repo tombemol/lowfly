@@ -743,7 +743,7 @@ def run_binary(binary: Path) -> int:
             fixture = SafeDesktopFixture()
             try:
                 doctor_code, doctor_output = run_child(
-                    [str(binary), "--config", str(config_path), "doctor", "--json"],
+                    [str(binary), "--config", str(config_path), "doctor", "--probe", "--json"],
                     fixture,
                 )
                 _assert_no_canary("doctor output", doctor_output)
@@ -802,7 +802,7 @@ def run_binary(binary: Path) -> int:
                 if state.snapshot("errors"):
                     raise AssertionError("a mock server rejected an E2E request")
 
-                print("doctor --json: PASS (loopback Brain and Whisper checks succeeded)")
+                print("doctor --probe --json: PASS (loopback Brain and Whisper checks succeeded)")
                 print("run --text-only --headless --prompt: PASS (dry-run reply received)")
                 print(
                     "desktop capture: PASS "
