@@ -28,6 +28,7 @@ use deskdive::{
     },
     overlay::{self, Overlay},
     recording,
+    sidecar::SidecarSupervisor,
     telemetry::JsonlLedger,
     tui,
 };
@@ -108,6 +109,15 @@ fn cli_app_config(cli: &Cli) -> Result<AppConfig, Error> {
         config.routing.speech = deskdive::config::RoleRoute::Named("disabled".into());
     }
     Ok(config)
+}
+
+fn offline_doctor_config(config: &AppConfig) -> AppConfig {
+    let mut offline = config.clone();
+    // `doctor::run` combines local checks with public endpoint probes. Keep its
+    // local path isolated from configured model routes unless probing is asked for.
+    offline.routing = Default::default();
+    offline.providers.clear();
+    offline
 }
 
 fn management_app_config(cli: &Cli) -> Result<(PathBuf, AppConfig), Error> {
@@ -210,13 +220,18 @@ fn bind_runtime(
     app: &AppConfig,
     store: &EnvFileStore,
     ledger: Arc<JsonlLedger>,
+    sidecars: Arc<SidecarSupervisor>,
 ) -> Result<(ModelBundle, ControlRuntime, DecisionPlan), ModelError> {
     let meter = SessionMeter::new(app.control.max_session_micro_usd);
     meter.set_usage_sink(deskdive::telemetry::usage::auxiliary_usage_sink(
         ledger.clone(),
     ));
-    let (plan, mut models) =
-        deskdive::models::routing::bind_models_for_app(app, store, Some(meter.clone()))?;
+    let (plan, mut models) = deskdive::models::routing::bind_models_for_app_with_sidecars(
+        app,
+        store,
+        Some(meter.clone()),
+        sidecars,
+    )?;
     models.speech =
         deskdive::models::speech::with_eot(models.speech, app.control.speech_eot.as_ref())?;
     let (provider, model, tariff) = match &plan.brain {
@@ -259,6 +274,12 @@ async fn launch(
     let root = default_config_dir().ok_or("Home directory unavailable")?;
     let store = EnvFileStore::new(root.join("env"));
     let mcp = matches!(command, Command::Mcp { .. });
+    let sidecars = local
+        .then(|| SidecarSupervisor::start_configured(&app.sidecars).map(Arc::new))
+        .transpose()?;
+    if let Some(sidecars) = &sidecars {
+        sidecars.apply_endpoints(&mut app);
+    }
     if resident || mcp {
         configure_host_roles(&mut app, &store, mcp)?;
     }
@@ -283,7 +304,12 @@ async fn launch(
         });
     }
     let ledger = Arc::new(JsonlLedger::new(root.join("telemetry"))?);
-    let (models, runtime, decision) = bind_runtime(&app, &store, ledger.clone())?;
+    let (models, runtime, decision) = bind_runtime(
+        &app,
+        &store,
+        ledger.clone(),
+        sidecars.expect("local launches start a sidecar supervisor"),
+    )?;
     let headless = match command {
         Command::Mcp { headless, .. } => *headless || !desktop.capabilities().capture,
         Command::Run { headless, .. } => *headless,
@@ -303,7 +329,8 @@ async fn launch(
                 ..
             }
         ) && (models.capabilities.speech_input
-            || models.capabilities.brain_audio_output)
+            || models.capabilities.brain_audio_output
+            || models.tts.enabled())
         {
             match audio::platform_audio_with_tap(Some(audio_tap.clone())) {
                 Ok(audio) => Some(audio),
@@ -901,10 +928,20 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         }
         command => cli.command = command,
     }
-    if let Some(Command::Doctor { auth, all_routes }) = cli.command {
+    if let Some(Command::Doctor {
+        auth,
+        all_routes,
+        probe,
+    }) = cli.command
+    {
         let app = cli_app_config(&cli)?;
         let hud = cli.hud_options(&app);
-        return doctor::run(&app, all_routes, auth, cli.json, hud).await;
+        let doctor_config = if probe || auth {
+            app
+        } else {
+            offline_doctor_config(&app)
+        };
+        return doctor::run(&doctor_config, all_routes, auth, cli.json, hud).await;
     }
     if matches!(cli.command, Some(Command::Ui)) {
         let (config_path, app) = management_app_config(&cli)?;
@@ -1505,7 +1542,8 @@ mod tests {
         )
         .unwrap();
         let ledger = Arc::new(JsonlLedger::new(dir.path().join("ledger")).unwrap());
-        let (_, runtime, _) = bind_runtime(&app, &store, ledger).unwrap();
+        let sidecars = Arc::new(SidecarSupervisor::start_configured(&app.sidecars).unwrap());
+        let (_, runtime, _) = bind_runtime(&app, &store, ledger, sidecars).unwrap();
         let price = runtime.pricing.unwrap()(Usage {
             input_tokens: 1000,
             ..Default::default()

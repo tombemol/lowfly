@@ -149,8 +149,11 @@ pub enum Command {
         headless: bool,
     },
     /// Check the desktop, audio tools, local workers and model configuration.
-    #[command(after_help = examples!("doctor --all-routes", "doctor --json | jq .", "doctor --config deskdive.example.toml"))]
+    #[command(after_help = examples!("doctor --all-routes", "doctor --probe", "doctor --json | jq ."))]
     Doctor {
+        /// Probe configured model endpoints and capabilities. Network checks are skipped by default.
+        #[arg(long)]
+        probe: bool,
         /// Request an authenticated realtime handshake instead of the public probe.
         #[arg(long)]
         auth: bool,
