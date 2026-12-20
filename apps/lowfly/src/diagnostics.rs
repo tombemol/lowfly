@@ -1,4 +1,7 @@
 //! Local pre-onboarding checks have no provider, credential or model dependency.
+
+// Active model checks are opt-in or limited to reachable local providers by doctor.
+pub use crate::probe::{ProbeCache, ProbeTarget, ProbedCapabilities, ToolSupport, probe_endpoint};
 use crate::{
     desktop::DesktopBackend,
     overlay::{Overlay, OverlayError},
