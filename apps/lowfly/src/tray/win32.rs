@@ -1,5 +1,6 @@
 //! The hidden top-level window receives Explorer's TaskbarCreated broadcast.
 use crate::{
+    control::SessionState,
     i18n::{I18nCatalog, MsgKey},
     overlay::panel::{PanelAction, QuickPanel},
     tray::TrayAvailability,
@@ -32,11 +33,22 @@ type MenuItem = (&'static str, PanelAction);
 
 pub(crate) fn menu_items(panel: &QuickPanel) -> Vec<MenuItem> {
     let [open, console, quit] = labels(panel);
-    let mut items = vec![
-        (open, PanelAction::TogglePanel),
+    let catalog = I18nCatalog::new(panel.settings.locale);
+    let mut items = vec![(open, PanelAction::TogglePanel)];
+    if panel.session_state != Some(SessionState::Terminated) {
+        let (key, action) = if panel.session_state == Some(SessionState::Paused) {
+            (MsgKey::BtnResume, PanelAction::Resume)
+        } else {
+            (MsgKey::BtnPause, PanelAction::Pause)
+        };
+        items.push((catalog.text(key), action));
+        // Keep the emergency stop available even when the HUD is hidden.
+        items.push((catalog.text(MsgKey::BtnStop), PanelAction::Stop));
+    }
+    items.extend([
         (console, PanelAction::OpenConsole),
         (quit, PanelAction::Quit),
-    ];
+    ]);
     if let Some((label, session_id, timestamp_ms)) = replay_label(panel) {
         items.push((
             label,

@@ -63,6 +63,59 @@ fn os_tags_and_catalog_cover_all_locales() {
 }
 
 #[test]
+fn pt_br_action_copy_is_natural_and_shared_english_copy_matches_catalog() {
+    use MsgKey::*;
+
+    let pt = I18nCatalog::new(Locale::PtBr);
+    for (key, expected) in [
+        (StatusListening, "Ouvindo"),
+        (StatusPaused, "Pausado (você está no controle)"),
+        (StatusStopped, "Parado"),
+        (Confirm, "Confirmar"),
+        (Cancel, "Cancelar"),
+        (BtnStop, "Parar"),
+        (BtnPause, "Pausar"),
+        (BtnResume, "Retomar"),
+        (PanelQuit, "Sair"),
+        (HintDoubleEsc, "Pressione Esc duas vezes para parar"),
+        (
+            ErrDrift,
+            "A tela mudou antes da confirmação. Ação cancelada.",
+        ),
+        (PanelMicMute, "Silenciar microfone"),
+        (PanelMicOn, "Microfone ativo"),
+        (PanelMicOff, "Microfone silenciado"),
+        (PanelMicUnmute, "Ativar microfone"),
+        (ModelsEndpoint, "Endereço"),
+        (ProtocolOpenAiCompat, "Compatível com OpenAI"),
+    ] {
+        assert_eq!(pt.text(key), expected, "{key:?}");
+    }
+    assert_eq!(pt.ascii_text(BtnStop), "Parar");
+    assert_eq!(pt.ascii_text(ModelsEndpoint), "Endereco");
+    assert_eq!(
+        pt.ascii_text(StatusPaused),
+        "Pausado (voce esta no controle)"
+    );
+
+    let en = I18nCatalog::default();
+    assert_eq!(deskdive::ui_copy::STATUS_READY, en.text(StatusReady));
+    assert_eq!(deskdive::ui_copy::STATUS_LISTENING, en.text(StatusListening));
+    assert_eq!(deskdive::ui_copy::STATUS_RUNNING, en.text(StatusRunning));
+    assert_eq!(deskdive::ui_copy::STATUS_PAUSED, en.text(StatusPaused));
+    assert_eq!(deskdive::ui_copy::STATUS_EDITING, en.text(StatusEditing));
+    assert_eq!(deskdive::ui_copy::STATUS_REVIEWING, en.text(StatusReviewing));
+    assert_eq!(deskdive::ui_copy::STATUS_TERMINATED, en.text(StatusStopped));
+    assert_eq!(deskdive::ui_copy::PLACEHOLDER_INPUT, en.text(PlaceholderInput));
+    assert_eq!(deskdive::ui_copy::BTN_STOP, en.text(BtnStop));
+    assert_eq!(deskdive::ui_copy::BTN_RESUME, en.text(BtnResume));
+    assert_eq!(deskdive::ui_copy::BTN_CONFIRM, en.text(BtnConfirm));
+    assert_eq!(deskdive::ui_copy::BTN_CANCEL, en.text(BtnCancel));
+    assert_eq!(deskdive::ui_copy::HINT_DOUBLE_ESC, en.text(HintDoubleEsc));
+    assert_eq!(deskdive::ui_copy::ERR_DRIFT_CANCELLED, en.text(ErrDrift));
+}
+
+#[test]
 fn shaped_prompts_resize_and_wrap_without_losing_text() {
     use cosmic_text::{FontSystem, fontdb};
     use deskdive::i18n::{measure_button_size, measure_width, wrap_text};
