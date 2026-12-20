@@ -85,14 +85,9 @@ impl CoordSpace {
         }
         let space = match self {
             Self::Auto if x <= 1.0 && y <= 1.0 => Self::Norm01,
-            Self::Auto
-                if inferred == Self::SentPixels
-                    && sent.is_some_and(|(w, h)| {
-                        w > 0 && h > 0 && x <= f64::from(w) && y <= f64::from(h)
-                    }) =>
-            {
-                Self::SentPixels
-            }
+            // Once the model convention is known, never reinterpret an
+            // out-of-frame pixel as a valid point in another space.
+            Self::Auto if inferred == Self::SentPixels => Self::SentPixels,
             Self::Auto => Self::Norm1000,
             other => other,
         };
