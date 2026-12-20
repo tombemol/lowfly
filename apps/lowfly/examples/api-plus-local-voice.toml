@@ -1,0 +1,24 @@
+# DeepSeek brain plus local whisper.cpp transcription. The onboarding wizard
+# can also generate OpenAI-compatible, Anthropic, Gemini HTTP, or OpenRouter.
+version = 1
+
+[providers.api]
+kind = "deepseek-chat"
+endpoint = "https://api.deepseek.com"
+model = "deepseek-chat"
+api_key_env = "DEEPSEEK_API_KEY"
+
+[providers.whisper]
+kind = "openai-transcribe"
+endpoint = "http://127.0.0.1:8080/v1"
+model = "whisper-1"
+
+[routing]
+speech = "whisper"
+brain = "api"
+decide = "local"
+motor = "direct"
+verify = "os"
+
+[ui]
+locale = "pt-BR"

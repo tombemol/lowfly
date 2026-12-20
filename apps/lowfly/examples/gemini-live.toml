@@ -1,0 +1,18 @@
+# Gemini Live: voice and screen in real time. Put GEMINI_API_KEY in
+# $HOME/.config/deskdive/env or the process environment.
+version = 1
+
+[providers.live]
+kind = "gemini-live"
+model = "gemini-4-live"
+api_key_env = "GEMINI_API_KEY"
+
+[routing]
+speech = "passthrough"
+brain = "live"
+decide = "local"
+motor = "direct"
+verify = "os"
+
+[ui]
+locale = "pt-BR"

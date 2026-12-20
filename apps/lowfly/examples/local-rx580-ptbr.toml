@@ -1,0 +1,24 @@
+# Local Qwen3-VL-2B served by llama.cpp's Vulkan build and local Whisper.
+# The launcher uses Q8 KV cache and one parallel slot for a 4 GB RX 580.
+version = 1
+
+[providers.local_vlm]
+kind = "llama.cpp"
+protocol = "openai-chat"
+endpoint = "http://127.0.0.1:8081/v1"
+model = "Qwen3VL-2B-Instruct-Q4_K_M.gguf"
+
+[providers.whisper]
+kind = "openai-transcribe"
+endpoint = "http://127.0.0.1:8080/v1"
+model = "whisper-1"
+
+[routing]
+speech = "whisper"
+brain = "local_vlm"
+decide = "local"
+motor = "direct"
+verify = "os"
+
+[ui]
+locale = "pt-BR"
