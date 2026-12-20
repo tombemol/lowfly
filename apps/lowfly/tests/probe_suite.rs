@@ -17,6 +17,8 @@ enum Scenario {
     MissingProjector,
     TextFallback,
     Auth,
+    Credential,
+    Transient,
 }
 struct Server {
     endpoint: String,
@@ -79,8 +81,33 @@ async fn server(scenario: Scenario) -> Server {
                     serde_json::from_slice(&bytes[header_end..header_end + length])
                         .unwrap_or(Value::Null);
                 let ollama = matches!(scenario, Scenario::OllamaText | Scenario::OllamaVision);
-                let (status, response) = if matches!(scenario, Scenario::Auth) {
+                let authorization = header
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':')
+                            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                            .map(|(_, value)| value.trim().to_ascii_lowercase())
+                    })
+                    .unwrap_or_default();
+                let vision = request["messages"][0]["images"].is_array()
+                    || request["messages"][0]["content"].is_array();
+                let (status, response) = if matches!(scenario, Scenario::Auth)
+                    || matches!(scenario, Scenario::Credential)
+                        && !matches!(authorization.as_str(), "bearer limited" | "bearer full")
+                {
                     (401, json!({"error":"secret-key-must-not-leak"}))
+                } else if matches!(scenario, Scenario::Transient)
+                    && count.load(Ordering::SeqCst) == 1
+                {
+                    (503, json!({"error":"temporarily unavailable"}))
+                } else if matches!(scenario, Scenario::Credential)
+                    && authorization == "bearer limited"
+                    && vision
+                {
+                    (
+                        400,
+                        json!({"error":"vision unavailable for this credential"}),
+                    )
                 } else if path == "/api/tags" {
                     (200, json!({"models":[{"name":"demo:latest"}]}))
                 } else if path == "/api/show" {
@@ -95,8 +122,6 @@ async fn server(scenario: Scenario) -> Server {
                 } else if path == "/v1/models" {
                     (200, json!({"data":[{"id":"demo"}]}))
                 } else {
-                    let vision = request["messages"][0]["images"].is_array()
-                        || request["messages"][0]["content"].is_array();
                     if vision
                         && matches!(scenario, Scenario::OllamaText | Scenario::MissingProjector)
                     {
@@ -208,4 +233,54 @@ async fn cache_reuses_result_and_can_be_cleared() {
     cache.clear().await;
     cache.probe(&client, &target).await;
     assert_eq!(s.requests.load(Ordering::SeqCst), calls * 2);
+}
+
+#[tokio::test]
+async fn cache_separates_provider_mode_and_credentials() {
+    let s = server(Scenario::OllamaVision).await;
+    let client = reqwest::Client::new();
+    let cache = ProbeCache::new();
+    let ollama = target(&s.endpoint, true);
+    let first = cache.probe(&client, &ollama).await;
+    assert!(first.text);
+    let calls = s.requests.load(Ordering::SeqCst);
+    let openai = target(&s.endpoint, false);
+    let second = cache.probe(&client, &openai).await;
+    assert!(!second.text);
+    assert!(s.requests.load(Ordering::SeqCst) > calls);
+
+    let s = server(Scenario::Credential).await;
+    let client = reqwest::Client::new();
+    let cache = ProbeCache::new();
+    let mut limited = target(&s.endpoint, false);
+    limited.api_key = Some("limited");
+    let limited_result = cache.probe(&client, &limited).await;
+    assert!(limited_result.text);
+    assert!(!limited_result.vision);
+    let calls = s.requests.load(Ordering::SeqCst);
+
+    let mut full = target(&s.endpoint, false);
+    full.api_key = Some("full");
+    let full_result = cache.probe(&client, &full).await;
+    assert!(full_result.text && full_result.vision);
+    assert!(s.requests.load(Ordering::SeqCst) > calls);
+}
+
+#[tokio::test]
+async fn cache_does_not_retain_authentication_or_transient_failures() {
+    let s = server(Scenario::Auth).await;
+    let client = reqwest::Client::new();
+    let cache = ProbeCache::new();
+    let mut target = target(&s.endpoint, false);
+    target.api_key = Some("key");
+    assert!(!cache.probe(&client, &target).await.text);
+    assert!(!cache.probe(&client, &target).await.text);
+    assert_eq!(s.requests.load(Ordering::SeqCst), 2);
+
+    let s = server(Scenario::Transient).await;
+    let cache = ProbeCache::new();
+    let target = target(&s.endpoint, false);
+    assert!(!cache.probe(&client, &target).await.text);
+    assert!(cache.probe(&client, &target).await.text);
+    assert!(s.requests.load(Ordering::SeqCst) > 1);
 }
