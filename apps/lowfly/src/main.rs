@@ -44,7 +44,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 fn default_toml_path() -> Result<PathBuf, Error> {
     Ok(default_config_dir()
         .ok_or("Home directory unavailable")?
-        .join("deskdive.toml"))
+        .join("lowfly.toml"))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -99,7 +99,8 @@ fn cli_app_config(cli: &Cli) -> Result<AppConfig, Error> {
     let mut config = if let Some(file) = &cli.config {
         AppConfig::from_toml_str(&std::fs::read_to_string(file)?)?
     } else if let Ok(default_file) = default_toml_path()
-        && default_file.exists()
+        && (default_file.exists()
+            || deskdive::config::existing_legacy_config_file(&default_file).is_some())
     {
         AppConfig::from_file(&default_file)?
     } else {
@@ -126,7 +127,7 @@ fn management_app_config(cli: &Cli) -> Result<(PathBuf, AppConfig), Error> {
         return Ok((abs.clone(), AppConfig::from_file(&abs)?));
     }
     let path = default_toml_path()?;
-    let app = if path.exists() {
+    let app = if path.exists() || deskdive::config::existing_legacy_config_file(&path).is_some() {
         AppConfig::from_file(&path)?
     } else {
         AppConfig::default()
@@ -633,7 +634,7 @@ fn open_private_log(path: &std::path::Path) -> io::Result<std::fs::File> {
     opts.open(path)
 }
 
-/// Whether a question may be put to the user. `deskdive mcp` never asks, even
+/// Whether a question may be put to the user. `lowfly mcp` never asks, even
 /// on a terminal: stdin carries the protocol, so a prompt would corrupt it.
 #[cfg(target_os = "linux")]
 fn may_ask(command: &Command, stdin_is_terminal: bool, stderr_is_terminal: bool) -> bool {
@@ -657,11 +658,11 @@ enum Plan {
 
 #[cfg(target_os = "linux")]
 const HOW_TO_CHOOSE: &str =
-    "Choose with --session wayland or --session x11, or set DESKDIVE_SESSION.";
+    "Choose with --session wayland or --session x11, or set LOWFLY_SESSION.";
 
 /// `optional_display`: the command is useful without a desktop (`mcp`,
 /// `run --headless`). `explicit`: the user named the session with `--session`
-/// or `DESKDIVE_SESSION`, so a problem with it is theirs to hear about rather
+/// or `LOWFLY_SESSION`, so a problem with it is theirs to hear about rather
 /// than something to work around. `may_ask`: a question can safely be put.
 #[cfg(target_os = "linux")]
 fn plan(
@@ -678,7 +679,7 @@ fn plan(
         }
         Outcome::Headless => Plan::Fail(
             "No display found. Run inside a graphical session, or use \
-             `deskdive run --headless --text-only` for conversation only."
+             `lowfly run --headless --text-only` for conversation only."
                 .into(),
         ),
         // Variables point at a display server that is not there. As without any
@@ -700,7 +701,7 @@ fn plan(
             fallback: None,
         } => Plan::Fail(format!("{reason}. {HOW_TO_CHOOSE}")),
         Outcome::NeedsChoice { reason, .. } if may_ask => Plan::Ask(reason.clone()),
-        // Where the signals merely disagree, do what DeskDive did before it
+        // Where the signals merely disagree, do what LowFly did before it
         // could tell, rather than refuse to start.
         Outcome::NeedsChoice {
             reason,
@@ -766,7 +767,7 @@ fn linux_desktop(command: &Command) -> Result<Arc<dyn DesktopBackend>, Error> {
                 let path = session::remember(answer.session)?;
                 eprintln!(
                     "Saved to {}. To be asked again, run with --forget-session, \
-                     for example `deskdive run --forget-session`.",
+                     for example `lowfly run --forget-session`.",
                     path.display()
                 );
             }
@@ -1208,7 +1209,7 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
             // Printing changes nothing, so forgetting would silently not happen.
             return Err(
                 "--forget-session cannot be combined with `mcp --print-config`, \
-                 which only prints. Run `deskdive run --forget-session` on its own first."
+                 which only prints. Run `lowfly run --forget-session` on its own first."
                     .into(),
             );
         }
@@ -1224,17 +1225,20 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
         // would quietly fall back to XWayland. An explicit flag wins over the
         // environment, matching session detection precedence.
         #[cfg(target_os = "linux")]
-        if let Some(session) = cli
-            .session
-            .or_else(|| std::env::var("DESKDIVE_SESSION").ok()?.parse().ok())
-        {
+        if let Some(session) = cli.session.or_else(|| {
+            if std::env::var("LOWFLY_SESSION").is_ok() {
+                std::env::var("LOWFLY_SESSION").ok()?.parse().ok()
+            } else {
+                std::env::var("DESKDIVE_SESSION").ok()?.parse().ok()
+            }
+        }) {
             command.extend([PathBuf::from("--session"), PathBuf::from(session.id())]);
         }
         if let Some(file) = &cli.config {
             command.extend([PathBuf::from("--config"), std::path::absolute(file)?]);
         }
         command.extend(hud_override_args(&cli).into_iter().map(PathBuf::from));
-        let config = serde_json::json!({"mcp":{"servers":{"deskdive":{
+        let config = serde_json::json!({"mcp":{"servers":{"lowfly":{
             "type":"local", "command":serde_json::to_value(command)?
         }}}});
         let mut stdout = io::stdout().lock();
@@ -1298,7 +1302,7 @@ fn main() -> ExitCode {
                         serde_json::json!({"ok":false,"error":code.name(),"detail":e.to_string()})
                     );
                 }
-                eprintln!("DeskDive: {e}");
+                eprintln!("LowFly: {e}");
             }
             code.into()
         }
@@ -1308,13 +1312,13 @@ fn main() -> ExitCode {
 #[test]
 fn appkit_only_starts_for_commands_that_use_the_hud() {
     let check = |args: &[&str]| needs_appkit(&Cli::try_parse_from(args).unwrap());
-    assert!(check(&["deskdive", "mcp"]));
-    assert!(!check(&["deskdive", "mcp", "--headless"]));
-    assert!(!check(&["deskdive", "mcp", "--print-config"]));
-    assert!(!check(&["deskdive", "run", "--headless"]));
-    assert!(check(&["deskdive", "doctor"]));
-    assert!(check(&["deskdive", "self-check"]));
-    assert!(check(&["deskdive", "daemon", "run"]));
+    assert!(check(&["lowfly", "mcp"]));
+    assert!(!check(&["lowfly", "mcp", "--headless"]));
+    assert!(!check(&["lowfly", "mcp", "--print-config"]));
+    assert!(!check(&["lowfly", "run", "--headless"]));
+    assert!(check(&["lowfly", "doctor"]));
+    assert!(check(&["lowfly", "self-check"]));
+    assert!(check(&["lowfly", "daemon", "run"]));
 }
 
 #[cfg(all(test, target_os = "windows"))]
@@ -1334,6 +1338,8 @@ mod track_b_runtime_tests {
         .unwrap();
         app.sidecars.whisper_server = Some(executable.to_string_lossy().into_owned());
         app.sidecars.whisper_model = Some(model.to_string_lossy().into_owned());
+        app.providers.get_mut("local").unwrap().endpoint =
+            Some("http://127.0.0.1:43125".into());
         let store = EnvFileStore::new(dir.path().join("env"));
         configure_host_roles(&mut app, &store, false).unwrap();
         assert_eq!(app.routing.speech.provider(), "local");

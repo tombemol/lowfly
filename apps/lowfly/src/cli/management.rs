@@ -218,11 +218,17 @@ pub fn dispatch_config(path: &Path, action: ConfigCommand) -> Result<Value, Mode
     match action {
         ConfigCommand::Show => Ok(json!(AppConfig::from_file(path)?)),
         ConfigCommand::Migrate { apply, .. } => {
-            let source =
-                std::fs::read_to_string(path).map_err(|e| ModelError::Config(e.to_string()))?;
+            let read_path =
+                crate::config::existing_legacy_config_file(path).unwrap_or_else(|| path.to_owned());
+            let source = std::fs::read_to_string(&read_path)
+                .map_err(|e| ModelError::Config(e.to_string()))?;
             let preview = preview_legacy_toml(&source)?;
             if apply {
-                let backup = apply_migration(path, &preview)?;
+                let backup = if read_path.as_path() == path {
+                    apply_migration(path, &preview)?
+                } else {
+                    crate::config::migrate::apply_migration_to(&read_path, path, &preview)?
+                };
                 Ok(json!({ "changed": backup.is_some(), "backup": backup }))
             } else {
                 Ok(json!({ "changed": !preview.diff.is_empty(), "diff": preview.diff }))
@@ -397,7 +403,7 @@ pub fn dispatch_credentials(
             use std::io::IsTerminal;
             if !stdin && io::stdin().is_terminal() {
                 return Err(ModelError::Config(
-                    "Pipe a credential to DeskDive or use --stdin".into(),
+                    "Pipe a credential to LowFly or use --stdin".into(),
                 ));
             }
             let mut input = String::new();

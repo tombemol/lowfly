@@ -253,7 +253,7 @@ fn command_class() -> Result<Id, OverlayError> {
     extern "C" fn can_key(_: Id, _: Id) -> ObjcBool {
         YES
     }
-    let name = c"DeskDiveCommandPanel";
+    let name = c"LowFlyCommandPanel";
     let existing = class(name);
     if !existing.is_null() {
         return Ok(existing);

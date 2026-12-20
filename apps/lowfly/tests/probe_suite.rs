@@ -97,7 +97,8 @@ async fn server(scenario: Scenario) -> Server {
                 {
                     (401, json!({"error":"secret-key-must-not-leak"}))
                 } else if matches!(scenario, Scenario::Transient)
-                    && count.load(Ordering::SeqCst) == 1
+                    && path == "/v1/chat/completions"
+                    && count.load(Ordering::SeqCst) == 2
                 {
                     (503, json!({"error":"temporarily unavailable"}))
                 } else if matches!(scenario, Scenario::Credential)
@@ -271,16 +272,16 @@ async fn cache_does_not_retain_authentication_or_transient_failures() {
     let s = server(Scenario::Auth).await;
     let client = reqwest::Client::new();
     let cache = ProbeCache::new();
-    let mut target = target(&s.endpoint, false);
-    target.api_key = Some("key");
-    assert!(!cache.probe(&client, &target).await.text);
-    assert!(!cache.probe(&client, &target).await.text);
+    let mut auth_target = target(&s.endpoint, false);
+    auth_target.api_key = Some("key");
+    assert!(!cache.probe(&client, &auth_target).await.text);
+    assert!(!cache.probe(&client, &auth_target).await.text);
     assert_eq!(s.requests.load(Ordering::SeqCst), 2);
 
     let s = server(Scenario::Transient).await;
     let cache = ProbeCache::new();
-    let target = target(&s.endpoint, false);
-    assert!(!cache.probe(&client, &target).await.text);
-    assert!(cache.probe(&client, &target).await.text);
+    let transient_target = target(&s.endpoint, false);
+    assert!(!cache.probe(&client, &transient_target).await.text);
+    assert!(cache.probe(&client, &transient_target).await.text);
     assert!(s.requests.load(Ordering::SeqCst) > 1);
 }

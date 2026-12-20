@@ -32,7 +32,7 @@ fn unified_diff(before: &str, after: &str) -> String {
     let old = before.split_inclusive('\n');
     let new = after.split_inclusive('\n').collect::<Vec<_>>();
     let mut diff = format!(
-        "--- a/deskdive.toml\n+++ b/deskdive.toml\n@@ -1,{} +1,{} @@\n",
+        "--- a/lowfly.toml\n+++ b/lowfly.toml\n@@ -1,{} +1,{} @@\n",
         before.lines().count(),
         new.len()
     );
@@ -133,5 +133,43 @@ pub fn apply_migration(
     let backup = sibling(path, format!("{stamp}.bak"));
     write_new(&backup, source.as_bytes()).map_err(io_error)?;
     replace(path, current.toml.as_bytes()).map_err(io_error)?;
+    Ok(Some(backup))
+}
+
+/// Apply a preview from a legacy file to a new LowFly config path. Keep the
+/// source untouched and save its private backup beside it.
+pub fn apply_migration_to(
+    source_path: &Path,
+    target_path: &Path,
+    preview: &MigrationPreview,
+) -> Result<Option<PathBuf>, ModelError> {
+    if source_path == target_path {
+        return apply_migration(source_path, preview);
+    }
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent).map_err(io_error)?;
+    }
+    let _target_guard = lock(target_path).map_err(io_error)?;
+    let _source_guard = lock(source_path).map_err(io_error)?;
+    match fs::symlink_metadata(target_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err(invalid("Configuration changed. Preview migration again")),
+        Err(error) => return Err(io_error(error)),
+    }
+    let source = fs::read_to_string(source_path).map_err(io_error)?;
+    let current = preview_legacy_toml(&source)?;
+    if current.toml != preview.toml || current.diff != preview.diff {
+        return Err(invalid("Configuration changed. Preview migration again"));
+    }
+    if current.diff.is_empty() {
+        return Ok(None);
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| invalid("Invalid system time"))?
+        .as_nanos();
+    let backup = sibling(source_path, format!("{stamp}.bak"));
+    write_new(&backup, source.as_bytes()).map_err(io_error)?;
+    replace(target_path, current.toml.as_bytes()).map_err(io_error)?;
     Ok(Some(backup))
 }

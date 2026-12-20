@@ -52,7 +52,8 @@ pub fn save_runtime_settings_patch(path: &Path, p: &RuntimeSettingsPatch) -> io:
         fs::create_dir_all(dir)?;
     }
     let _guard = credentials::lock(path)?;
-    let source = match fs::read_to_string(path) {
+    let read_path = super::existing_legacy_config_file(path).unwrap_or_else(|| path.to_owned());
+    let source = match fs::read_to_string(read_path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => "version = 1\n[routing]\n".into(),
         other => other?,
     };
@@ -173,7 +174,8 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
         fs::create_dir_all(dir)?;
     }
     let _guard = credentials::lock(path)?;
-    let source = match fs::read_to_string(path) {
+    let read_path = super::existing_legacy_config_file(path).unwrap_or_else(|| path.to_owned());
+    let source = match fs::read_to_string(read_path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => "version = 1\n[routing]\n".into(),
         other => other?,
     };
@@ -183,7 +185,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
     if !super::is_v1(&doc) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Run `deskdive config migrate --preview` before editing legacy configuration",
+            "Run `lowfly config migrate --preview` before editing legacy configuration",
         ));
     }
     let current = AppConfig::from_toml_str(&source)
@@ -334,7 +336,7 @@ pub fn save_recording_settings(path: &Path, settings: &RecordingSettings) -> io:
     if !super::is_v1(&doc) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Run `deskdive config migrate --preview` before editing legacy configuration",
+            "Run `lowfly config migrate --preview` before editing legacy configuration",
         ));
     }
     AppConfig::from_toml_str(&source)
@@ -404,12 +406,9 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("deskdive config migrate --preview")
-        );
+        assert!(err.to_string().contains("lowfly config migrate --preview"));
 
-        let path = dir.path().join("deskdive.toml");
+        let path = dir.path().join("lowfly.toml");
         fs::write(
             &path,
             "# keep top comment\nversion = 1\n[routing]\nbrain = \"disabled\"\n[control]\npacing = \"fast\" # keep control\n",

@@ -1,6 +1,6 @@
 use std::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_deskdive");
+const BIN: &str = env!("CARGO_BIN_EXE_lowfly");
 
 #[test]
 fn help_describes_all_four_commands_and_their_options() {
@@ -38,11 +38,11 @@ fn help_describes_all_four_commands_and_their_options() {
             (2..=3).contains(
                 &examples
                     .lines()
-                    .filter(|s| s.trim().starts_with("deskdive "))
+                    .filter(|s| s.trim().starts_with("lowfly "))
                     .count()
             )
         );
-        assert!(help.contains("https://lymvista.github.io/DeskDive/"));
+        assert!(help.contains("https://github.com/tombemol/lowfly"));
         assert!(!help.contains("--demo"));
         for option in options {
             assert!(usage.contains(option), "Missing {option} in {args:?}");
@@ -51,11 +51,101 @@ fn help_describes_all_four_commands_and_their_options() {
 }
 
 #[test]
+fn default_config_reads_legacy_lowfly_config_without_creating_a_new_file() {
+    let home = tempfile::tempdir().unwrap();
+    let legacy_dir = home.path().join(".config/deskdive");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(
+        legacy_dir.join("deskdive.toml"),
+        "version = 1\n[routing]\nbrain = 'disabled'\n",
+    )
+    .unwrap();
+
+    let output = Command::new(BIN)
+        .args(["config", "show", "--json"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(config["routing"]["brain"], "disabled");
+    assert!(!home.path().join(".config/lowfly/lowfly.toml").exists());
+}
+
+#[test]
+fn default_migration_writes_lowfly_config_and_preserves_the_legacy_file() {
+    let home = tempfile::tempdir().unwrap();
+    let legacy_dir = home.path().join(".config/deskdive");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_path = legacy_dir.join("deskdive.toml");
+    let legacy = "[routing]\nspeech = 'disabled'\nbrain = 'fast'\nmotor = 'direct'\nverify = 'os'\n[profiles.fast]\nadapter = 'deepseek-chat'\n";
+    std::fs::write(&legacy_path, legacy).unwrap();
+    let env = |command: &mut std::process::Command| {
+        command
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env_remove("LOWFLY_SESSION")
+            .env_remove("DESKDIVE_SESSION");
+    };
+
+    let mut preview = Command::new(BIN);
+    preview.args(["config", "migrate", "--preview"]);
+    env(&mut preview);
+    let preview = preview.output().unwrap();
+    assert!(preview.status.success());
+    assert!(String::from_utf8_lossy(&preview.stdout).starts_with("--- a/lowfly.toml\n"));
+
+    let mut apply = Command::new(BIN);
+    apply.args(["config", "migrate", "--apply"]);
+    env(&mut apply);
+    let apply = apply.output().unwrap();
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), legacy);
+    let migrated = home.path().join(".config/lowfly/lowfly.toml");
+    assert!(std::fs::read_to_string(migrated).unwrap().contains("version = 1"));
+}
+
+#[test]
+fn default_credentials_read_legacy_env_file_without_creating_a_new_file() {
+    use deskdive::config::{CredentialsStore, EnvFileStore, SecretValue};
+
+    let home = tempfile::tempdir().unwrap();
+    let legacy = EnvFileStore::new(home.path().join(".config/deskdive/env"));
+    legacy
+        .store("LEGACY_TEST", &SecretValue::new("private-test-value"))
+        .unwrap();
+    let output = Command::new(BIN)
+        .args(["credential", "list", "--json"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["credentials"], serde_json::json!(["LEGACY_TEST"]));
+    assert!(!home.path().join(".config/lowfly/env").exists());
+}
+
+#[test]
 fn printed_mcp_config_preserves_headless_without_starting_a_session() {
     let output = Command::new(BIN)
         .args(["mcp", "--headless", "--print-config"])
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
+        .env_remove("LOWFLY_SESSION")
         .env("DESKDIVE_SESSION", "invalid")
         .output()
         .unwrap();
@@ -67,7 +157,7 @@ fn printed_mcp_config_preserves_headless_without_starting_a_session() {
     assert!(output.stderr.is_empty());
     let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
-        config["mcp"]["servers"]["deskdive"]["command"],
+        config["mcp"]["servers"]["lowfly"]["command"],
         serde_json::json!([std::fs::canonicalize(BIN).unwrap(), "mcp", "--headless"])
     );
 }
@@ -88,6 +178,7 @@ fn mcp_config_preserves_arguments_and_never_opens_the_host() {
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .env("ANTHROPIC_BASE_URL", "https://private.invalid")
         .output()
         .unwrap();
@@ -96,7 +187,7 @@ fn mcp_config_preserves_arguments_and_never_opens_the_host() {
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         result,
-        serde_json::json!({"mcp":{"servers":{"deskdive":{
+        serde_json::json!({"mcp":{"servers":{"lowfly":{
             "type":"local","command":[exe.canonicalize().unwrap(), "mcp", "--config", config]
         }}}})
     );
@@ -117,6 +208,7 @@ fn printed_mcp_config_preserves_explicit_hud_overrides() {
         .args(["--hud-style", "tray-only", "--skin=-my-skin"])
         .args(["--hud-scale", "1.25", "--print-config"])
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .output()
         .unwrap();
     assert!(
@@ -126,7 +218,7 @@ fn printed_mcp_config_preserves_explicit_hud_overrides() {
     );
     let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let command: Vec<String> =
-        serde_json::from_value(config["mcp"]["servers"]["deskdive"]["command"].clone()).unwrap();
+        serde_json::from_value(config["mcp"]["servers"]["lowfly"]["command"].clone()).unwrap();
 
     // Parse the generated argv just as the host will, including a dash-prefixed skin ID.
     let cli = Cli::try_parse_from(command).unwrap();
@@ -146,12 +238,13 @@ fn printed_mcp_config_keeps_the_hud_top_offset() {
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
     let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let command: Vec<String> =
-        serde_json::from_value(config["mcp"]["servers"]["deskdive"]["command"].clone()).unwrap();
+        serde_json::from_value(config["mcp"]["servers"]["lowfly"]["command"].clone()).unwrap();
     assert_eq!(command[1..], ["mcp", "--hud-top-offset", "72"]);
 }
 
@@ -170,12 +263,13 @@ fn printed_mcp_config_keeps_the_chosen_session_and_refuses_to_forget() {
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DESKDIVE_SESSION")
+            .env_remove("LOWFLY_SESSION")
             .output()
             .unwrap()
     };
     let command = |output: &std::process::Output| -> Vec<String> {
         let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        serde_json::from_value(config["mcp"]["servers"]["deskdive"]["command"].clone()).unwrap()
+        serde_json::from_value(config["mcp"]["servers"]["lowfly"]["command"].clone()).unwrap()
     };
     // Spelled loosely, stored plainly, and before `--config`.
     for (given, stored) in [("WL", "wayland"), ("x11", "x11")] {
@@ -198,7 +292,7 @@ fn printed_mcp_config_keeps_the_chosen_session_and_refuses_to_forget() {
     assert_eq!(command(&print(&[]))[1..], ["mcp"]);
 
     // Forgetting is an action, and printing does not perform it.
-    let saved = dir.path().join(".config/deskdive/session");
+    let saved = dir.path().join(".config/lowfly/session");
     std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
     std::fs::write(&saved, "wayland\n").unwrap();
     let output = print(&["--forget-session"]);
@@ -229,7 +323,7 @@ fn usage_and_runtime_errors_have_distinct_exit_codes() {
 #[test]
 fn doctor_probes_endpoint_and_credentials_even_without_a_display() {
     let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join(".config/deskdive");
+    let dir = home.path().join(".config/lowfly");
     std::fs::create_dir_all(&dir).unwrap();
     let env_file = dir.join("env");
     std::fs::write(&env_file, "export CUSTOM_TEST_KEY='file-sentinel'\n").unwrap();
@@ -276,6 +370,7 @@ endpoint = "http://{}/v1/private-path"
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .env_remove("CUSTOM_TEST_KEY")
         .env("DEEPSEEK_API_KEY", "shell-sentinel")
         .env_remove("GEMINI_API_KEY")
@@ -324,6 +419,7 @@ endpoint = "http://{}/v1/private-path"
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .env_remove("CUSTOM_TEST_KEY")
         .env("DEEPSEEK_API_KEY", "shell-sentinel")
         .env_remove("GEMINI_API_KEY")
@@ -386,6 +482,7 @@ fn doctor_skips_configured_endpoint_probes_without_probe_flag() {
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .output()
         .unwrap();
     assert!(
@@ -411,6 +508,7 @@ fn localized_doctor_uses_the_hud_locale_and_preserves_english_json() {
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DESKDIVE_SESSION")
+            .env_remove("LOWFLY_SESSION")
             .env_remove("DESKDIVE_DOCTOR_ALL_ROUTES")
             .output()
             .unwrap();
@@ -439,7 +537,7 @@ fn localized_doctor_uses_the_hud_locale_and_preserves_english_json() {
             human.contains(
                 &catalog
                     .text(DoctorFixPrefix)
-                    .replace("{fix}", "xvfb-run -a deskdive doctor")
+                    .replace("{fix}", "xvfb-run -a lowfly doctor")
             )
         );
         assert!(run(&["--auth"]).contains(catalog.text(DoctorCheckRealtimeAuth)));
@@ -488,6 +586,7 @@ fn json_doctor_keeps_machine_output_clean_and_suggests_single_line_fixes() {
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .env("DEEPSEEK_API_KEY", "private-sentinel")
         .env_remove("GEMINI_API_KEY")
         .env("RUST_LOG", "trace")
@@ -530,7 +629,7 @@ fn json_self_check_failure_emits_structured_error_json_and_unavailable_status() 
     let cfg = home.path().join("missing-monitor.toml");
     std::fs::write(
         &cfg,
-        "version = 1\n[routing]\n[control]\nmonitor_id = \"deskdive-missing-monitor\"\n",
+        "version = 1\n[routing]\n[control]\nmonitor_id = \"lowfly-missing-monitor\"\n",
     )
     .unwrap();
     let output = Command::new(BIN)
@@ -541,6 +640,7 @@ fn json_self_check_failure_emits_structured_error_json_and_unavailable_status() 
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .env("NO_COLOR", "1")
         .output()
         .unwrap();
@@ -576,6 +676,7 @@ fn doctor_with(home: &std::path::Path, env: &[(&str, &str)], extra: &[&str]) -> 
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .env_remove("XDG_SESSION_TYPE")
         .env_remove("XDG_CURRENT_DESKTOP")
         .env_remove("XDG_DATA_HOME")
@@ -670,6 +771,7 @@ fn a_mistyped_session_override_is_reported_not_ignored_and_never_hangs() {
     let output = Command::new(BIN)
         .args(["run", "--text-only"])
         .env("HOME", home.path())
+        .env_remove("LOWFLY_SESSION")
         .env("DESKDIVE_SESSION", "mir")
         .stdin(std::process::Stdio::null())
         .output()
@@ -686,7 +788,7 @@ fn a_mistyped_session_override_is_reported_not_ignored_and_never_hangs() {
 #[test]
 fn the_session_flag_overrides_detection_and_forgetting_removes_the_saved_choice() {
     let home = tempfile::tempdir().unwrap();
-    let saved = home.path().join(".config/deskdive/session");
+    let saved = home.path().join(".config/lowfly/session");
     std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
     std::fs::write(&saved, "wayland\n").unwrap();
 
@@ -849,12 +951,12 @@ fn kde_wayland_doctor_asks_for_spectacle_instead_of_grim() {
     );
     let entry = check(&report, "KWin desktop entry");
     assert_eq!(entry["ok"], false);
-    assert_eq!(entry["fix"], "deskdive register");
+    assert_eq!(entry["fix"], "lowfly register");
     // Diagnostics are read-only and never create or update the desktop entry.
     assert!(
         !home
             .path()
-            .join(".local/share/applications/deskdive.desktop")
+            .join(".local/share/applications/lowfly.desktop")
             .exists()
     );
 }
@@ -879,10 +981,11 @@ fn register_command_writes_merges_and_requires_overwrite() {
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DESKDIVE_SESSION")
+            .env_remove("LOWFLY_SESSION")
             .output()
             .unwrap()
     };
-    let entry = data.join("applications/deskdive.desktop");
+    let entry = data.join("applications/lowfly.desktop");
     let exe = std::fs::canonicalize(BIN).unwrap();
     let quoted = format!("\"{}\"", exe.display());
 
@@ -890,7 +993,7 @@ fn register_command_writes_merges_and_requires_overwrite() {
     assert!(first.status.success(), "{first:?}");
     let content = std::fs::read_to_string(&entry).unwrap();
     assert!(content.contains("Type=Application\n"), "{content}");
-    assert!(content.contains("Name=DeskDive\n"), "{content}");
+    assert!(content.contains("Name=LowFly\n"), "{content}");
     assert!(content.contains("NoDisplay=true\n"), "{content}");
     assert!(content.contains(&format!("Exec={quoted}\n")), "{content}");
     assert!(
@@ -907,13 +1010,13 @@ fn register_command_writes_merges_and_requires_overwrite() {
 
     // Updating preserves user keys, a matching Exec and other KDE interfaces.
     let existing = format!(
-        "[Desktop Entry]\nType=Application\nName=Custom DeskDive\nIcon=custom\nExec={quoted} --profile work\nX-KDE-DBUS-Restricted-Interfaces=org.kde.kwin.Screenshot\nX-KDE-Wayland-Interfaces=org_kde_kwin_fake_input\n"
+        "[Desktop Entry]\nType=Application\nName=Custom LowFly\nIcon=custom\nExec={quoted} --profile work\nX-KDE-DBUS-Restricted-Interfaces=org.kde.kwin.Screenshot\nX-KDE-Wayland-Interfaces=org_kde_kwin_fake_input\n"
     );
     std::fs::write(&entry, &existing).unwrap();
     let updated = run(&["register", "--overwrite"]);
     assert!(updated.status.success(), "{updated:?}");
     let content = std::fs::read_to_string(&entry).unwrap();
-    assert!(content.contains("Name=Custom DeskDive\n"), "{content}");
+    assert!(content.contains("Name=Custom LowFly\n"), "{content}");
     assert!(content.contains("Icon=custom\n"), "{content}");
     assert!(
         content.contains(&format!("Exec={quoted} --profile work\n")),
@@ -931,7 +1034,7 @@ fn register_command_writes_merges_and_requires_overwrite() {
     );
 }
 
-/// Runs `deskdive <args>` on a real pseudo-terminal, so stdin and stderr are
+/// Runs `lowfly <args>` on a real pseudo-terminal, so stdin and stderr are
 /// terminals. None when `script` (util-linux) is not installed.
 #[cfg(target_os = "linux")]
 fn on_a_terminal(args: &str, env: &[(&str, &str)]) -> Option<String> {
@@ -945,6 +1048,7 @@ fn on_a_terminal(args: &str, env: &[(&str, &str)]) -> Option<String> {
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .env_remove("XDG_SESSION_TYPE");
     for (key, value) in env {
         command.env(key, value);
@@ -979,6 +1083,7 @@ fn mcp_still_starts_on_a_wayland_only_desktop_in_a_build_without_wayland() {
         .env("XDG_SESSION_TYPE", "wayland")
         .env_remove("DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1061,7 +1166,8 @@ fn mcp_still_starts_when_the_only_display_is_dead() {
         .env("XDG_RUNTIME_DIR", runtime.path())
         .env("WAYLAND_DISPLAY", "wayland-gone")
         .env_remove("DISPLAY")
-        .env_remove("DESKDIVE_SESSION");
+        .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION");
     let (status, stderr, frames) = serve_mcp(command, LIST_TOOLS);
     assert!(status.success(), "{stderr}");
     assert!(stderr.contains("wayland-gone"), "{stderr}");
@@ -1089,6 +1195,7 @@ fn a_wayland_backend_that_cannot_start_only_stops_mcp_when_it_was_asked_for() {
             .env("XDG_SESSION_TYPE", "wayland")
             .env_remove("DISPLAY")
             .env_remove("DESKDIVE_SESSION")
+            .env_remove("LOWFLY_SESSION")
             .env_remove("XDG_CURRENT_DESKTOP")
             .env_remove("XDG_DATA_HOME")
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
@@ -1120,7 +1227,7 @@ fn a_wayland_backend_that_cannot_start_only_stops_mcp_when_it_was_asked_for() {
     assert!(stderr.contains(reason), "{stderr}");
 }
 
-/// A nested compositor beside the real X server used to work, because DeskDive
+/// A nested compositor beside the real X server used to work, because LowFly
 /// simply used `DISPLAY`. With nobody to ask it must still do so.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1139,6 +1246,7 @@ fn an_ambiguous_session_without_anyone_to_ask_still_drives_x11() {
         .env("XDG_SESSION_TYPE", "x11")
         .env("DISPLAY", format!(":{}", display.number))
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1190,6 +1298,7 @@ fn on_a_terminal_answering(
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .env_remove("XDG_SESSION_TYPE");
     for (key, value) in env {
         command.env(key, value);
@@ -1273,11 +1382,11 @@ fn picking_wayland_at_the_prompt_in_a_build_without_it_leaves_run_headless_worki
     assert!(output.contains("Which one are you using?"), "{output}");
     assert_eq!(code, Some(0), "{output}");
     assert!(output.contains("--features wayland"), "{output}");
-    let saved = home.path().join(".config/deskdive/session");
+    let saved = home.path().join(".config/lowfly/session");
     assert_eq!(std::fs::read_to_string(saved).unwrap(), "wayland\n");
-    // The hint must be something that runs: a bare `deskdive --forget-session`
+    // The hint must be something that runs: a bare `lowfly --forget-session`
     // is a usage error because a subcommand is required.
-    assert!(output.contains("deskdive run --forget-session"), "{output}");
+    assert!(output.contains("lowfly run --forget-session"), "{output}");
     let bare = Command::new(BIN).arg("--forget-session").output().unwrap();
     assert_eq!(bare.status.code(), Some(2));
     let hinted = Command::new(BIN)
@@ -1435,6 +1544,7 @@ fn isolated_display() -> Option<(Display, Command)> {
                 // The outer desktop may be Wayland, and it would win detection over
                 // this X server. These tests are about X11, so say so.
                 command
+                    .env_remove("LOWFLY_SESSION")
                     .env("DESKDIVE_SESSION", "x11")
                     .env("DISPLAY", format!(":{number}"));
                 return Some((display, command));
@@ -1576,7 +1686,7 @@ fn mcp_binary_reserves_every_stdout_line_for_json_rpc() {
         assert_eq!(response["jsonrpc"], "2.0");
         assert_eq!(response["id"], index + 1);
     }
-    assert_eq!(frames[0]["result"]["serverInfo"]["name"], "deskdive");
+    assert_eq!(frames[0]["result"]["serverInfo"]["name"], "lowfly");
     assert!(
         frames[1]["result"]["tools"]
             .as_array()
@@ -1636,7 +1746,7 @@ api_key_env = "DESKDIVE_MISSING_BENCH_KEY"
         )
         .unwrap();
         let _competing_owner = (!gui).then(|| {
-            deskdive::control::DesktopClaim::try_acquire(&dir.path().join(".config/deskdive/run"))
+            deskdive::control::DesktopClaim::try_acquire(&dir.path().join(".config/lowfly/run"))
                 .unwrap()
         });
         command
@@ -1714,6 +1824,7 @@ async fn standalone_remember_persists_and_exits_at_eof() {
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DESKDIVE_SESSION")
+            .env_remove("LOWFLY_SESSION")
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1740,7 +1851,7 @@ async fn standalone_remember_persists_and_exits_at_eof() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let saved = std::fs::read_to_string(home.path().join(".config/deskdive/memory/default.md"))
+        let saved = std::fs::read_to_string(home.path().join(".config/lowfly/memory/default.md"))
             .unwrap();
         assert_eq!(saved.trim(), "use dark mode");
     }
@@ -1814,6 +1925,7 @@ endpoint = "http://{}/v1"
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .env_remove("MISSING_MIC_KEY")
         .env("HOME", home.path())
         .stdin(Stdio::null())
@@ -1865,6 +1977,7 @@ fn mcp_without_a_display_allows_discovery_and_refuses_desktop_actions() {
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1882,7 +1995,7 @@ fn mcp_without_a_display_allows_discovery_and_refuses_desktop_actions() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(frames.len(), 3);
-    assert_eq!(frames[0]["result"]["serverInfo"]["name"], "deskdive");
+    assert_eq!(frames[0]["result"]["serverInfo"]["name"], "lowfly");
     for frame in &frames[1..] {
         assert_eq!(frame["error"]["code"], -32000);
     }
@@ -1974,6 +2087,7 @@ async fn quit_exits_while_the_input_pipe_is_still_open() {
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("LOWFLY_SESSION")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1994,6 +2108,7 @@ fn hud_scale_is_finite_bounded_and_explicit_even_at_one() {
         let output = Command::new(BIN)
             .env_remove("DISPLAY")
             .env_remove("DESKDIVE_SESSION")
+            .env_remove("LOWFLY_SESSION")
             .args(["mcp", "--print-config", "--hud-scale", value])
             .output()
             .unwrap();
@@ -2004,7 +2119,7 @@ fn hud_scale_is_finite_bounded_and_explicit_even_at_one() {
         );
         if output.status.success() {
             let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            let cmd = &config["mcp"]["servers"]["deskdive"]["command"];
+            let cmd = &config["mcp"]["servers"]["lowfly"]["command"];
             assert_eq!(cmd[2], "--hud-scale");
             assert_eq!(cmd[3], value.parse::<f32>().unwrap().to_string());
         }
@@ -2034,7 +2149,7 @@ fn printed_hud_options_preserve_session_and_config_without_a_display() {
     assert!(output.status.success());
     let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
-        config["mcp"]["servers"]["deskdive"]["command"],
+        config["mcp"]["servers"]["lowfly"]["command"],
         serde_json::json!([
             std::fs::canonicalize(BIN).unwrap(),
             "mcp",
@@ -2062,7 +2177,7 @@ async fn ipc_command(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let home = tempfile::tempdir_in("/tmp").unwrap();
-    let run = home.path().join(".config/deskdive/run");
+    let run = home.path().join(".config/lowfly/run");
     std::fs::create_dir_all(&run).unwrap();
     let listener = tokio::net::UnixListener::bind(run.join("deskdive.sock")).unwrap();
     let mut command = tokio::process::Command::new(BIN);
@@ -2334,7 +2449,7 @@ mod terminal_contracts {
             "bench --output local",
         ] {
             let cli = Cli::try_parse_from(
-                ["deskdive"]
+                ["lowfly"]
                     .into_iter()
                     .chain(args.split_whitespace())
                     .chain(["--json", "--locale", "ja"]),
@@ -2350,12 +2465,12 @@ mod terminal_contracts {
             "doctor --all-routes",
         ] {
             assert!(
-                Cli::try_parse_from(["deskdive"].into_iter().chain(args.split_whitespace()))
+                Cli::try_parse_from(["lowfly"].into_iter().chain(args.split_whitespace()))
                     .is_ok()
             );
         }
         let cli = Cli::try_parse_from([
-            "deskdive",
+            "lowfly",
             "--hud-anchor",
             "top-left",
             "--hud-style",
@@ -2372,7 +2487,7 @@ mod terminal_contracts {
         let hud = cli.hud_options(&AppConfig::default());
         assert_eq!(hud.scale, Some(1.5));
         assert_eq!(hud.top_offset, 21);
-        assert!(Cli::try_parse_from(["deskdive", "--hud-scale", "NaN"]).is_err());
+        assert!(Cli::try_parse_from(["lowfly", "--hud-scale", "NaN"]).is_err());
         for (i, o) in [(true, false), (false, true), (false, false)] {
             assert_eq!(decide_bare_launch(i, o), BareLaunchAction::Usage);
         }
@@ -2431,20 +2546,20 @@ mod terminal_contracts {
             let registered = fs::read_to_string(&path).unwrap();
             if host == HostKind::Codex {
                 let cfg = toml::from_str::<toml::Value>(&registered).unwrap();
-                let d = &cfg["mcp_servers"]["deskdive"];
+                let d = &cfg["mcp_servers"]["lowfly"];
                 assert_eq!(d["args"][0].as_str(), Some("mcp"));
                 assert_eq!(d["command"].as_str(), Some(program));
             } else if host == HostKind::OpenCode {
                 let cfg: serde_json::Value = serde_json::from_str(&registered).unwrap();
                 assert_eq!(
-                    cfg["mcp"]["servers"]["deskdive"],
+                    cfg["mcp"]["servers"]["lowfly"],
                     serde_json::json!({"type":"local","command":[program,"mcp"]})
                 );
                 assert_eq!(cfg["env"]["ANTHROPIC_BASE_URL"], "private");
             } else {
                 let cfg: serde_json::Value = serde_json::from_str(&registered).unwrap();
                 assert_eq!(
-                    cfg[section]["deskdive"],
+                    cfg[section]["lowfly"],
                     serde_json::json!({"command":program,"args":["mcp"]})
                 );
                 assert_eq!(cfg["env"]["ANTHROPIC_BASE_URL"], "private");
@@ -2465,11 +2580,11 @@ mod terminal_contracts {
             assert_eq!(fs::read_to_string(&path).unwrap(), "[");
 
             let custom = if host == HostKind::Codex {
-                "[mcp_servers.deskdive]\ncommand = \"custom\"\nargs = [\"mcp\"]\n".to_owned()
+                "[mcp_servers.lowfly]\ncommand = \"custom\"\nargs = [\"mcp\"]\n".to_owned()
             } else if host == HostKind::OpenCode {
-                serde_json::json!({"mcp":{"servers":{"deskdive":{"type":"local","command":["custom","mcp"]}}}}).to_string()
+                serde_json::json!({"mcp":{"servers":{"lowfly":{"type":"local","command":["custom","mcp"]}}}}).to_string()
             } else {
-                serde_json::json!({section:{"deskdive":{"command":"custom","args":["mcp"]}}})
+                serde_json::json!({section:{"lowfly":{"command":"custom","args":["mcp"]}}})
                     .to_string()
             };
             fs::write(&path, &custom).unwrap();
@@ -2651,7 +2766,7 @@ mod terminal_contracts {
             "daemon logs",
         ] {
             let mut cli = Cli::try_parse_from(
-                ["deskdive", "--locale", "zh-CN"]
+                ["lowfly", "--locale", "zh-CN"]
                     .into_iter()
                     .chain(args.split_whitespace())
                     .chain(["--json"]),
@@ -2807,7 +2922,7 @@ fn credentials_are_read_from_stdin_and_never_echoed_in_management_output() {
         run(&["credential", "list"])["credentials"],
         serde_json::json!([])
     );
-    assert!(!dir.path().join(".config/deskdive/deskdive.toml").exists());
+    assert!(!dir.path().join(".config/lowfly/lowfly.toml").exists());
 }
 
 #[cfg(unix)]

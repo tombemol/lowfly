@@ -25,7 +25,38 @@ pub use memory::{
 };
 
 pub fn default_config_dir() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| home.join(".config").join("lowfly"))
+}
+
+pub(crate) fn legacy_config_dir() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".config").join("deskdive"))
+}
+
+/// Return the legacy path only when the corresponding LowFly path is absent.
+/// Callers still perform their normal validation and permissions checks on the
+/// file they read. Paths outside the default LowFly config directory never
+/// receive a legacy fallback.
+pub fn existing_legacy_config_file(path: &Path) -> Option<PathBuf> {
+    legacy_file_for_absent(path, &default_config_dir()?, &legacy_config_dir()?)
+}
+
+fn legacy_file_for_absent(path: &Path, current_dir: &Path, legacy_dir: &Path) -> Option<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let relative = path.strip_prefix(current_dir).ok()?;
+    let legacy_relative = if relative == Path::new("lowfly.toml") {
+        Path::new("deskdive.toml")
+    } else {
+        relative
+    };
+    let legacy_path = legacy_dir.join(legacy_relative);
+    fs::symlink_metadata(&legacy_path)
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .map(|_| legacy_path)
 }
 
 // These names are single directory entries on every supported platform.
@@ -696,7 +727,9 @@ pub(crate) fn is_v1(doc: &toml_edit::DocumentMut) -> bool {
 
 impl AppConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ModelError> {
-        let source = fs::read_to_string(path)
+        let path = path.as_ref();
+        let read_path = existing_legacy_config_file(path).unwrap_or_else(|| path.to_owned());
+        let source = fs::read_to_string(read_path)
             .map_err(|e| invalid(&format!("Cannot read configuration ({})", e.kind())))?;
         Self::from_toml_str(&source)
     }
@@ -952,6 +985,7 @@ mod track_b_config_tests {
             tts = "voice"
             [providers.transcription]
             kind = "whisper"
+            model = "whisper-small"
             language = "pt-BR"
             stream_sse = false
             [providers.voice]
@@ -987,5 +1021,43 @@ mod track_b_config_tests {
             );
             assert!(AppConfig::from_toml_str(&source).is_err(), "{language}");
         }
+    }
+}
+
+#[cfg(test)]
+mod legacy_path_tests {
+    use super::legacy_file_for_absent;
+    use std::fs;
+
+    #[test]
+    fn legacy_read_fallback_only_applies_when_the_lowfly_file_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join(".config/lowfly");
+        let legacy = dir.path().join(".config/deskdive");
+        fs::create_dir_all(&legacy).unwrap();
+        let path = current.join("lowfly.toml");
+        let old = legacy.join("deskdive.toml");
+        fs::write(&old, "version = 1\n[routing]\n").unwrap();
+
+        assert_eq!(
+            legacy_file_for_absent(&path, &current, &legacy),
+            Some(old.clone())
+        );
+        fs::create_dir_all(&current).unwrap();
+        fs::write(&path, "version = 1\n[routing]\n").unwrap();
+        assert_eq!(legacy_file_for_absent(&path, &current, &legacy), None);
+    }
+
+    #[test]
+    fn legacy_read_fallback_ignores_unrelated_paths_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join(".config/lowfly");
+        let legacy = dir.path().join(".config/deskdive");
+        let path = current.join("env");
+        fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(legacy_file_for_absent(&path, &current, &legacy), None);
+
+        let unrelated = dir.path().join("workspace/env");
+        assert_eq!(legacy_file_for_absent(&unrelated, &current, &legacy), None);
     }
 }

@@ -49,7 +49,7 @@ fn doctor(advertise: bool) -> serde_json::Value {
         "[routing]\nspeech='disabled'\nbrain='disabled'\nmotor='direct'\nverify='os'\n",
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_deskdive"))
+    let output = Command::new(env!("CARGO_BIN_EXE_lowfly"))
         .env_clear()
         .env("HOME", dir.path())
         .env("PATH", dir.path())
@@ -109,7 +109,7 @@ fn register_refreshes_plasma_5_cache_when_only_kf5_is_installed() {
     let cache = home.path().join("kbuildsycoca5");
     std::fs::write(&cache, "#!/bin/sh\necho \"$@\" > \"$HOME/refresh\"\n").unwrap();
     std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_deskdive"))
+    let output = Command::new(env!("CARGO_BIN_EXE_lowfly"))
         .env_clear()
         .env("HOME", home.path())
         .env("PATH", home.path())

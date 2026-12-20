@@ -50,7 +50,7 @@ pub(crate) fn project_rect(rect: Rect, source: Rect, raster: (u32, u32)) -> Opti
         raster.1,
         source.height,
     );
-    Some(local_rect(x1, y1, x2, y2)?)
+    local_rect(x1, y1, x2, y2)
 }
 
 /// Rescale a rectangle already local to a raster, again rounding outward.
@@ -74,7 +74,7 @@ pub(crate) fn project_local_rect(
     let top = floor_scale(y1, raster.1, source_size.1);
     let right = ceil_scale(x2, raster.0, source_size.0);
     let bottom = ceil_scale(y2, raster.1, source_size.1);
-    Some(local_rect(left, top, right, bottom)?)
+    local_rect(left, top, right, bottom)
 }
 
 fn floor_scale(value: u64, output: u32, input: u32) -> u64 {

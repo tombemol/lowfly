@@ -202,6 +202,9 @@ impl SidecarSupervisor {
                 "whisper" | "openai-transcribe" | "openai-transcription" | "openai-stt" => {
                     if let Some(endpoint) = &self.whisper_endpoint {
                         provider.endpoint = Some(endpoint.clone());
+                        if provider.stream_sse.is_none() {
+                            provider.stream_sse = Some(false);
+                        }
                     }
                 }
                 "llama.cpp" | "llama-cpp" | "llamacpp" => {
@@ -216,24 +219,41 @@ impl SidecarSupervisor {
 }
 
 fn health(address: SocketAddr) -> bool {
+    match health_at(address, "/health") {
+        Some(true) => true,
+        Some(false) => health_at(address, "/").unwrap_or(false),
+        None => false,
+    }
+}
+
+fn health_at(address: SocketAddr, path: &str) -> Option<bool> {
     let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(200)) else {
-        return false;
+        return None;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.write_all(
-        format!("GET /health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes(),
-    );
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .ok()?;
     let mut line = String::new();
     let mut byte = [0_u8; 1];
-    while stream.read_exact(&mut byte).is_ok() && byte[0] != b'\n' {
+    loop {
+        if stream.read_exact(&mut byte).is_err() {
+            return None;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
         if byte[0] != b'\r' {
             line.push(byte[0] as char);
         }
         if line.len() > 128 {
-            return false;
+            return Some(false);
         }
     }
-    health_is_ready(&line)
+    Some(health_is_ready(&line))
 }
 
 fn warmup_whisper(address: SocketAddr) -> Result<(), ModelError> {
@@ -251,7 +271,7 @@ fn warmup_whisper(address: SocketAddr) -> Result<(), ModelError> {
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&32_000_u32.to_le_bytes());
     wav.resize(wav.len() + 32_000, 0);
-    let boundary = "deskdive-warmup-boundary";
+    let boundary = "lowfly-warmup-boundary";
     let prefix = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"silence.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
     );
@@ -270,20 +290,29 @@ fn warmup_whisper(address: SocketAddr) -> Result<(), ModelError> {
         })?;
     write!(
         stream,
-        "POST /inference HTTP/1.1\r\nHost: {address}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /audio/transcriptions HTTP/1.1\r\nHost: {address}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
     .and_then(|_| stream.write_all(&body))
     .map_err(|error| ModelError::Unavailable(format!("Whisper CPU warm-up failed: {error}")))?;
-    let mut response = [0_u8; 256];
-    let count = stream
-        .read(&mut response)
-        .map_err(|error| ModelError::Unavailable(format!("Whisper CPU warm-up failed: {error}")))?;
-    let status = String::from_utf8_lossy(&response[..count]);
-    if !status.lines().next().is_some_and(health_is_ready) {
+    let mut status_line = String::new();
+    let mut byte = [0_u8; 1];
+    while stream.read_exact(&mut byte).is_ok() && byte[0] != b'\n' {
+        if byte[0] != b'\r' {
+            status_line.push(byte[0] as char);
+        }
+        if status_line.len() > 128 {
+            break;
+        }
+    }
+    if !health_is_ready(&status_line) {
         return Err(ModelError::Unavailable(format!(
             "whisper-server.exe failed its CPU compatibility warm-up: {}",
-            status.lines().next().unwrap_or("no HTTP response")
+            if status_line.is_empty() {
+                "no HTTP response"
+            } else {
+                &status_line
+            }
         )));
     }
     Ok(())
@@ -398,9 +427,12 @@ fn main() {
         assert_eq!(endpoint, format!("http://127.0.0.1:{port}"));
         let log = std::fs::read_to_string(model_dir.join("fixture.log")).unwrap();
         assert!(log.contains(&format!("cwd={}", model_dir.display())));
-        assert!(log.contains("GET /health HTTP/1.1"));
-        assert!(log.contains("GET / HTTP/1.1"));
-        assert!(log.contains("POST /audio/transcriptions HTTP/1.1 wav=true"));
+        assert!(log.contains("GET /health HTTP/1.1"), "fixture log: {log}");
+        assert!(log.contains("GET / HTTP/1.1"), "fixture log: {log}");
+        assert!(
+            log.contains("POST /audio/transcriptions HTTP/1.1 wav=true"),
+            "fixture log: {log}"
+        );
         drop(supervisor);
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -451,10 +483,18 @@ fn main() {
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                 .unwrap();
-            let mut head = [0_u8; 2048];
-            let read = stream.read(&mut head).unwrap();
-            bytes.extend_from_slice(&head[..read]);
-            let headers = String::from_utf8_lossy(&bytes);
+            while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                let mut block = [0_u8; 2048];
+                let read = stream.read(&mut block).unwrap();
+                assert_ne!(read, 0, "request ended before its headers");
+                bytes.extend_from_slice(&block[..read]);
+            }
+            let headers_end = bytes
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            let headers = String::from_utf8_lossy(&bytes[..headers_end]);
             assert!(headers.starts_with("POST /audio/transcriptions HTTP/1.1\r\n"));
             let length = headers
                 .lines()
@@ -462,12 +502,7 @@ fn main() {
                 .unwrap()
                 .parse::<usize>()
                 .unwrap();
-            let body_start = bytes
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .unwrap()
-                + 4;
-            let mut body = bytes[body_start..].to_vec();
+            let mut body = bytes[headers_end..].to_vec();
             while body.len() < length {
                 let mut block = [0_u8; 8192];
                 let read = stream.read(&mut block).unwrap();

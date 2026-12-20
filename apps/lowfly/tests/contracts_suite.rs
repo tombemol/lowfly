@@ -187,7 +187,7 @@ fn v1_settings_default_safely_and_round_trip_named_routes() {
         execution_mode = "dry_run"
         pacing = "calm"
         wake_enabled = true
-        wake_words = ["DeskDive"]
+        wake_words = ["LowFly"]
         early_asr_ms = 200
         min_silence_ms = 550
         min_speech_ms = 120
@@ -223,7 +223,7 @@ fn v1_settings_default_safely_and_round_trip_named_routes() {
     assert_eq!(runtime.execution_mode, ExecutionMode::DryRun);
     assert_eq!(runtime.pacing, ActionPacing::Calm);
     assert!(runtime.wake_enabled);
-    assert_eq!(runtime.wake_words, ["DeskDive"]);
+    assert_eq!(runtime.wake_words, ["LowFly"]);
     assert_eq!(
         (
             runtime.early_asr_ms,
@@ -918,10 +918,10 @@ async fn typed_command_waits_for_the_turn_and_reset_retires_only_the_old_session
 #[test]
 fn doctor_auth_is_explicit_and_does_not_claim_a_successful_probe() {
     let home = tempfile::tempdir().unwrap();
-    let config = home.path().join("deskdive.toml");
+    let config = home.path().join("lowfly.toml");
     std::fs::write(&config, "version = 1\n[routing]\n").unwrap();
     let run = |auth| {
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_deskdive"));
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lowfly"));
         command
             .env_clear()
             .env("HOME", home.path())

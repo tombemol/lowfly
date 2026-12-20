@@ -5,12 +5,12 @@
 //! each candidate is probed, and the session type breaks ties.
 //!
 //! Precedence, strongest first:
-//! 1. `--session` (see [`set_requested`]) or `DESKDIVE_SESSION`
+//! 1. `--session` (see [`set_requested`]) or `LOWFLY_SESSION`
 //! 2. Auto-detection, which needs no input from the user
 //! 3. A remembered answer, used only when detection is ambiguous
 //! 4. Asking the user ([`ask`]), when a terminal is available
 //!
-//! Detection says what the desktop *is*. [`Control`] says which backend DeskDive
+//! Detection says what the desktop *is*. [`Control`] says which backend LowFly
 //! can drive on it today. They differ on a Wayland desktop with XWayland: until
 //! native Wayland control exists, it is still driven through XWayland, as it
 //! always has been. Both come out of [`resolve`], so `run`, `mcp`, `bench`,
@@ -229,7 +229,7 @@ pub fn detect_with(probe: &impl Probe) -> Detection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum How {
-    /// `--session` or `DESKDIVE_SESSION`.
+    /// `--session`, `LOWFLY_SESSION`, or the legacy `DESKDIVE_SESSION`.
     Requested(&'static str),
     Detected(String),
     Remembered,
@@ -261,7 +261,7 @@ pub(crate) const NO_WAYLAND_BUILD: &str = "this build has no Wayland support. Re
 
 /// Native Wayland is capture-only, so a Wayland session that also offers
 /// XWayland keeps using X11 unless the user chose Wayland. That is what
-/// DeskDive did before sessions were detected.
+/// LowFly did before sessions were detected.
 pub fn control_with(
     probe: &impl Probe,
     session: Session,
@@ -311,7 +311,7 @@ pub enum Outcome {
         reason: String,
     },
     /// Not for the machine to guess. A caller that cannot ask (`mcp`, a script)
-    /// may use `fallback`, which is what DeskDive did before sessions were
+    /// may use `fallback`, which is what LowFly did before sessions were
     /// detected. It is `None` when the user's own input was the problem.
     NeedsChoice {
         reason: String,
@@ -347,16 +347,19 @@ pub fn resolve_with(
     if let Some(session) = requested {
         return ready(probe, session, How::Requested("--session"), wayland_built);
     }
-    if let Some(value) = probe.var("DESKDIVE_SESSION") {
+    let requested = probe
+        .var("LOWFLY_SESSION")
+        .map(|value| ("LOWFLY_SESSION", value))
+        .or_else(|| {
+            probe
+                .var("DESKDIVE_SESSION")
+                .map(|value| ("DESKDIVE_SESSION", value))
+        });
+    if let Some((source, value)) = requested {
         return match value.parse() {
-            Ok(session) => ready(
-                probe,
-                session,
-                How::Requested("DESKDIVE_SESSION"),
-                wayland_built,
-            ),
+            Ok(session) => ready(probe, session, How::Requested(source), wayland_built),
             Err(e) => Outcome::NeedsChoice {
-                reason: format!("DESKDIVE_SESSION: {e}"),
+                reason: format!("{source}: {e}"),
                 fallback: None,
             },
         };
@@ -404,7 +407,7 @@ pub fn set_requested(session: Session) {
     }
 }
 
-/// The decision every part of DeskDive shares. It is made once per process, and
+/// The decision every part of LowFly shares. It is made once per process, and
 /// again only after [`set_requested`] changes the question, so probing the
 /// display servers never repeats and every caller sees the same answer.
 pub fn resolve() -> Outcome {
@@ -420,14 +423,13 @@ pub fn resolve() -> Outcome {
 
 /// Where the remembered answer lives, next to the credentials file.
 pub fn remembered_path() -> Option<PathBuf> {
-    Some(std::env::home_dir()?.join(".config/deskdive/session"))
+    Some(crate::config::default_config_dir()?.join("session"))
 }
 
 pub fn remembered() -> Option<Session> {
-    std::fs::read_to_string(remembered_path()?)
-        .ok()?
-        .parse()
-        .ok()
+    let path = remembered_path()?;
+    let read_path = crate::config::existing_legacy_config_file(&path).unwrap_or(path);
+    std::fs::read_to_string(read_path).ok()?.parse().ok()
 }
 
 pub fn remember(session: Session) -> io::Result<PathBuf> {
@@ -445,11 +447,16 @@ pub fn forget() -> io::Result<bool> {
     let Some(path) = remembered_path() else {
         return Ok(false);
     };
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+    let legacy = crate::config::legacy_config_dir().map(|dir| dir.join("session"));
+    let mut removed = false;
+    for candidate in [Some(path), legacy].into_iter().flatten() {
+        match std::fs::remove_file(candidate) {
+            Ok(()) => removed = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
+    Ok(removed)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -467,7 +474,7 @@ pub fn ask(
 ) -> io::Result<Option<Answer>> {
     writeln!(
         output,
-        "DeskDive couldn't tell which display server you're using:\n  {reason}\n"
+        "LowFly couldn't tell which display server you're using:\n  {reason}\n"
     )?;
     writeln!(
         output,
@@ -669,9 +676,34 @@ mod tests {
     }
 
     #[test]
+    fn lowfly_session_takes_precedence_and_legacy_session_remains_supported() {
+        let mut fake = ambiguous();
+        fake.vars.insert("LOWFLY_SESSION", "wayland");
+        fake.vars.insert("DESKDIVE_SESSION", "x11");
+        assert!(matches!(
+            resolve_with(&fake, None, None, true),
+            Outcome::Ready {
+                session: Session::Wayland,
+                how: How::Requested("LOWFLY_SESSION"),
+                ..
+            }
+        ));
+
+        fake.vars.remove("LOWFLY_SESSION");
+        assert!(matches!(
+            resolve_with(&fake, None, None, true),
+            Outcome::Ready {
+                session: Session::X11,
+                how: How::Requested("DESKDIVE_SESSION"),
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn only_disagreeing_signals_offer_a_fallback_never_a_typo() {
         // Signals that disagree: whoever cannot ask may use what the session declares,
-        // which is what DeskDive did before it could tell.
+        // which is what LowFly did before it could tell.
         assert!(matches!(
             resolve_with(&ambiguous(), None, None, true),
             Outcome::NeedsChoice {

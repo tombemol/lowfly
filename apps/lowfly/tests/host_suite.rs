@@ -374,7 +374,7 @@ async fn timeout_leaves_execution_uncertain_without_retrying_or_starting_an_owne
 #[test]
 fn acting_launch_modes_cannot_bypass_a_live_claim() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = dir.path().join(".config/deskdive/run");
+    let runtime = dir.path().join(".config/lowfly/run");
     let claim = DesktopClaim::try_acquire(&runtime).unwrap();
     assert!(matches!(
         DesktopClaim::try_acquire(&runtime),
@@ -386,7 +386,7 @@ fn acting_launch_modes_cannot_bypass_a_live_claim() {
         &["mcp", "--headless"],
         &["bench", "--gui", "--output", "unused"],
     ] {
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_deskdive"))
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_lowfly"))
             .env("HOME", dir.path())
             .env("USERPROFILE", dir.path())
             .env_remove("DISPLAY")
@@ -407,7 +407,7 @@ fn acting_launch_modes_cannot_bypass_a_live_claim() {
             format!("version=1\n[routing]\n[control]\nexecution_mode='{mode}'\n"),
         )
         .unwrap();
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_deskdive"))
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_lowfly"))
             .env("HOME", dir.path())
             .env("USERPROFILE", dir.path())
             .env_remove("DISPLAY")
@@ -460,20 +460,20 @@ async fn attached_clients_share_the_resident_session_even_headless() {
     use std::process::Stdio;
     use tokio::{io::AsyncWriteExt, process::Command};
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join(".config/deskdive");
+    let root = dir.path().join(".config/lowfly");
     let _claim = DesktopClaim::try_acquire(&root.join("run")).unwrap();
     let io = Arc::new(Harness::default());
     let server = DaemonServer::new(
         io.start().await,
         Arc::new(FakeOverlay::new()),
-        root.join("deskdive.toml"),
+        root.join("lowfly.toml"),
         &AppConfig::default(),
         JsonlLedger::new(root.join("ledger")).unwrap(),
     )
     .unwrap();
     let task = spawn_ipc_server(root.join("run/deskdive.sock"), server.clone()).unwrap();
     let client = |args: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_deskdive"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lowfly"));
         cmd.args(args)
             .env("HOME", dir.path())
             .env_remove("DISPLAY")

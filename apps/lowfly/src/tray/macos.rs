@@ -259,7 +259,7 @@ mod native {
     }
 
     fn target_class() -> Id {
-        let name = c"DeskDiveTrayTarget";
+        let name = c"LowFlyTrayTarget";
         let existing = class(name);
         if !existing.is_null() {
             return existing;

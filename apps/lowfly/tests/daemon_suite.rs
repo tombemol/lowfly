@@ -711,10 +711,10 @@ async fn default_ipc_socket_serves_short_and_long_homes() {
     fs::create_dir(&public).unwrap();
     fs::set_permissions(&public, fs::Permissions::from_mode(0o777)).unwrap();
 
-    let preferred = long.join(".config/deskdive/run/deskdive.sock");
+    let preferred = long.join(".config/lowfly/run/deskdive.sock");
     let hash = xxhash_rust::xxh3::xxh3_64(preferred.as_os_str().as_encoded_bytes());
     let uid = short.metadata().unwrap().uid();
-    let original = short.join(".config/deskdive/run/deskdive.sock");
+    let original = short.join(".config/lowfly/run/deskdive.sock");
     let xdg = short.join(format!("deskdive-{hash:016x}/daemon.sock"));
     let fallback = PathBuf::from(format!("/tmp/deskdive-{uid}-{hash:016x}/daemon.sock"));
     let name = "default_ipc_socket_serves_short_and_long_homes";

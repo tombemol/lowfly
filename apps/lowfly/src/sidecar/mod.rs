@@ -162,9 +162,15 @@ pub fn command_args(
         port.to_string().into(),
     ];
     match kind {
-        SidecarKind::Whisper | SidecarKind::Llama => {
-            args.extend(["-m".into(), model_file.to_os_string()]);
-        }
+        SidecarKind::Whisper => args.extend([
+            "-m".into(),
+            model_file.to_os_string(),
+            "-l".into(),
+            "auto".into(),
+            "--inference-path".into(),
+            "/audio/transcriptions".into(),
+        ]),
+        SidecarKind::Llama => args.extend(["-m".into(), model_file.to_os_string()]),
     }
     Ok(args)
 }

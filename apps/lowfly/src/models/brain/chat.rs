@@ -354,10 +354,11 @@ impl Codec for Protocol {
                 "Chat stream ended before completion".into(),
             ));
         }
-        if reply.calls.is_empty() && matches!(self, Self::Ollama { .. } | Self::OpenAI { .. }) {
-            if let Some(call) = fallback_call(&reply.text) {
-                reply.calls.insert(0, call);
-            }
+        if reply.calls.is_empty()
+            && matches!(self, Self::Ollama { .. } | Self::OpenAI { .. })
+            && let Some(call) = fallback_call(&reply.text)
+        {
+            reply.calls.insert(0, call);
         }
         let mut assistant = match self {
             Self::Anthropic { .. } => anthropic::assistant(&reply)?,
@@ -381,10 +382,8 @@ fn fallback_call(text: &str) -> Option<Call> {
     let text = text.trim();
     let payload = if let Some(inner) = text.strip_prefix("<tool_call>") {
         inner.strip_suffix("</tool_call>")?
-    } else if let Some(inner) = text.strip_prefix("```json") {
-        inner.strip_suffix("```")?
     } else {
-        return None;
+        text.strip_prefix("```json")?.strip_suffix("```")?
     };
     let value: Value = serde_json::from_str(payload.trim()).ok()?;
     let object = value.as_object()?;

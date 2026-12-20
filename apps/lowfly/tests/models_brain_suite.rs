@@ -1883,7 +1883,7 @@ async fn live_cancellation_keeps_the_original_turn_after_new_video() {
 #[tokio::test]
 async fn rejects_invalid_desktop_coordinates_and_zero_clicks_before_ready() {
     for args in [
-        json!({"target":{"point":{"x":1.1,"y":0.1}}}),
+        json!({"target":{"point":{"x":1001.0,"y":0.1}}}),
         json!({"target":{"query":"confirm"},"count":0}),
         json!({"target":{"query":"confirm"},"finish_on_success":"yes"}),
     ] {
@@ -1901,10 +1901,8 @@ async fn rejects_invalid_desktop_coordinates_and_zero_clicks_before_ready() {
             context(),
             stream::iter([BrainInput::Text("click".into())]).boxed(),
         );
-        assert!(matches!(
-            events.try_next().await,
-            Err(ModelError::Protocol(_))
-        ));
+        let result = events.try_next().await;
+        assert!(matches!(&result, Err(ModelError::Protocol(_))), "{result:?}");
         server.await.unwrap();
     }
 }
@@ -3583,7 +3581,10 @@ async fn grounded_chat_corrects_twice_or_fails_without_partial_dispatch() {
                     let feedback: Value =
                         serde_json::from_str(answer["content"].as_str().unwrap()).unwrap();
                     assert_eq!(feedback["code"], "TARGET_MODE_MISMATCH");
-                    assert!(feedback["error"].as_str().unwrap().contains("query only"));
+                    assert!(
+                        feedback["error"].as_str().unwrap().contains("query only"),
+                        "{feedback:?}"
+                    );
                 }
                 let mut args = json!({"target":{"query":"Save"}});
                 if !correct || round < 2 {
@@ -4088,7 +4089,7 @@ fn isolated_memory_root(test: &str) -> Option<std::path::PathBuf> {
         assert!(status.success());
         return None;
     };
-    Some(std::path::PathBuf::from(home).join(".config/deskdive"))
+    Some(std::path::PathBuf::from(home).join(".config/lowfly"))
 }
 
 #[tokio::test]
@@ -5783,7 +5784,7 @@ async fn hybrid_stage3_local_text_fallback_obeys_tool_validation_and_native_prec
                 let request = Request::read(&listener).await;
                 let text = match case {
                     "valid" => r#"<tool_call>{"name":"click","arguments":{"target":{"point":{"x":0.5,"y":0.25}}}}</tool_call>"#,
-                    "invalid" => "```json\n{\"name\":\"click\",\"arguments\":{\"target\":{\"point\":{\"x\":2,\"y\":0}}}}\n```",
+                    "invalid" => "```json\n{\"name\":\"click\",\"arguments\":{\"target\":{\"point\":{\"x\":1001,\"y\":0}}}}\n```",
                     _ => r#"<tool_call>{"name":"stop","arguments":{}}</tool_call>"#,
                 };
                 let mut delta = json!({"content":text});
@@ -5798,7 +5799,10 @@ async fn hybrid_stage3_local_text_fallback_obeys_tool_validation_and_native_prec
         match case {
             "valid" => assert!(result.unwrap().iter().any(|event| matches!(event,
                 BrainEvent::Update { update: Update::Ready(Action::Click { .. }), .. }))),
-            "invalid" => assert!(matches!(result, Err(ModelError::Protocol(_)))),
+            "invalid" => assert!(
+                matches!(&result, Err(ModelError::Protocol(_))),
+                "{result:?}"
+            ),
             _ => {
                 let events = result.unwrap();
                 assert!(events.iter().any(|event| matches!(event,

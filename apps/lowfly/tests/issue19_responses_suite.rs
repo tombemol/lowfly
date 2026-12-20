@@ -769,7 +769,7 @@ async fn local_responses_streams_visible_text_and_commits_only_text_and_answer()
         let (mut socket, body) = responses_request(&listener).await;
         assert_eq!(body["model"], "fixture");
         assert_eq!(body["stream"], true);
-        assert!(body["instructions"].as_str().unwrap().contains("DeskDive"));
+        assert!(body["instructions"].as_str().unwrap().contains("LowFly"));
         assert_eq!(body["reasoning"], json!({"effort":"high"}));
         assert!(body.get("messages").is_none() && body.get("reasoning_effort").is_none());
         let tools = body["tools"].as_array().unwrap();

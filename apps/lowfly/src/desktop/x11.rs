@@ -1443,7 +1443,7 @@ mod tests {
             Some(b"Ubuntu   24.04\t[Running]"),
             Some(b"VirtualBox Machine\0VirtualBox Machine\0"),
         )?;
-        let pill = make_client(Some(b"DeskDive Pill"), None, Some(b"deskdive\0DeskDive\0"))?;
+        let pill = make_client(Some(b"LowFly Pill"), None, Some(b"lowfly\0LowFly\0"))?;
         c.change_property32(PropMode::REPLACE, pill, pill_atom, AtomEnum::CARDINAL, &[1])?
             .check()?;
         let malformed_net_name = make_client(

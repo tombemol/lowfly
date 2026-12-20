@@ -293,7 +293,7 @@ fn secret(variable: &str) -> Option<Secret> {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
             let home = env::home_dir()?;
-            crate::config::EnvFileStore::new(home.join(".config/deskdive/env"))
+            crate::config::EnvFileStore::new(home.join(".config/lowfly/env"))
                 .lookup(variable)
                 .ok()
                 .flatten()
@@ -694,6 +694,7 @@ impl super::RoutePlan {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_bundle(
     speech_route: &Selected,
     tts: Arc<dyn super::tts::Tts>,

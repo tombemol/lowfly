@@ -188,7 +188,7 @@ mod tests {
             cancellation_token: CancellationToken::new(),
         };
         let frames = WindowsSpeechWinRt::new(None)
-            .synthesize(ctx, "Hello from DeskDive, offline voice test.".into())
+            .synthesize(ctx, "Hello from LowFly, offline voice test.".into())
             .await
             .expect("Windows WinRT offline speech synthesis failed");
 

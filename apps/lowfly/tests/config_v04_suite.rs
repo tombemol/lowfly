@@ -2,7 +2,7 @@ use deskdive::{
     config::{
         AppConfig, CredentialsStore, EnvFileStore, ProviderConfig, SecretSource, SecretValue,
         legacy::to_routing_config,
-        migrate::{apply_migration, preview_legacy_toml},
+        migrate::{apply_migration, apply_migration_to, preview_legacy_toml},
     },
     models::{ModelError, ProfileConfig, RoutingConfig},
 };
@@ -45,9 +45,17 @@ width = 7
 height = 8
 "#;
 
+fn example_toml_path() -> &'static str {
+    if std::path::Path::new("lowfly.example.toml").is_file() {
+        "lowfly.example.toml"
+    } else {
+        "deskdive.example.toml"
+    }
+}
+
 #[test]
 fn shared_provider_overrides_only_the_model() {
-    let config = AppConfig::from_file("deskdive.example.toml").unwrap();
+    let config = AppConfig::from_file(example_toml_path()).unwrap();
     let mut app = config.clone();
     app.providers.get_mut("shared").unwrap().api_key_env =
         Some("DESKDIVE_V04_UNSET_TEST_KEY".into());
@@ -160,7 +168,7 @@ fn migration_preserves_comments_and_checks_preview_at_apply() {
     assert!(
         preview
             .diff
-            .starts_with("--- a/deskdive.toml\n+++ b/deskdive.toml\n@@")
+            .starts_with("--- a/lowfly.toml\n+++ b/lowfly.toml\n@@")
     );
     assert!(preview.diff.contains("-[profiles.fast]"));
     assert!(preview.diff.contains("+[providers.fast]"));
@@ -176,6 +184,25 @@ fn migration_preserves_comments_and_checks_preview_at_apply() {
     assert_eq!(backup.extension().unwrap(), "bak");
     assert_eq!(fs::read_to_string(backup).unwrap(), LEGACY);
     assert_eq!(fs::read_to_string(file).unwrap(), preview.toml);
+}
+
+#[test]
+fn migration_to_lowfly_keeps_the_legacy_source_and_writes_the_new_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_dir = dir.path().join(".config/deskdive");
+    let lowfly_dir = dir.path().join(".config/lowfly");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let source = legacy_dir.join("deskdive.toml");
+    let target = lowfly_dir.join("lowfly.toml");
+    fs::write(&source, LEGACY).unwrap();
+
+    let preview = preview_legacy_toml(LEGACY).unwrap();
+    let backup = apply_migration_to(&source, &target, &preview)
+        .unwrap()
+        .expect("backup");
+    assert_eq!(fs::read_to_string(&source).unwrap(), LEGACY);
+    assert_eq!(fs::read_to_string(&backup).unwrap(), LEGACY);
+    assert_eq!(fs::read_to_string(target).unwrap(), preview.toml);
 }
 
 #[test]
@@ -248,7 +275,7 @@ monitor_id = "secondary"
 #[test]
 fn malformed_toml_returns_config_error() {
     let temp = tempfile::tempdir().unwrap();
-    let file = temp.path().join("deskdive.toml");
+    let file = temp.path().join("lowfly.toml");
     let keys = ["a"; 81].join(".");
     fs::write(&file, format!("x = {{ {keys}, b }}\n[c]\n")).unwrap();
 
@@ -274,7 +301,7 @@ fn reject_bad_references_and_never_serialize_literals() {
         "ghp_secret",
         "sk_live_example",
     ] {
-        let mut app = AppConfig::from_file("deskdive.example.toml").unwrap();
+        let mut app = AppConfig::from_file(example_toml_path()).unwrap();
         app.providers.get_mut("shared").unwrap().credential_name = Some(raw.into());
         assert!(toml::to_string(&app).is_err());
         let err = app.validate().unwrap_err();
@@ -340,10 +367,11 @@ fn doctor_does_not_require_vlx_workers_for_local_systemone() {
         fs::write(&path, format!(
             "version=1\n[routing]\nverify='check'\n[providers.check]\nkind='{kind}'\nendpoint='http://127.0.0.1:1/v1/systemone'"
         )).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_deskdive"))
-            .args(["doctor", "--json", "--config"])
+        let output = Command::new(env!("CARGO_BIN_EXE_lowfly"))
+            .args(["doctor", "--json", "--probe", "--config"])
             .arg(&path)
             .env("HOME", dir.path())
+            .env_remove("LOWFLY_DOCTOR_ALL_ROUTES")
             .env("DESKDIVE_DOCTOR_ALL_ROUTES", "0")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
@@ -377,13 +405,14 @@ api_key_env="UNUSED_TEST_KEY"
     )
     .unwrap();
     for all in [false, true] {
-        let output = Command::new(env!("CARGO_BIN_EXE_deskdive"))
-            .args(["doctor", "--json", "--config"])
+        let output = Command::new(env!("CARGO_BIN_EXE_lowfly"))
+            .args(["doctor", "--json", "--probe", "--config"])
             .arg(&file)
             .env("HOME", temp.path())
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
-            .env("DESKDIVE_DOCTOR_ALL_ROUTES", if all { "1" } else { "0" })
+            .env("LOWFLY_DOCTOR_ALL_ROUTES", if all { "1" } else { "0" })
+            .env("DESKDIVE_DOCTOR_ALL_ROUTES", if all { "0" } else { "1" })
             .output()
             .unwrap();
         assert!(output.status.success());

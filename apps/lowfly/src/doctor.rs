@@ -133,7 +133,7 @@ impl Report {
             }
             let status = if next.is_empty() { "ok" } else { "issues" };
             if next.is_empty() {
-                next.push("deskdive run --text-only");
+                next.push("lowfly run --text-only");
             }
             serde_json::to_writer(
                 &mut out,
@@ -214,9 +214,9 @@ async fn worker(report: &mut Report, name: &str, minor: u8, modules: &str) {
 }
 
 #[cfg(target_os = "linux")]
-const DISPLAY_FIX: &str = "xvfb-run -a deskdive doctor";
+const DISPLAY_FIX: &str = "xvfb-run -a lowfly doctor";
 #[cfg(not(target_os = "linux"))]
-const DISPLAY_FIX: &str = "deskdive run --headless --text-only";
+const DISPLAY_FIX: &str = "lowfly run --headless --text-only";
 
 #[cfg(target_os = "linux")]
 fn extensions(report: &mut Report) {
@@ -290,7 +290,7 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
         "native Wayland is capture-only. Guide cannot click or type",
         "use --session x11 to drive XWayland windows only",
     );
-    let fix = "use grim on wlroots, approve ScreenCast monitor sharing on GNOME, or run deskdive register on KDE Plasma";
+    let fix = "use grim on wlroots, approve ScreenCast monitor sharing on GNOME, or run lowfly register on KDE Plasma";
 
     let desktop = match deskdive::desktop::desktop_for(Session::Wayland) {
         Ok(desktop) => desktop,
@@ -370,7 +370,7 @@ async fn display(
                     DoctorCheckDisplay,
                     false,
                     reason,
-                    "deskdive doctor --session wayland (or --session x11)",
+                    "lowfly doctor --session wayland (or --session x11)",
                 );
                 return Ok(());
             }
@@ -384,7 +384,7 @@ async fn display(
                     format!("{session} support"),
                     false,
                     reason,
-                    "cargo install --locked --features wayland --git https://github.com/lymvista/DeskDive",
+                    "cargo install --locked --features wayland --git https://github.com/tombemol/lowfly",
                 );
                 return Ok(());
             }
@@ -457,7 +457,7 @@ async fn display(
             CheckText::from(DoctorDetailUnavailable)
         },
         if xwayland {
-            "deskdive doctor --session wayland (or sign in on Xorg)"
+            "lowfly doctor --session wayland (or sign in on Xorg)"
         } else {
             DISPLAY_FIX
         },
@@ -797,7 +797,7 @@ async fn capabilities(
 
 fn desktop_error_fix(message: &str) -> &'static str {
     if message.contains("GNOME XWayland") || message.contains("--session wayland") {
-        "deskdive doctor --session wayland (or sign in on Xorg with --session x11)"
+        "lowfly doctor --session wayland (or sign in on Xorg with --session x11)"
     } else {
         DISPLAY_FIX
     }
@@ -848,8 +848,9 @@ pub async fn run(
     let path = deskdive::config::default_config_dir()
         .ok_or("Home directory unavailable")?
         .join("env");
-    let all_routes =
-        all_routes || std::env::var("DESKDIVE_DOCTOR_ALL_ROUTES").as_deref() == Ok("1");
+    let all_routes_env = std::env::var("LOWFLY_DOCTOR_ALL_ROUTES")
+        .or_else(|_| std::env::var("DESKDIVE_DOCTOR_ALL_ROUTES"));
+    let all_routes = all_routes || all_routes_env.as_deref() == Ok("1");
     let store = EnvFileStore::new(path);
     if auth {
         let selected = selected_providers(config, all_routes)?;

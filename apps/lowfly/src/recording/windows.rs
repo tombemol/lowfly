@@ -1007,7 +1007,7 @@ fn check_hud(include_hud: bool, excluded: Option<bool>) -> Result<()> {
     if !include_hud && excluded == Some(false) {
         return Err(RecordingError::new(
             Code::CleanUnsupported,
-            "Windows display capture cannot exclude the DeskDive HUD without active WDA_EXCLUDEFROMCAPTURE",
+            "Windows display capture cannot exclude the LowFly HUD without active WDA_EXCLUDEFROMCAPTURE",
         ));
     }
     Ok(())

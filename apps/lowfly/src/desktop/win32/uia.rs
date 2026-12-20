@@ -496,7 +496,11 @@ fn cached_modal(element: &IUIAutomationElement) -> Result<Option<bool>, windows:
     };
     let result = unsafe {
         let variant = &*(&value.Anonymous.Anonymous as *const _ as *const VARIANT_0_0);
-        (variant.vt == VT_BOOL).then(|| variant.Anonymous.boolVal.0 != 0)
+        if variant.vt == VT_BOOL {
+            Some(variant.Anonymous.boolVal.0 != 0)
+        } else {
+            None
+        }
     };
     unsafe {
         let _ = VariantClear(&mut value);

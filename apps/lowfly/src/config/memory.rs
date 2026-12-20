@@ -1,4 +1,4 @@
-//! Profile-scoped persistent memory in the DeskDive configuration directory.
+//! Profile-scoped persistent memory in the LowFly configuration directory.
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -113,7 +113,7 @@ fn contains_sensitive_memory(text: &str) -> bool {
 impl MemoryStore {
     pub const MAX_CHARS: usize = 1_500;
 
-    /// The caller supplies DeskDive's config root. Never search the working directory.
+    /// The caller supplies LowFly's config root. Never search the working directory.
     pub fn new(config_dir: impl AsRef<Path>, profile: &MemoryProfileId) -> io::Result<Self> {
         let root = config_dir.as_ref();
         if !root.is_absolute()
@@ -141,7 +141,7 @@ impl MemoryStore {
 
     fn lock(&self) -> io::Result<fs::File> {
         let dir = self.path.parent().unwrap();
-        // Scope link rejection to DeskDive's config and memory boundaries so
+        // Scope link rejection to LowFly's config and memory boundaries so
         // OS-level directory links (such as macOS /var -> /private/var) work.
         if let Some(root) = dir.parent() {
             reject_link(root)?;
@@ -199,7 +199,16 @@ impl MemoryStore {
 
     fn read_locked(&self) -> io::Result<MemorySnapshot> {
         let mut hash = DefaultHasher::new();
-        let text = if let Some((text, meta)) = Self::read_private(&self.path)? {
+        let legacy_path = super::existing_legacy_config_file(&self.path);
+        if let Some(path) = &legacy_path {
+            let memory_dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            if let Some(root) = memory_dir.parent() {
+                reject_link(root)?;
+            }
+            reject_link(memory_dir)?;
+        }
+        let read_path = legacy_path.unwrap_or_else(|| self.path.clone());
+        let text = if let Some((text, meta)) = Self::read_private(&read_path)? {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;

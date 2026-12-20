@@ -106,7 +106,9 @@ pub(super) fn parse_pcm_response(bytes: &[u8]) -> Result<Vec<i16>, ModelError> {
         ));
     }
     Ok(bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
         .collect())
 }
@@ -171,7 +173,9 @@ pub(super) fn parse_pcm_wav(bytes: &[u8]) -> Result<(u32, Vec<i16>), ModelError>
     let mut mono = Vec::with_capacity(data.len() / frame_bytes);
     for frame in data.chunks_exact(frame_bytes) {
         let sum = frame
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|sample| i32::from(i16::from_le_bytes([sample[0], sample[1]])))
             .sum::<i32>();
         mono.push((sum / i32::from(channels)) as i16);

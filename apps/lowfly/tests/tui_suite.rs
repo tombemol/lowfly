@@ -847,12 +847,17 @@ fn role_overrides_survive_rename_and_block_referenced_delete() {
     );
     let cfg = AppConfig::from_file(&path).unwrap();
     for (role, route) in cfg.routing.iter() {
+        if role == "tts" {
+            assert_eq!(route, &RoleRoute::Named("disabled".into()));
+            continue;
+        }
         assert_eq!(
             route,
             &RoleRoute::WithModel {
                 provider: "studio2".into(),
                 model: role.into()
-            }
+            },
+            "{role}"
         )
     }
     keys(&mut a, &[Char('d'), Down, Enter, Home, Enter, Enter]);
@@ -875,6 +880,7 @@ fn credentials_never_leave_the_private_store() {
         assert_eq!(a.notice, Some(MsgKey::TuiSaved));
         let p = AppConfig::from_file(&path).unwrap().providers["studio"].clone();
         let reference = p.credential_name.unwrap();
+        assert!(reference.starts_with("LOWFLY_"));
         assert_ne!(reference, "OPENAI_API_KEY");
         assert_eq!(store.lookup(&reference).unwrap().unwrap().expose(), secret);
         assert!(!fs::read_to_string(&path).unwrap().contains(secret));

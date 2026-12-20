@@ -403,6 +403,7 @@ impl<C: Codec> Client<C> {
         Ok(self.codec.finish(reply, completed, wire.records.done)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn respond(
         &self,
         ctx: &Ctx,

@@ -1,4 +1,4 @@
-//! Logical companion geometry belongs to DeskDive, independent of skin pixels.
+//! Logical companion geometry belongs to LowFly, independent of skin pixels.
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::Instant;
 

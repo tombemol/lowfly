@@ -248,6 +248,7 @@ fn tray_recording_entry_tracks_the_acknowledged_snapshot() {
     use overlay::PanelAction::*;
     let mut panel = overlay::panel::QuickPanel::default();
     panel.settings.locale = i18n::Locale::Ru;
+    panel.session_state = Some(control::SessionState::Terminated);
     let catalog = i18n::I18nCatalog::new(panel.settings.locale);
     for (state, label, action) in [
         (Idle, i18n::MsgKey::RecStart, StartRecording),

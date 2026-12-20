@@ -134,10 +134,22 @@ impl ControlValidation {
             (1..=ActionBlock::MAX_STEPS).contains(&block.steps().len()),
             "Expected 1 to 3 steps",
         )?;
-        block
-            .steps()
-            .iter()
-            .try_for_each(|step| Self::action(&step.clone().into()))
+        for (index, step) in block.steps().iter().enumerate() {
+            let element_target = match step {
+                super::ActionBlockStep::Move { target }
+                | super::ActionBlockStep::Click { target, .. }
+                | super::ActionBlockStep::Scroll { target, .. } => {
+                    matches!(target, Target::Element { .. })
+                }
+                _ => false,
+            };
+            require(
+                index == 0 || !element_target,
+                "UI element targets cannot follow an earlier action block step",
+            )?;
+            Self::action(&step.clone().into())?;
+        }
+        Ok(())
     }
 }
 

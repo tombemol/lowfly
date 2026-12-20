@@ -766,7 +766,7 @@ impl Console {
         }
         let gap = if width >= 112 { "  " } else { "" };
         if total(names) + 12 + gap.len() * 3 <= available && width >= 80 {
-            line.push_span("DeskDive    ")
+            line.push_span("LowFly    ")
         }
         if total(names) > available {
             for (name, tab) in names.iter_mut().zip(Tab::ALL) {

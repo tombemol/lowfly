@@ -101,11 +101,11 @@ fn private_directory_and_atomic_publication_with_utc_collision_suffixes() {
         assert_eq!(
             path,
             dir.join(format!(
-                ".deskdive-20000229-123456-{}.part.mp4",
+                ".lowfly-20000229-123456-{}.part.mp4",
                 std::process::id()
             ))
         );
-        let final_path = dir.join(format!("deskdive-20000229-123456{suffix}.mp4"));
+        let final_path = dir.join(format!("lowfly-20000229-123456{suffix}.mp4"));
         fs::write(&path, format!("movie{suffix}")).unwrap();
         assert!(!final_path.exists());
         assert_eq!(part.finalize().unwrap(), final_path);
@@ -116,7 +116,7 @@ fn private_directory_and_atomic_publication_with_utc_collision_suffixes() {
         );
     }
     assert_eq!(
-        fs::read_to_string(dir.join("deskdive-20000229-123456.mp4")).unwrap(),
+        fs::read_to_string(dir.join("lowfly-20000229-123456.mp4")).unwrap(),
         "movie"
     );
     #[cfg(unix)]

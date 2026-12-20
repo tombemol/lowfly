@@ -1320,7 +1320,7 @@ async fn probe_subprocess_passes_only_route_selectors_and_decodes_failure_latenc
        echo '{"status":"auth_required","stage":"http","http_status":401,"latency_ms":17}'
        exit 4
     "#,
-        "deskdive",
+        "lowfly",
     ]);
     let cfg=AppConfig::from_toml_str("version=1\n[routing]\nmotor='studio'\n[providers.studio]\nkind='openai-grounding'\nmodel='local'").unwrap();
     let dir = tempfile::tempdir().unwrap();

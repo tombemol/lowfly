@@ -1721,7 +1721,7 @@ async fn initial_memory_snapshot_is_not_read_again_on_reopen() {
         assert!(status.success());
         return;
     };
-    let root = std::path::PathBuf::from(home).join(".config/deskdive");
+    let root = std::path::PathBuf::from(home).join(".config/lowfly");
     let store = deskdive::config::MemoryStore::new(&root, &Default::default()).unwrap();
     store
         .replace(store.load().unwrap().revision, "pinned preference")

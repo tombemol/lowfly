@@ -31,7 +31,7 @@ use super::*;
 use gdi::{Dib, PhysicalPixels};
 pub(crate) use input::{is_own_input, take_overlay_press};
 
-pub(crate) const PILL_PROPERTY: PCWSTR = w!("DeskDive.Pill");
+pub(crate) const PILL_PROPERTY: PCWSTR = w!("LowFly.Pill");
 // Keep every HUD HWND registered from its creation until it is destroyed.
 // Capture holds a read lock while obtaining a frame, so a new HUD cannot be
 // shown and an existing one cannot disappear between the affinity checks.

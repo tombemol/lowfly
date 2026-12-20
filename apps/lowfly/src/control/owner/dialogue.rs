@@ -685,7 +685,7 @@ fn split_speakable(buffer: &mut String, flush: bool) -> Vec<String> {
                     .map(|(index, character)| index + character.len_utf8());
                 Some(preferred.unwrap_or(index))
             })
-            .or_else(|| if flush { Some(buffer.len()) } else { None });
+            .or(if flush { Some(buffer.len()) } else { None });
         let Some(end) = boundary else {
             break;
         };
@@ -2071,9 +2071,8 @@ impl Owner {
                 BrainInput::Audio(onset)
             }
             Some(Ok(SpeechEvent::SpeechStarted)) => {
-                if let Some(dialogue) = &mut self.dialogue {
-                    dialogue.cancel_tts();
-                }
+                self.record_heard_prefix();
+                self.stop_playback().await;
                 self.partial(String::new());
                 self.speech.as_mut().unwrap().check = None;
                 if self.status.state == Running && !self.config.wake_enabled {

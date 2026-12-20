@@ -184,7 +184,7 @@ async fn dispatch(
             Ok(json!({
                 "protocolVersion":version,
                 "capabilities":{"tools":{"listChanged":false}},
-                "serverInfo":{"name":"deskdive","version":env!("CARGO_PKG_VERSION")}
+                "serverInfo":{"name":"lowfly","version":env!("CARGO_PKG_VERSION")}
             }))
         }
         "ping" => Ok(json!({})),

@@ -366,7 +366,7 @@ pub async fn probe_endpoint(client: &Client, target: &ProbeTarget<'_>) -> Probed
     );
     if target.ollama {
         result.detail.push_str(&format!(
-            "; metadados: vis?o={advertised_vision}, ferramentas={advertised_tools}"
+            "; metadados: visão={advertised_vision}, ferramentas={advertised_tools}"
         ));
     }
     result.remediation_pt_br = (!issues.is_empty()).then(|| issues.join(" "));

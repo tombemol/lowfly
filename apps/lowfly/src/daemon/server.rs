@@ -157,7 +157,7 @@ impl From<RecordingError> for IpcResponse {
 }
 
 impl DaemonServer {
-    /// Supply the absolute path of DeskDive's settings file, never a workspace path.
+    /// Supply the absolute path of LowFly's settings file, never a workspace path.
     pub fn new(
         control: ControlHandle,
         overlay: Arc<dyn Overlay>,

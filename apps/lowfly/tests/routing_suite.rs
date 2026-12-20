@@ -41,6 +41,14 @@ adapter = "gemini-live"
 api_key_env = "ALSO_UNUSED"
 "#;
 
+fn example_toml_path() -> &'static str {
+    if std::path::Path::new("lowfly.example.toml").is_file() {
+        "lowfly.example.toml"
+    } else {
+        "deskdive.example.toml"
+    }
+}
+
 #[test]
 fn active_profile_diagnostic_names_only_the_missing_variable_and_profile() {
     let config = RoutingConfig::from_toml_str(CONFIG).unwrap();
@@ -474,7 +482,7 @@ async fn file_loading_redaction_and_process_precedence() {
     const CHILD: &str = "DESKDIVE_ROUTING_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let home = tempfile::tempdir().unwrap();
-        let directory = home.path().join(".config/deskdive");
+        let directory = home.path().join(".config/lowfly");
         std::fs::create_dir_all(&directory).unwrap();
         let env_file = directory.join("env");
         let store = deskdive::config::EnvFileStore::new(&env_file);
@@ -1478,7 +1486,7 @@ async fn shared_live_profile_sends_mic_pcm_to_one_duplex_brain() {
 
 #[test]
 fn example_profiles_resolve_offline_without_provider_credentials() {
-    let example = deskdive::config::AppConfig::from_file("deskdive.example.toml").unwrap();
+    let example = deskdive::config::AppConfig::from_file(example_toml_path()).unwrap();
     assert_eq!(example.version, Some(1));
     assert_eq!(
         example.routing.brain,
@@ -1507,7 +1515,7 @@ fn example_profiles_resolve_offline_without_provider_credentials() {
         Some("work")
     );
     let projected =
-        RoutingConfig::from_toml_str(&std::fs::read_to_string("deskdive.example.toml").unwrap())
+        RoutingConfig::from_toml_str(&std::fs::read_to_string(example_toml_path()).unwrap())
             .unwrap();
     assert!(projected.profiles.contains_key("shared"));
     assert_eq!(
@@ -1638,11 +1646,11 @@ async fn target_guidance_follows_the_selected_motor() {
     ))
     .unwrap();
     for (motor, expected) in [
-        ("direct", "Text grounding is unavailable"),
+        ("direct", "Prefer an element_id"),
         ("vision", "A grounding model locates the target"),
         ("vla", "A grounding model locates the target"),
-        ("gateway", "only with a grounding model"),
-        ("standalone", "only with a grounding model"),
+        ("gateway", "Choose exactly one."),
+        ("standalone", "Choose exactly one."),
     ] {
         let brain = if motor == "standalone" {
             deskdive::models::brain::build(&config.profiles["chat"], None).unwrap()
@@ -1674,7 +1682,8 @@ async fn target_guidance_follows_the_selected_motor() {
         assert!(guidance.ends_with("Never guess its position."));
         if motor == "direct" {
             assert!(target["properties"].get("query").is_none(), "{target}");
-            assert_eq!(target["required"], serde_json::json!(["point"]));
+            assert!(target["properties"].get("point").is_some(), "{target}");
+            assert!(target["properties"].get("element_id").is_some(), "{target}");
         } else {
             assert!(target["properties"].get("query").is_some(), "{target}");
         }
@@ -2002,7 +2011,7 @@ async fn doctor_auth_attempts_each_realtime_route_once_and_never_prints_credenti
             ),
         )
         .unwrap();
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_deskdive"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_lowfly"));
         command
             .env_clear()
             .env("HOME", home.path())

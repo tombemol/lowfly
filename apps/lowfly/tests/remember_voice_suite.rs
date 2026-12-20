@@ -37,7 +37,7 @@ async fn only_committed_local_memory_rotates_an_existing_epoch() {
     let mut cfg = config();
     cfg.memory.enabled = true;
     let store = MemoryStore::new(
-        std::env::home_dir().unwrap().join(".config/deskdive"),
+        std::env::home_dir().unwrap().join(".config/lowfly"),
         &cfg.memory.profile,
     )
     .unwrap();

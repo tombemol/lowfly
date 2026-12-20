@@ -161,7 +161,9 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 
 impl EnvFileStore {
     fn read(&self) -> io::Result<String> {
-        let mut file = match File::open(&self.path) {
+        let path =
+            super::existing_legacy_config_file(&self.path).unwrap_or_else(|| self.path.clone());
+        let mut file = match File::open(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
             result => result?,
         };
@@ -181,7 +183,7 @@ impl EnvFileStore {
             }
         }
         #[cfg(windows)]
-        owner_acl(&self.path, false)?;
+        owner_acl(&path, false)?;
         let mut source = String::new();
         file.read_to_string(&mut source)?;
         Ok(source)

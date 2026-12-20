@@ -77,7 +77,13 @@ impl Transcriber {
                 .language
                 .as_deref()
                 .filter(|language| !language.eq_ignore_ascii_case("auto"))
-                .map(str::to_owned),
+                .map(|language| {
+                    language
+                        .split(['-', '_'])
+                        .next()
+                        .unwrap_or(language)
+                        .to_ascii_lowercase()
+                }),
             model,
         })
     }
