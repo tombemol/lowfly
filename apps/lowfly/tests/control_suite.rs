@@ -878,6 +878,7 @@ async fn grounded_click_confirms_a_change_inside_its_box_without_a_visual_worker
         io.clone(),
         None,
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: io.clone(),
@@ -1262,6 +1263,7 @@ async fn start_responsive(io: &Arc<Harness>) -> ControlHandle {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: io.clone(),
@@ -1871,6 +1873,7 @@ async fn with_stalled_audio(
         io.clone(),
         Some(audio.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
@@ -2502,6 +2505,8 @@ fn passthrough_speech() -> Arc<dyn deskdive::models::Speech> {
             model: None,
             endpoint: None,
             api_key_env: None,
+            language: None,
+            stream_sse: None,
             thinking: None,
             reasoning_effort: None,
             cache: None,
@@ -2564,6 +2569,7 @@ async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadl
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             speech: Arc::new(SpeechDeadlineRecorder {
                 io: io.clone(),
@@ -2609,6 +2615,7 @@ async fn brain_error_during_local_review_reports_error_without_cancelling_review
         io.clone(),
         None,
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: Arc::new(FailBrain {
@@ -2689,6 +2696,7 @@ async fn targeted_live_cancellation_during_playback_keeps_sibling_deferred_call(
         io.clone(),
         Some(audio),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: io.clone(),
@@ -2833,6 +2841,7 @@ async fn brain_eof_during_playback_preserves_active_microphone_recognizer() {
             gate: gate.clone(),
         })),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: Arc::new(ClosingBrain {
@@ -3033,6 +3042,7 @@ impl GatedDuplex {
             io.clone(),
             Some(duplex.clone()),
             ModelBundle {
+                tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
                 decider: Arc::new(NoopDecider),
                 brain: duplex.clone(),
                 speech,
@@ -4271,6 +4281,7 @@ async fn clipboard_paste_preserves_the_desktop_chord_through_action_feedback() {
             io.clone(),
             None,
             ModelBundle {
+                tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
                 decider: Arc::new(NoopDecider),
                 brain: io.clone(),
                 speech: io.clone(),
@@ -4299,6 +4310,7 @@ async fn next_tab_uses_the_live_foreground_on_first_command_and_after_focus_chan
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
@@ -4819,6 +4831,7 @@ async fn ready_cancellation_beats_draining_a_queued_tool_when_active_job_complet
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: brain.clone(),
             speech: io.clone(),
@@ -4978,6 +4991,7 @@ async fn exhausted_coop_budget_cancellation_still_beats_draining_a_queued_tool()
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: brain.clone(),
             speech: io.clone(),
@@ -5103,6 +5117,7 @@ async fn instant_tab_switch_invalidates_stale_pre_tab_observation() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
@@ -5382,6 +5397,7 @@ async fn instant_tab_switch_rechecks_live_focus_before_sending_key() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
@@ -5428,6 +5444,7 @@ async fn voice_tab_switch_from_listening_retires_generation() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: Arc::new(NextTabSpeech),
@@ -5512,6 +5529,7 @@ async fn browser_shortcuts_use_platform_chords_locally_only_when_driveable() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
@@ -5573,6 +5591,7 @@ async fn windows_browser_classes_require_a_browser_title_for_local_shortcuts() {
             io.clone(),
             Some(io.clone()),
             ModelBundle {
+                tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
                 decider: Arc::new(NoopDecider),
                 brain: io.clone(),
                 speech: io.clone(),
@@ -5761,6 +5780,7 @@ async fn wake_filters_pcm_and_background_before_provisional_and_committed_comman
         recorder.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             speech: recorder.clone(),
             brain: io.clone(),
@@ -5866,6 +5886,7 @@ async fn barge_in_samples_the_active_output_before_flushing() {
         io.clone(),
         Some(audio.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: io.clone(),
@@ -5972,6 +5993,7 @@ async fn streaming_previews_skip_addressability_and_only_finals_reach_the_decide
         recorder.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(Decisions(tx)),
             speech: speech::build(&profile, None).unwrap(),
             brain: io.clone(),
@@ -6096,6 +6118,7 @@ async fn wake_words_with_local_decider_do_not_drop_stripped_command() {
         recorder.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(LocalDecider {
                 wake_words: vec!["Dive".into()],
             }),
@@ -6308,6 +6331,7 @@ async fn noop_overlay_refusal_does_not_leave_stale_review_observation() {
         Arc::new(NoopOverlay::new()),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: io.clone(),
@@ -6543,6 +6567,7 @@ async fn focus_window_reports_ambiguity_even_when_one_matching_window_is_active(
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
@@ -6603,6 +6628,7 @@ async fn focus_window_prefers_higher_tier_window_over_active_app_match_and_verif
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
@@ -6667,6 +6693,7 @@ async fn focus_window_refreshes_stale_cached_observation_before_already_focused_
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
@@ -6788,6 +6815,7 @@ async fn focus_window_contradicts_when_post_activation_focus_lands_on_wrong_wind
             io.clone(),
             Some(io.clone()),
             ModelBundle {
+                tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
                 decider: Arc::new(NoopDecider),
                 brain: io.clone(),
                 speech: io.clone(),
@@ -6829,6 +6857,7 @@ async fn focus_window_propagates_enumeration_errors_without_falling_back() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
@@ -6899,6 +6928,7 @@ async fn focus_window_recaptures_when_focus_shifts_during_window_enumeration() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),

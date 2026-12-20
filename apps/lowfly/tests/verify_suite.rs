@@ -494,6 +494,7 @@ impl Brain for Disabled {
 
 fn offline() -> ModelBundle {
     ModelBundle {
+        tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
         decider: Arc::new(NoopDecider),
         speech: Arc::new(Disabled),
         brain: Arc::new(Disabled),

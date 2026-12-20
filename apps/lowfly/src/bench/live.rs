@@ -48,6 +48,8 @@ async fn grounder_ui_round_trip() {
             model: Some(model.clone()),
             endpoint: Some(endpoint),
             api_key_env: None,
+            language: None,
+            stream_sse: None,
             thinking: None,
             reasoning_effort: None,
             cache: None,

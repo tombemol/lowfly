@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 fn models(io: &Arc<Harness>) -> ModelBundle {
     ModelBundle {
+        tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
         decider: Arc::new(NoopDecider),
         speech: io.clone(),
         brain: io.clone(),
@@ -552,6 +553,7 @@ async fn lost_verification_preserves_the_receipt_and_caps_repeated_failures_per_
         io.clone(),
         None,
         ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             verify: Arc::new(OfflineVerifier),
             ..models(&io)
         },

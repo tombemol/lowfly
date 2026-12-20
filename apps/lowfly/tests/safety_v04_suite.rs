@@ -84,6 +84,7 @@ impl Desktop {
             io.clone(),
             None,
             ModelBundle {
+                tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
                 decider,
                 speech: io.clone(),
                 brain: io.clone(),
@@ -571,6 +572,7 @@ async fn invalid_steps_and_zero_timeout_are_rejected_before_desktop_work() {
     };
     assert!(
         matches!(start_control(invalid,io.clone(),io.clone(),None,ModelBundle {
+                    tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
         decider: Arc::new(NoopDecider), speech:io.clone(), brain:io.clone(), motor:io.clone(), verify:io.clone(), capabilities:io.capabilities,
     }).await, Err(ControlError::InvalidRequest(reason)) if reason.contains("model_timeout_secs"))
     );

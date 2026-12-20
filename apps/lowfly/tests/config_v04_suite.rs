@@ -556,6 +556,8 @@ fn env_lookup_permissions_is_v1_decide_and_gemini_probe_url() {
         model: None,
         endpoint: Some("wss://generativelanguage.googleapis.com".into()),
         api_key_env: None,
+        language: None,
+        stream_sse: None,
         thinking: None,
         reasoning_effort: None,
         cache: None,

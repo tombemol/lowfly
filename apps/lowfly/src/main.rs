@@ -173,6 +173,7 @@ fn configure_host_roles(
     for (role, route, fallback) in [
         ("brain", &mut routing.brain, "disabled"),
         ("speech", &mut routing.speech, "disabled"),
+        ("tts", &mut routing.tts, "disabled"),
         ("decide", &mut routing.decide, "local"),
         ("motor", &mut routing.motor, "direct"),
         ("verify", &mut routing.verify, "os"),
@@ -211,12 +212,12 @@ fn bind_runtime(
     store: &EnvFileStore,
     ledger: Arc<JsonlLedger>,
 ) -> Result<(ModelBundle, ControlRuntime, DecisionPlan), ModelError> {
-    let plan = RoutePlan::resolve(app, &Catalog::builtin())?;
     let meter = SessionMeter::new(app.control.max_session_micro_usd);
     meter.set_usage_sink(deskdive::telemetry::usage::auxiliary_usage_sink(
         ledger.clone(),
     ));
-    let mut models = plan.bind(app, store, Some(meter.clone()))?;
+    let (plan, mut models) =
+        deskdive::models::routing::bind_models_for_app(app, store, Some(meter.clone()))?;
     models.speech =
         deskdive::models::speech::with_eot(models.speech, app.control.speech_eot.as_ref())?;
     let (provider, model, tariff) = match &plan.brain {

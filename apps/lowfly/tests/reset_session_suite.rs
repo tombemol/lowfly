@@ -133,6 +133,7 @@ async fn priced_control() -> (Arc<Harness>, Arc<Metered>, ControlHandle) {
         tokens: AtomicU64::new(4),
     });
     let models = ModelBundle {
+        tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
         decider: Arc::new(NoopDecider),
         brain: brain.clone(),
         speech: io.clone(),

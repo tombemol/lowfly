@@ -106,6 +106,11 @@ fn validate(profile: &ProfileConfig) -> Result<(), ModelError> {
             "Expected an environment variable name".into(),
         ));
     }
+    if profile.language.as_deref().is_some_and(|language| {
+        crate::config::looks_secret(language) || !crate::config::valid_speech_language(language)
+    }) {
+        return Err(ModelError::Config("Invalid speech language".into()));
+    }
     if let Some(endpoint) = &profile.endpoint {
         brain::transport::parse_endpoint(endpoint)?;
     }
@@ -127,6 +132,8 @@ impl ProfileConfig {
             model: None,
             endpoint: None,
             api_key_env: None,
+            language: None,
+            stream_sse: None,
             thinking: None,
             reasoning_effort: None,
             cache: None,
@@ -175,6 +182,7 @@ impl ProfileConfig {
             | "openai-transcription"
             | "openai-transcribe"
             | "openai-stt"
+            | "openai-speech"
                 if self.endpoint.as_deref().is_none_or(|url| {
                     Url::parse(url).is_ok_and(|u| u.host_str() == Some("api.openai.com"))
                 }) =>
@@ -206,7 +214,8 @@ impl ProfileConfig {
                 | "openai-decisions"
                 | "openai-transcription"
                 | "openai-transcribe"
-                | "openai-stt" => Some("https://api.openai.com/v1"),
+                | "openai-stt"
+                | "openai-speech" => Some("https://api.openai.com/v1"),
                 "anthropic" => Some("https://api.anthropic.com/v1"),
                 "cerebras" => Some("https://api.cerebras.ai/v1"),
                 "sglang-omni" => Some("http://127.0.0.1:30000/v1"),
@@ -447,6 +456,7 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
     };
     assemble_bundle(
         &active[&routes.speech],
+        Arc::new(super::tts::Disabled),
         &active[&routes.brain],
         &active[&routes.motor],
         Arc::new(NoopDecider),
@@ -460,7 +470,23 @@ pub fn build_models_for_app(
     app: &crate::config::AppConfig,
     store: &dyn crate::config::CredentialsStore,
 ) -> Result<ModelBundle, ModelError> {
-    super::RoutePlan::resolve(app, &super::Catalog::builtin())?.bind(app, store, None)
+    bind_models_for_app(app, store, None).map(|(_, models)| models)
+}
+
+pub fn bind_models_for_app(
+    app: &crate::config::AppConfig,
+    store: &dyn crate::config::CredentialsStore,
+    meter: Option<SessionMeter>,
+) -> Result<(super::RoutePlan, ModelBundle), ModelError> {
+    let sidecars = Arc::new(crate::sidecar::SidecarSupervisor::start_configured(
+        &app.sidecars,
+    )?);
+    let mut resolved = app.clone();
+    sidecars.apply_endpoints(&mut resolved);
+    let plan = super::RoutePlan::resolve(&resolved, &super::Catalog::builtin())?;
+    let mut models = plan.bind(&resolved, store, meter)?;
+    models.tts = super::tts::hold_sidecars(models.tts.clone(), sidecars);
+    Ok((plan, models))
 }
 
 impl super::ResolvedRoute {
@@ -544,6 +570,41 @@ impl super::RoutePlan {
             SpeechPlan::Passthrough => Selected::builtin("passthrough"),
             SpeechPlan::Remote(r) => select(r)?,
         };
+        let tts_profile = match &self.tts {
+            super::TtsPlan::Disabled => None,
+            super::TtsPlan::Windows(None) => Some(ProfileConfig::new("windows-tts")),
+            super::TtsPlan::Windows(Some(name)) => {
+                let route = crate::config::RoleRoute::Named(name.clone());
+                app.active_provider("tts", &route)?.map(|p| p.profile())
+            }
+            super::TtsPlan::OpenAiSpeech(name) => {
+                let route = crate::config::RoleRoute::Named(name.clone());
+                let provider = app
+                    .active_provider("tts", &route)?
+                    .ok_or_else(|| ModelError::Config("TTS provider is unavailable".into()))?;
+                Some(provider.profile())
+            }
+        };
+        let tts = match (&self.tts, tts_profile) {
+            (super::TtsPlan::Disabled, _) => {
+                Arc::new(super::tts::Disabled) as Arc<dyn super::tts::Tts>
+            }
+            (super::TtsPlan::Windows(_), Some(profile)) => super::tts::build(&profile, None)?,
+            (super::TtsPlan::OpenAiSpeech(name), Some(profile)) => {
+                let provider = app
+                    .active_provider("tts", &crate::config::RoleRoute::Named(name.clone()))?
+                    .ok_or_else(|| ModelError::Config("TTS provider is unavailable".into()))?;
+                let mut provider = provider;
+                if provider.api_key_env.is_none()
+                    && let Some(variable) = profile.credential_env()
+                {
+                    provider.api_key_env = Some(variable.into());
+                }
+                let key = store.resolve(&provider)?.0;
+                super::tts::build(&profile, key.as_ref().map(|value| value.expose()))?
+            }
+            _ => return Err(ModelError::Config("Invalid TTS route".into())),
+        };
         let brain = match &self.brain {
             BrainPlan::Disabled => Selected::builtin("disabled"),
             BrainPlan::Remote(r) => select(r)?,
@@ -610,6 +671,7 @@ impl super::RoutePlan {
         };
         assemble_bundle(
             &speech,
+            tts,
             &brain,
             &motor,
             decider,
@@ -625,6 +687,7 @@ impl super::RoutePlan {
 
 fn assemble_bundle(
     speech_route: &Selected,
+    tts: Arc<dyn super::tts::Tts>,
     brain_route: &Selected,
     motor_route: &Selected,
     decider: Arc<dyn Decider>,
@@ -722,6 +785,7 @@ fn assemble_bundle(
         .or(brain_profile.timeout_secs);
     Ok(ModelBundle {
         speech,
+        tts,
         brain: match timeout {
             Some(secs) => Arc::new(RoutedBrain {
                 client: brain,

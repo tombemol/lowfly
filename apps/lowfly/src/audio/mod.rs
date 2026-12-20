@@ -15,7 +15,7 @@ pub use linux::LinuxAudio;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native;
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
-mod rate;
+pub(crate) mod rate;
 pub mod tap;
 
 mod mock;

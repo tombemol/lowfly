@@ -17,6 +17,7 @@ pub mod probe;
 pub mod recording;
 #[cfg(target_os = "linux")]
 pub mod session;
+pub mod sidecar;
 pub mod telemetry;
 pub mod tray;
 pub mod tui;

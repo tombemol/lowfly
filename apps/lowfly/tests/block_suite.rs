@@ -220,6 +220,7 @@ async fn abort_counts_input_that_landed_even_if_capture_failed() {
             io.clone(),
             None,
             ModelBundle {
+                tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
                 decider: Arc::new(NoopDecider),
                 brain: io.clone(),
                 motor: io.clone(),
@@ -473,6 +474,7 @@ async fn unconfirmed_step_aborts_block_after_counting_landed_click() {
             io.clone(),
             None,
             ModelBundle {
+                tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
                 decider: Arc::new(NoopDecider),
                 brain: io.clone(),
                 motor: io.clone(),

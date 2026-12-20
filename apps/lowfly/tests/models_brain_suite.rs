@@ -77,6 +77,8 @@ fn profile(listener: &TcpListener, adapter: &str) -> ProfileConfig {
         adapter: adapter.into(),
         model: Some("fixture".into()),
         api_key_env: None,
+        language: None,
+        stream_sse: None,
         endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
         thinking: None,
         reasoning_effort: None,
@@ -1262,6 +1264,8 @@ async fn gemini_live_reports_dns_failure_without_private_details() {
         adapter: "gemini-live".into(),
         model: None,
         api_key_env: None,
+        language: None,
+        stream_sse: None,
         endpoint: Some(format!(
             "wss://{}.invalid.",
             ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; 5].join(".")
@@ -4523,6 +4527,7 @@ async fn http_paid_invalid_tool_exhausts_session_budget_before_correction() {
         let brain = brain::build(&profile(&listener, adapter), None).unwrap();
         let io = Arc::new(support::Harness::default());
         let models = ModelBundle {
+            tts: std::sync::Arc::new(deskdive::models::tts::Disabled),
             decider: Arc::new(NoopDecider),
             brain: brain.clone(),
             speech: io.clone(),

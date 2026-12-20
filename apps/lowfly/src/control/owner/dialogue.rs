@@ -5,7 +5,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     task::Poll,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::frame::TransmittedObservations;
@@ -19,6 +20,7 @@ const MAX_QUEUED_UPDATES: usize = 8;
 const MAX_TOTAL_QUEUED: usize = 32;
 const MAX_PENDING_FEEDBACK: usize = 64;
 const MAX_PENDING_AUDIO: usize = 64;
+const MAX_TTS_SENTENCE_CHARS: usize = 240;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ToolCall {
@@ -159,6 +161,25 @@ struct Playing {
     submitted: usize,
 }
 
+struct TtsRequest {
+    turn_id: u64,
+    text: String,
+    ctx: Ctx,
+    cancel: CancellationToken,
+}
+
+struct TtsOutput {
+    turn_id: u64,
+    cancel: CancellationToken,
+    value: TtsOutputValue,
+}
+
+enum TtsOutputValue {
+    Frame(Vec<i16>),
+    Done,
+    Failed(ModelError),
+}
+
 pub(super) struct Dialogue {
     playing: Option<Playing>,
     pub(super) frames: TransmittedObservations,
@@ -170,6 +191,14 @@ pub(super) struct Dialogue {
     unread_feedback: Arc<AtomicUsize>,
     feedback_drained: Arc<Notify>,
     pending_audio: VecDeque<Vec<i16>>,
+    tts_ctx: Ctx,
+    tts_root: CancellationToken,
+    tts_cancel: CancellationToken,
+    tts_requests: mpsc::Sender<TtsRequest>,
+    tts_outputs: mpsc::Receiver<TtsOutput>,
+    tts_buffer: String,
+    tts_pending: VecDeque<(u64, String)>,
+    tts_inflight: usize,
     finishing: u64,
     eof: bool,
     stream_generation: u64,
@@ -183,6 +212,123 @@ pub(super) struct Dialogue {
 }
 
 impl Dialogue {
+    fn start_tts_worker(
+        tts: Arc<dyn crate::models::tts::Tts>,
+        root: CancellationToken,
+    ) -> (mpsc::Sender<TtsRequest>, mpsc::Receiver<TtsOutput>) {
+        let (request_tx, mut requests) = mpsc::channel::<TtsRequest>(8);
+        let (output_tx, output_rx) = mpsc::channel::<TtsOutput>(16);
+        tokio::spawn(async move {
+            while let Some(request) = requests.recv().await {
+                if request.cancel.is_cancelled() || root.is_cancelled() {
+                    continue;
+                }
+                let TtsRequest {
+                    turn_id,
+                    text,
+                    mut ctx,
+                    cancel,
+                } = request;
+                ctx.cancellation_token = cancel.clone();
+                match tts.synthesize(ctx, text).await {
+                    Ok(frames) => {
+                        let mut failed = false;
+                        for pcm in frames {
+                            let output = TtsOutput {
+                                turn_id,
+                                cancel: cancel.clone(),
+                                value: TtsOutputValue::Frame(pcm),
+                            };
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => { failed = true; break; }
+                                sent = output_tx.send(output) => if sent.is_err() { return; }
+                            }
+                        }
+                        if !failed && !cancel.is_cancelled() {
+                            let _ = output_tx
+                                .send(TtsOutput {
+                                    turn_id,
+                                    cancel,
+                                    value: TtsOutputValue::Done,
+                                })
+                                .await;
+                        }
+                    }
+                    Err(error) => {
+                        if !cancel.is_cancelled() {
+                            let _ = output_tx
+                                .send(TtsOutput {
+                                    turn_id,
+                                    cancel,
+                                    value: TtsOutputValue::Failed(error),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+        });
+        (request_tx, output_rx)
+    }
+
+    fn queue_tts(&mut self, text: &str, turn_id: u64) {
+        self.tts_buffer.push_str(text);
+        self.tts_pending.extend(
+            split_speakable(&mut self.tts_buffer, false)
+                .into_iter()
+                .map(|sentence| (turn_id, sentence)),
+        );
+        self.pump_tts();
+    }
+
+    fn flush_tts(&mut self, turn_id: u64) {
+        self.tts_pending.extend(
+            split_speakable(&mut self.tts_buffer, true)
+                .into_iter()
+                .map(|sentence| (turn_id, sentence)),
+        );
+        self.pump_tts();
+    }
+
+    fn pump_tts(&mut self) {
+        while let Some((turn_id, text)) = self.tts_pending.pop_front() {
+            let cancel = self.tts_cancel.child_token();
+            let mut ctx = self.tts_ctx.clone();
+            ctx.deadline = Instant::now() + Duration::from_secs(30);
+            match self.tts_requests.try_send(TtsRequest {
+                turn_id,
+                text: text.clone(),
+                ctx,
+                cancel,
+            }) {
+                Ok(()) => self.tts_inflight += 1,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.tts_pending.push_front((turn_id, text));
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.tts_pending.clear();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn cancel_tts(&mut self) {
+        cancel_tts_state(
+            &self.tts_root,
+            &mut self.tts_cancel,
+            &mut self.tts_buffer,
+            &mut self.tts_pending,
+            &mut self.tts_inflight,
+        );
+    }
+
+    fn tts_busy(&self) -> bool {
+        !self.tts_buffer.trim().is_empty() || !self.tts_pending.is_empty() || self.tts_inflight != 0
+    }
+
     fn flush_memory(&mut self) {
         if let Some(epoch) = self.epoch
             && let Some(replacement) = self.memory_reload.take()
@@ -306,6 +452,32 @@ impl Dialogue {
             let incoming = tokio::select! {
                 biased;
                 event = self.events.next(), if !self.eof => event,
+                output = self.tts_outputs.recv() => {
+                    let Some(output) = output else { continue; };
+                    if output.cancel.is_cancelled() {
+                        continue;
+                    }
+                    self.pump_tts();
+                    match output.value {
+                        TtsOutputValue::Frame(pcm) if !pcm.is_empty() => {
+                            let mut origin = self.origin();
+                            origin.turn_id = output.turn_id;
+                            return Ok(BrainStep::Event(BrainEvent::Audio(pcm), origin));
+                        }
+                        TtsOutputValue::Done => {
+                            self.tts_inflight = self.tts_inflight.saturating_sub(1);
+                            self.pump_tts();
+                            continue;
+                        }
+                        TtsOutputValue::Failed(error) => {
+                            self.tts_inflight = self.tts_inflight.saturating_sub(1);
+                            tracing::warn!("TTS synthesis failed: {error}");
+                            self.pump_tts();
+                            continue;
+                        }
+                        TtsOutputValue::Frame(_) => continue,
+                    }
+                }
                 _ = tokio::task::yield_now(), if can_drain => {
                     if !tokio::task::coop::has_budget_remaining() {
                         continue;
@@ -456,6 +628,7 @@ impl Dialogue {
         self.deferred.is_empty()
             && (!self.connected() || self.pending_feedback.is_empty())
             && self.feedback_consumed()
+            && !self.tts_busy()
     }
 
     // Idle speech has priority. If the previous stream is already finished,
@@ -475,6 +648,107 @@ impl Dialogue {
             _ => return false,
         }
         true
+    }
+}
+
+fn split_speakable(buffer: &mut String, flush: bool) -> Vec<String> {
+    let mut sentences = Vec::new();
+    loop {
+        let boundary = buffer
+            .char_indices()
+            .find_map(|(index, character)| {
+                matches!(character, '.' | '!' | '?' | '\n')
+                    .then_some((index + character.len_utf8(), false))
+            })
+            .or_else(|| {
+                if buffer.chars().count() <= MAX_TTS_SENTENCE_CHARS {
+                    return None;
+                }
+                let (index, _) = buffer
+                    .char_indices()
+                    .nth(MAX_TTS_SENTENCE_CHARS)
+                    .unwrap_or((buffer.len(), '\0'));
+                let preferred = buffer[..index]
+                    .char_indices()
+                    .rev()
+                    .find(|(_, character)| character.is_whitespace())
+                    .map(|(index, character)| index + character.len_utf8());
+                Some((preferred.unwrap_or(index), true))
+            })
+            .or_else(|| flush.then_some((buffer.len(), true)));
+        let Some((end, _forced)) = boundary else {
+            break;
+        };
+        let rest = buffer.split_off(end);
+        let sentence = std::mem::replace(buffer, rest).trim().to_owned();
+        *buffer = buffer.trim_start().to_owned();
+        if !sentence.is_empty() {
+            sentences.push(sentence);
+        }
+        if buffer.is_empty() {
+            break;
+        }
+    }
+    sentences
+}
+
+fn cancel_tts_state(
+    root: &CancellationToken,
+    active: &mut CancellationToken,
+    buffer: &mut String,
+    pending: &mut VecDeque<(u64, String)>,
+    inflight: &mut usize,
+) {
+    active.cancel();
+    *active = root.child_token();
+    buffer.clear();
+    pending.clear();
+    *inflight = 0;
+}
+
+#[cfg(test)]
+mod tts_dialogue_tests {
+    use super::{cancel_tts_state, split_speakable};
+    use std::collections::VecDeque;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn sentence_splitter_handles_punctuation_newlines_and_final_flush() {
+        let mut buffer = String::new();
+        buffer.push_str("First. second? third!\nnext");
+        assert_eq!(
+            split_speakable(&mut buffer, false),
+            ["First.", "second?", "third!"]
+        );
+        assert_eq!(buffer, "next");
+        assert_eq!(split_speakable(&mut buffer, true), ["next"]);
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn long_unpunctuated_text_is_capped_at_a_word_boundary() {
+        let mut buffer = "word ".repeat(80);
+        let first = split_speakable(&mut buffer, false);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].chars().count() <= 240);
+        assert!(!buffer.is_empty());
+        assert_eq!(split_speakable(&mut buffer, true).len(), 1);
+    }
+
+    #[test]
+    fn barge_in_cancels_synthesis_and_clears_unspoken_sentences() {
+        let root = CancellationToken::new();
+        let mut active = root.child_token();
+        let in_flight = active.child_token();
+        let mut buffer = "text not yet complete".to_owned();
+        let mut pending = VecDeque::from([(7, "queued sentence".to_owned())]);
+        let mut count = 1;
+        cancel_tts_state(&root, &mut active, &mut buffer, &mut pending, &mut count);
+        assert!(in_flight.is_cancelled());
+        assert!(buffer.is_empty());
+        assert!(pending.is_empty());
+        assert_eq!(count, 0);
+        assert!(!active.is_cancelled());
     }
 }
 
@@ -855,6 +1129,10 @@ impl Owner {
         let mut ctx = self.stream_context(deadline);
         ctx.memory.snapshot = self.pending_memory.take();
         ctx.command_origin = self.command_origin;
+        let tts_ctx = ctx.clone();
+        let tts_root = ctx.cancellation_token.clone();
+        let (tts_requests, tts_outputs) =
+            Dialogue::start_tts_worker(self.models.tts.clone(), tts_root.clone());
         let authority = TurnAuthority::first(&ctx);
         let cancel = ctx.cancellation_token.clone().drop_guard();
         let unread = unread_feedback.clone();
@@ -880,6 +1158,14 @@ impl Owner {
             unread_feedback,
             feedback_drained,
             pending_audio: VecDeque::new(),
+            tts_ctx,
+            tts_cancel: tts_root.child_token(),
+            tts_root,
+            tts_requests,
+            tts_outputs,
+            tts_buffer: String::new(),
+            tts_pending: VecDeque::new(),
+            tts_inflight: 0,
             finishing: 0,
             eof: false,
             deferred: VecDeque::new(),
@@ -894,6 +1180,9 @@ impl Owner {
     }
 
     async fn stop_playback(&mut self) {
+        if let Some(dialogue) = &mut self.dialogue {
+            dialogue.cancel_tts();
+        }
         self.audio_queue.clear();
         self.clear_playback();
         if let Some(audio) = &self.audio
@@ -1219,6 +1508,7 @@ impl Owner {
             }
             BrainEvent::Finished => {
                 let brain = self.dialogue.as_mut().unwrap();
+                brain.flush_tts(origin.turn_id);
                 if brain.dormant && brain.eof {
                     self.dialogue = None;
                 } else {
@@ -1298,6 +1588,12 @@ impl Owner {
                 }
             }
             BrainEvent::TextDelta(text) => {
+                if !self.models.capabilities.brain_audio_input
+                    && self.models.tts.enabled()
+                    && let Some(brain) = &mut self.dialogue
+                {
+                    brain.queue_tts(&text, origin.turn_id);
+                }
                 let _ = self.events.send(SessionEvent::Text(text));
             }
         }
@@ -1673,6 +1969,9 @@ impl Owner {
                 BrainInput::Audio(onset)
             }
             Some(Ok(SpeechEvent::SpeechStarted)) => {
+                if let Some(dialogue) = &mut self.dialogue {
+                    dialogue.cancel_tts();
+                }
                 self.partial(String::new());
                 self.speech.as_mut().unwrap().check = None;
                 if self.status.state == Running && !self.config.wake_enabled {

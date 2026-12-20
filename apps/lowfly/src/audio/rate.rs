@@ -1,6 +1,6 @@
 /// Average the area covered by each output sample. Measuring both sample
 /// periods in integer ticks keeps fractional ratios exact across callbacks.
-pub(super) struct Converter {
+pub(crate) struct Converter {
     input_hz: u32,
     output_hz: u32,
     remaining: u32,
@@ -8,7 +8,7 @@ pub(super) struct Converter {
 }
 
 impl Converter {
-    pub(super) fn new(input_hz: u32, output_hz: u32) -> Self {
+    pub(crate) fn new(input_hz: u32, output_hz: u32) -> Self {
         Self {
             input_hz,
             output_hz,
@@ -17,7 +17,7 @@ impl Converter {
         }
     }
 
-    pub(super) fn push(&mut self, value: f32, mut emit: impl FnMut(f32)) {
+    pub(crate) fn push(&mut self, value: f32, mut emit: impl FnMut(f32)) {
         let mut ticks = self.output_hz;
         while ticks > 0 {
             let step = self.remaining.min(ticks);

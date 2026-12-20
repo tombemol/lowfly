@@ -43,6 +43,7 @@ pub(super) struct Transcriber {
     timeout_secs: Option<u64>,
     transport: Transport,
     model: String,
+    language: Option<String>,
     streaming: Arc<AtomicBool>,
 }
 
@@ -69,7 +70,14 @@ impl Transcriber {
                 .ok()
                 .is_some_and(|url| super::loopback(&url)),
             transport,
-            streaming: Arc::new(AtomicBool::new(model != "whisper-1")),
+            streaming: Arc::new(AtomicBool::new(
+                profile.stream_sse.unwrap_or(model != "whisper-1"),
+            )),
+            language: profile
+                .language
+                .as_deref()
+                .filter(|language| !language.eq_ignore_ascii_case("auto"))
+                .map(str::to_owned),
             model,
         })
     }
@@ -91,7 +99,13 @@ impl Transcriber {
                     "content-type",
                     format!("multipart/form-data; boundary={boundary}"),
                 )
-                .body(multipart(&boundary, &self.model, &pcm, stream));
+                .body(multipart(
+                    &boundary,
+                    &self.model,
+                    &pcm,
+                    stream,
+                    self.language.as_deref(),
+                ));
             BoundedWire::start(
                 ctx,
                 &self.billing,
@@ -548,12 +562,21 @@ impl Transcriber {
 
 // The frozen reqwest feature set omits multipart. Each upload has a fresh
 // boundary, a model field, an optional stream field, and a little-endian PCM WAV.
-fn multipart(boundary: &str, model: &str, pcm: &[i16], stream: bool) -> Vec<u8> {
+fn multipart(
+    boundary: &str,
+    model: &str,
+    pcm: &[i16],
+    stream: bool,
+    language: Option<&str>,
+) -> Vec<u8> {
     let field =
         |name: &str| format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"");
     let mut bytes = format!("{}\r\n\r\n{model}\r\n", field("model")).into_bytes();
     if stream {
         bytes.extend(format!("{}\r\n\r\ntrue\r\n", field("stream")).bytes());
+    }
+    if let Some(language) = language {
+        bytes.extend(format!("{}\r\n\r\n{language}\r\n", field("language")).bytes());
     }
     bytes.extend(
         format!(
@@ -583,7 +606,7 @@ fn multipart(boundary: &str, model: &str, pcm: &[i16], stream: bool) -> Vec<u8> 
 
 #[cfg(test)]
 mod tests {
-    use super::stream_rejected;
+    use super::{multipart, stream_rejected};
 
     #[test]
     fn retry_only_recognized_http_statuses_with_or_without_details() {
@@ -599,5 +622,21 @@ mod tests {
         ] {
             assert!(!stream_rejected(other));
         }
+    }
+
+    #[test]
+    fn multipart_omits_auto_language_and_can_skip_stream_probe() {
+        let body = multipart("boundary", "whisper-1", &[1, -2], false, None);
+        let body = String::from_utf8_lossy(&body);
+        assert!(!body.contains("name=\"stream\""));
+        assert!(!body.contains("name=\"language\""));
+    }
+
+    #[test]
+    fn multipart_includes_configured_language_and_stream_field() {
+        let body = multipart("boundary", "turbo", &[1], true, Some("pt"));
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("name=\"stream\"\r\n\r\ntrue"));
+        assert!(body.contains("name=\"language\"\r\n\r\npt"));
     }
 }
