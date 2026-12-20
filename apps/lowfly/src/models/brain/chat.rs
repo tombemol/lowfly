@@ -5,7 +5,9 @@ use super::{
     media, ollama, openai_compat,
     transport::{AttemptError, Transport, disable_thinking, invalid_response},
 };
-use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings};
+use crate::models::exchange::bounded::{
+    Assistant, Client, Codec, Settings, is_ui_context, strip_ui_context, ui_context,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -181,6 +183,33 @@ impl Codec for Protocol {
         Ok(())
     }
 
+    fn attach_ui_list(&self, turn: &mut Vec<Value>, list: &str) -> Result<(), ModelError> {
+        let text = ui_context(list);
+        if !turn.last().is_some_and(|message| message["role"] == "user") {
+            turn.push(self.user(&text));
+            return Ok(());
+        }
+        let last = turn.last_mut().ok_or_else(invalid_response)?;
+        if matches!(self, Self::Ollama { .. }) {
+            let content = last["content"]
+                .as_str()
+                .ok_or_else(invalid_response)?
+                .to_owned();
+            last["content"] = json!(format!("{content}\n\n{text}"));
+            return Ok(());
+        }
+        let content = last.get_mut("content").ok_or_else(invalid_response)?;
+        match content {
+            Value::Array(parts) => parts.push(json!({"type":"text","text":text})),
+            Value::String(original) => {
+                let original = std::mem::take(original);
+                *content = json!([{"type":"text","text":original}, {"type":"text","text":text}]);
+            }
+            _ => return Err(invalid_response()),
+        }
+        Ok(())
+    }
+
     fn prune_images(&self, messages: &mut [Value]) {
         const OMITTED: &str = "[prior screenshot omitted]";
         for message in messages {
@@ -188,7 +217,10 @@ impl Codec for Protocol {
                 Self::DeepSeek(_) | Self::OpenAI { .. } => {
                     if let Some(Value::Array(blocks)) = message.get_mut("content") {
                         let before = blocks.len();
-                        blocks.retain(|part| part["type"] != "image_url");
+                        blocks.retain(|part| {
+                            part["type"] != "image_url"
+                                && !part["text"].as_str().is_some_and(is_ui_context)
+                        });
                         if blocks.len() < before && blocks.is_empty() {
                             message["content"] = json!(OMITTED);
                         } else if let [part] = blocks.as_mut_slice()
@@ -202,7 +234,10 @@ impl Codec for Protocol {
                 Self::Anthropic { .. } => {
                     if let Some(Value::Array(blocks)) = message.get_mut("content") {
                         let before = blocks.len();
-                        blocks.retain(|part| part["type"] != "image");
+                        blocks.retain(|part| {
+                            part["type"] != "image"
+                                && !part["text"].as_str().is_some_and(is_ui_context)
+                        });
                         if blocks.len() < before && blocks.is_empty() {
                             blocks.push(json!({"type":"text","text":OMITTED}));
                         }
@@ -211,6 +246,9 @@ impl Codec for Protocol {
                 Self::Ollama { .. } => {
                     if let Some(object) = message.as_object_mut() {
                         object.remove("images");
+                    }
+                    if let Some(text) = message["content"].as_str() {
+                        message["content"] = json!(strip_ui_context(text));
                     }
                 }
             }

@@ -55,6 +55,86 @@ impl VerifyBudget {
 }
 
 impl Work {
+    fn element_point(frame: &Observation, id: u32) -> Result<(NormPoint, Rect), ControlError> {
+        let elements = crate::models::som_elements(frame);
+        let Some((x, y, bounds)) = crate::som::resolve_center(&elements, id, frame.bounds) else {
+            return Err(ModelError::Protocol(format!(
+                "UI element #{id} is not available in the current observation. Inspect the screen and retry."
+            ))
+            .into());
+        };
+        Ok((NormPoint::from_pixel(frame.bounds, x, y)?, bounds))
+    }
+
+    fn bind_element(target: &Target, frame: &Observation) -> Result<Target, ControlError> {
+        match target {
+            Target::Element { id, .. } => {
+                let (point, _) = Self::element_point(frame, *id)?;
+                Ok(Target::Point(point))
+            }
+            _ => Ok(target.clone()),
+        }
+    }
+
+    fn bind_action_elements(action: Action, frame: &Observation) -> Result<Action, ControlError> {
+        Ok(match action {
+            Action::Move { target } => Action::Move {
+                target: Self::bind_element(&target, frame)?,
+            },
+            Action::Click {
+                target,
+                button,
+                count,
+            } => Action::Click {
+                target: Self::bind_element(&target, frame)?,
+                button,
+                count,
+            },
+            Action::Drag { from, to } => Action::Drag {
+                from: Self::bind_element(&from, frame)?,
+                to: Self::bind_element(&to, frame)?,
+            },
+            Action::Scroll { target, delta } => Action::Scroll {
+                target: Self::bind_element(&target, frame)?,
+                delta,
+            },
+            Action::Inspect { target } => Action::Inspect {
+                target: target
+                    .as_ref()
+                    .map(|target| Self::bind_element(target, frame))
+                    .transpose()?,
+            },
+            action => action,
+        })
+    }
+
+    fn has_element_actuation(action: &Action) -> bool {
+        let has_element = |target: &Target| matches!(target, Target::Element { .. });
+        match action {
+            Action::Move { target }
+            | Action::Click { target, .. }
+            | Action::Scroll { target, .. } => has_element(target),
+            Action::Drag { from, to } => has_element(from) || has_element(to),
+            _ => false,
+        }
+    }
+
+    async fn resolve_target(
+        &self,
+        frame: &Observation,
+        source: Rect,
+        target: &Target,
+    ) -> Result<ResolvedTarget, ControlError> {
+        if let Target::Element { id, .. } = target {
+            let (point, bounds) = Self::element_point(frame, *id)?;
+            return Ok(crate::overlay::HudTarget {
+                point: point.to_pixel(frame.bounds)?,
+                bounds: Some(bounds),
+            });
+        }
+        self.locate(frame, source, target).await
+    }
+
     // A short advisory call may expire independently of the enclosing action.
     pub(super) async fn decide<T>(
         &self,
@@ -264,24 +344,24 @@ impl Work {
     ) -> Result<ResolvedAction, ControlError> {
         let step = match update {
             Update::Ready(Action::Move { target }) => {
-                ResolvedStep::Move(self.locate(frame, source, target).await?)
+                ResolvedStep::Move(self.resolve_target(frame, source, target).await?)
             }
             Update::Ready(Action::Click {
                 target,
                 button,
                 count,
             }) => ResolvedStep::Click {
-                target: self.locate(frame, source, target).await?,
+                target: self.resolve_target(frame, source, target).await?,
                 button: *button,
                 count: *count,
             },
             Update::Ready(Action::Scroll { target, delta }) => ResolvedStep::Scroll {
-                target: self.locate(frame, source, target).await?,
+                target: self.resolve_target(frame, source, target).await?,
                 delta: *delta,
             },
             Update::Ready(Action::Drag { from, to }) => ResolvedStep::Drag {
-                from: self.locate(frame, source, from).await?,
-                to: self.locate(frame, source, to).await?,
+                from: self.resolve_target(frame, source, from).await?,
+                to: self.resolve_target(frame, source, to).await?,
             },
             Update::Ready(Action::Key { chord }) => ResolvedStep::Key {
                 chord: chord.clone(),
@@ -298,7 +378,7 @@ impl Work {
                     "clipboard_paste" => ResolvedStep::Text(target.clone()),
                     name if name == "click" || gate::destructive(name) => ResolvedStep::Click {
                         target: self
-                            .locate(frame, source, &Target::Query(target.clone()))
+                            .resolve_target(frame, source, &Target::Query(target.clone()))
                             .await?,
                         button: MouseButton::Left,
                         count: 1,
@@ -655,6 +735,16 @@ impl Work {
                 None,
             ),
             Update::Ready(action) => {
+                let element_pin = if pin.is_none() && Self::has_element_actuation(&action) {
+                    Some(
+                        self.resolve(&Update::Ready(action.clone()), &before, before.bounds)
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                let pin = pin.or(element_pin.as_ref());
+                let action = Self::bind_action_elements(action, &before)?;
                 effect = match &action {
                     Action::Click { .. } => "The requested target was clicked.",
                     Action::Drag { .. } => "The item moved to its destination.",

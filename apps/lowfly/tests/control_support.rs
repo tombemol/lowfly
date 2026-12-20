@@ -447,7 +447,7 @@ impl Motor for Harness {
                     observation_id: id,
                     point: match query {
                         Target::Point(point) => point,
-                        Target::Query(_) => NormPoint { x: 0.25, y: 0.75 },
+                        Target::Query(_) | Target::Element { .. } => NormPoint { x: 0.25, y: 0.75 },
                     },
                     bounds: None,
                 })

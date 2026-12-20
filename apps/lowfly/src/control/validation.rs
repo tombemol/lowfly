@@ -160,6 +160,10 @@ fn check_target(field: &str, target: &Target) -> Result<(), ControlError> {
             !query.trim().is_empty(),
             &format!("{field}.query must be a nonblank string"),
         ),
+        Target::Element { id, .. } => require(
+            *id > 0,
+            &format!("{field}.element_id must be a positive UI element number"),
+        ),
     }
 }
 

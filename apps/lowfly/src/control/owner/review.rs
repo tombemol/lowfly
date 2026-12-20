@@ -81,6 +81,29 @@ fn on_display(action: &ResolvedAction, monitors: &[crate::desktop::MonitorInfo])
     }
 }
 
+fn element_identity_matches(update: &Update, before: &Observation, after: &Observation) -> bool {
+    let before_elements = crate::models::som_elements(before);
+    let after_elements = crate::models::som_elements(after);
+    let matches_target = |target: &Target| match target {
+        Target::Element { id, .. } => before_elements
+            .iter()
+            .find(|element| element.id == *id)
+            .zip(after_elements.iter().find(|element| element.id == *id))
+            .is_some_and(|(before, after)| {
+                before.uia_key == after.uia_key && before.bounds == after.bounds
+            }),
+        _ => true,
+    };
+    match update {
+        Update::Ready(Action::Click { target, .. })
+        | Update::Ready(Action::Move { target })
+        | Update::Ready(Action::Scroll { target, .. }) => matches_target(target),
+        Update::Ready(Action::Drag { from, to }) => matches_target(from) && matches_target(to),
+        Update::Ready(Action::Inspect { target }) => target.as_ref().is_none_or(matches_target),
+        _ => true,
+    }
+}
+
 impl Owner {
     pub(super) fn propose(&mut self, update: Update, mut reply: Destination, review_id: u64) {
         if !self.permits(&reply.origin) {
@@ -231,6 +254,7 @@ impl Owner {
             return;
         };
         let baseline = (pin.observation_id, pin.bounds);
+        let proposed_update = pending.update.clone();
         let mut work = self.work();
         let mut scene = self.scene();
         scene.pill = PillState::Running;
@@ -248,7 +272,12 @@ impl Owner {
                 if !on_display(&pin, &after.monitors) {
                     return Ok(Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into()));
                 }
-                let gate = gate::recheck(&before, &after);
+                let gate = match gate::recheck(&before, &after) {
+                    Gate::Allow if !element_identity_matches(&proposed_update, &before, &after) => {
+                        Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into())
+                    }
+                    gate => gate,
+                };
                 if gate == Gate::Allow {
                     work.wait(work.overlay.present_hud(scene, context)).await?;
                 }

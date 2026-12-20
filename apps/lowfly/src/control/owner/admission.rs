@@ -8,6 +8,8 @@ use crate::models::{
 /// Points and pixel bounds refer to the frame the model saw. Descriptive
 /// queries can be resolved against a fresh capture on the first turn.
 pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
+    let explicit =
+        |target: &Target| matches!(target, Target::Element { .. }) || is_explicit(target);
     match update {
         Update::SceneDelta { changes, .. } => !changes.is_empty(),
         Update::SemanticAction { intent, target, .. }
@@ -26,8 +28,8 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
             | Action::Scroll { target, .. }
             | Action::Inspect {
                 target: Some(target),
-            } => is_explicit(target),
-            Action::Drag { from, to } => is_explicit(from) || is_explicit(to),
+            } => explicit(target),
+            Action::Drag { from, to } => explicit(from) || explicit(to),
             Action::Circle { .. }
             | Action::Box { .. }
             | Action::Arrow { .. }
@@ -43,6 +45,28 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
             .steps()
             .iter()
             .any(|step| uses_frame_coordinates(&Update::Ready(step.clone().into()))),
+        _ => false,
+    }
+}
+
+fn has_element_target(update: &Update) -> bool {
+    let target = |target: &Target| matches!(target, Target::Element { .. });
+    let action = |action: &Action| match action {
+        Action::Move { target: value }
+        | Action::Click { target: value, .. }
+        | Action::Scroll { target: value, .. }
+        | Action::Inspect {
+            target: Some(value),
+        } => target(value),
+        Action::Drag { from, to } => target(from) || target(to),
+        _ => false,
+    };
+    match update {
+        Update::Ready(value) => action(value),
+        Update::Block(block) => block
+            .steps()
+            .iter()
+            .any(|step| action(&step.clone().into())),
         _ => false,
     }
 }
@@ -97,12 +121,17 @@ impl SafetyAdmission {
         if self.repeated {
             return Ok(AdmissionDecision::RepeatBlocked);
         }
+        let element_floor = if has_element_target(update) {
+            gate::element_destructive(update, &work.before().await?)
+        } else {
+            false
+        };
         let floor = if mode == ExecutionMode::StepConfirm {
             true
         } else if gate::single_backspace(update) {
             !gate::editable(&work.capture(work.capture_request.clone()).await?)
         } else {
-            gate::requires_review(update)
+            gate::requires_review(update) || element_floor
         };
         // A decider never receives an opportunity to waive the mandatory floor.
         if !floor {

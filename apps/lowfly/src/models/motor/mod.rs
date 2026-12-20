@@ -94,6 +94,7 @@ pub(crate) fn is_explicit(target: &Target) -> bool {
     match target {
         Target::Point(_) => true,
         Target::Query(query) => is_explicit_query(query),
+        Target::Element { .. } => true,
     }
 }
 
@@ -126,6 +127,7 @@ pub(crate) fn resolve_explicit(
             };
             Ok(Some((center(bounds, screen)?, Some(bounds))))
         }
+        Target::Element { .. } => Ok(None),
     }
 }
 

@@ -5,7 +5,7 @@ use std::{sync::LazyLock, time::Duration};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{BrainEvent, Ctx, ModelError};
+use super::{BrainEvent, CoordSpace, Ctx, ModelError};
 use crate::{
     control::{Action, ActionBlock, ControlError, ControlValidation, Envelope, Update},
     desktop::{MouseButton, NormPoint, Rect},
@@ -60,23 +60,29 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         "properties":{"x":coordinate,"y":coordinate},"required":["x","y"]
     });
     let string = json!({"type":"string"});
+    let element_id = json!({
+        "type":"integer",
+        "minimum":1,
+        "maximum":u32::MAX,
+        "description":"Number shown in a Set-of-Mark badge on the current screenshot. Use only an ID listed in the current UI element context."
+    });
     let guidance = match motor {
         super::MotorMode::Grounded => {
             r#"Provide an object with a short query naming only the visible control label (2-4 words, e.g. Issues tab, without surrounding landmarks). A grounding model locates the target. Use query only, never coordinates."#
         }
         super::MotorMode::Direct => {
-            r#"Use {"point":{"x":0.75,"y":0.2}} with normalized screen coordinates for a clearly visible target. Text grounding is unavailable."#
+            r#"Prefer an element_id from the current UI element list. Otherwise use {"point":{"x":0.75,"y":0.2}} with normalized screen coordinates for a clearly visible target."#
         }
         super::MotorMode::Unspecified => {
-            r#"Choose exactly one. Prefer {"point":{"x":0.75,"y":0.2}} for visible controls. Use {"query":"button label"} only with a grounding model."#
+            r#"Choose exactly one. Prefer an element_id from the current UI element list. Use {"point":{"x":0.75,"y":0.2}} for clearly visible targets or {"query":"button label"} with a grounding model."#
         }
     };
     let target = if motor == super::MotorMode::Direct {
         json!({
             "type":"object",
-            "description":format!("{guidance} If the requested control is absent, obscured or ambiguous, explain that without acting. Never guess its position."),
-            "properties":{"point":point},
-            "required":["point"]
+            "description":format!("{guidance} Use exactly one target field. If the requested control is absent, obscured or ambiguous, explain that without acting. Never guess its position."),
+            "properties":{"point":point,"element_id":element_id},
+            "additionalProperties":false
         })
     } else if motor == super::MotorMode::Grounded {
         json!({
@@ -87,8 +93,9 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
     } else {
         json!({
             "type":"object",
-            "description":format!("{guidance} If the requested control is absent, obscured or ambiguous, explain that without acting. Never guess its position."),
-            "properties":{"query":string,"point":point}
+            "description":format!("{guidance} Use exactly one target field. If the requested control is absent, obscured or ambiguous, explain that without acting. Never guess its position."),
+            "properties":{"query":string,"point":point,"element_id":element_id},
+            "additionalProperties":false
         })
     };
     let signed = json!({"type":"integer","minimum":i32::MIN,"maximum":i32::MAX});
@@ -234,6 +241,53 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
     ]
 }
 
+pub(in crate::models) fn normalize_coordinate_arguments(
+    arguments: &str,
+    inferred: CoordSpace,
+    sent_size: Option<(u32, u32)>,
+) -> String {
+    fn normalize_target(target: &mut Value, inferred: CoordSpace, sent_size: Option<(u32, u32)>) {
+        let Some(point) = target.get_mut("point").and_then(Value::as_object_mut) else {
+            return;
+        };
+        let (Some(x), Some(y)) = (
+            point.get("x").and_then(Value::as_f64),
+            point.get("y").and_then(Value::as_f64),
+        ) else {
+            return;
+        };
+        if let Some((x, y)) = CoordSpace::Auto.normalize(x, y, sent_size, inferred) {
+            point.insert("x".into(), json!(x));
+            point.insert("y".into(), json!(y));
+        }
+    }
+
+    fn visit(value: &mut Value, inferred: CoordSpace, sent_size: Option<(u32, u32)>) {
+        match value {
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    if matches!(key.as_str(), "target" | "from" | "to") {
+                        normalize_target(child, inferred, sent_size);
+                    }
+                    visit(child, inferred, sent_size);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    visit(child, inferred, sent_size);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Ok(mut value) = serde_json::from_str::<Value>(arguments) else {
+        return arguments.to_owned();
+    };
+    visit(&mut value, inferred, sent_size);
+    value.to_string()
+}
+
 pub(in crate::models) fn allow_finish_on_success(tools: &mut [Value]) {
     for tool in tools {
         if FinishOnSuccess::for_tool(tool["name"].as_str().unwrap_or_default())
@@ -265,7 +319,7 @@ pub(in crate::models) fn strip_additional_properties(value: &mut Value) {
     }
 }
 
-const TARGET_ERROR: &str = r#"TARGET_MODE_MISMATCH: Use query only, e.g. {"query":"Save"}, for each target or drag endpoint. Omit coordinates."#;
+const TARGET_ERROR: &str = r#"TARGET_MODE_MISMATCH: Use a short query, e.g. {"query":"Save"}, or a current UI element ID, e.g. {"element_id":2}, for each target or drag endpoint. Omit coordinates."#;
 
 const TARGET_MODE_MISMATCH: &str = "TARGET_MODE_MISMATCH";
 
@@ -361,6 +415,20 @@ fn query_only(value: &Value) -> bool {
             && value["query"].as_str().is_some_and(valid_query_str))
 }
 
+fn element_only(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.len() == 1
+            && fields
+                .get("element_id")
+                .and_then(Value::as_u64)
+                .is_some_and(|id| u32::try_from(id).is_ok())
+    })
+}
+
+fn grounded_target(value: &Value) -> bool {
+    query_only(value) || element_only(value)
+}
+
 fn check_block_mode(motor: super::MotorMode, steps: &Value) -> Result<(), ToolError> {
     let Some(steps) = steps.as_array() else {
         return Ok(());
@@ -453,7 +521,7 @@ fn check_mode(motor: super::MotorMode, name: &str, args: &Value) -> Result<(), T
             }
             "click" | "move" | "scroll" | "inspect" => {
                 (name == "inspect" && args.is_object() && args["target"].is_null()
-                    || query_only(&args["target"]))
+                    || grounded_target(&args["target"]))
                     && ["point", "bounds", "from", "to"]
                         .iter()
                         .all(|key| args.get(key).is_none())
@@ -702,9 +770,20 @@ fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
         if let Some(p) = fields.get("point") {
             return point(p, &format!("{field}.point")).map(Target::Point);
         }
+        if let Some(id) = fields.get("element_id").and_then(Value::as_u64) {
+            let id = u32::try_from(id).map_err(|_| {
+                invalid(format!(
+                    "{field}.element_id must be a 32-bit unsigned integer"
+                ))
+            })?;
+            return Ok(Target::Element {
+                id,
+                label_hint: None,
+            });
+        }
     }
     Err(invalid(format!(
-        r#"{field} must contain exactly one of {{"query":"label"}} or {{"point":{{"x":0.5,"y":0.5}}}} with coordinates in [0,1]"#
+        r#"{field} must contain exactly one of {{"query":"label"}}, {{"element_id":2}}, or {{"point":{{"x":0.5,"y":0.5}}}} with coordinates in [0,1]"#
     )))
 }
 
@@ -1056,6 +1135,78 @@ mod tests {
                 true,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn element_ids_are_valid_targets_in_direct_and_grounded_modes() {
+        for motor in [
+            super::super::MotorMode::Direct,
+            super::super::MotorMode::Grounded,
+        ] {
+            let (parsed, _) = checked(motor, "click", json!({"target":{"element_id":7}}), false)
+                .unwrap_or_else(|error| panic!("{}", error.error));
+            assert!(matches!(
+                parsed,
+                Update::Ready(Action::Click {
+                    target: Target::Element {
+                        id: 7,
+                        label_hint: None
+                    },
+                    ..
+                })
+            ));
+        }
+        let declarations = declarations(super::super::MotorMode::Direct);
+        assert_eq!(
+            declarations[1]["parameters"]["properties"]["target"]["properties"]["element_id"]["type"],
+            "integer"
+        );
+        assert!(update("click", json!({"target":{"element_id":4294967296_u64}})).is_err());
+    }
+
+    #[test]
+    fn coordinate_normalization_uses_provider_convention_and_sent_dimensions() {
+        let normalized = |arguments, inferred, size| {
+            let value: Value =
+                serde_json::from_str(&normalize_coordinate_arguments(arguments, inferred, size))
+                    .unwrap();
+            (
+                value["target"]["point"]["x"].as_f64().unwrap(),
+                value["target"]["point"]["y"].as_f64().unwrap(),
+            )
+        };
+        assert_eq!(
+            normalized(
+                r#"{"target":{"point":{"x":500,"y":250}}}"#,
+                CoordSpace::Norm1000,
+                Some((160, 90)),
+            ),
+            (0.5, 0.25)
+        );
+        assert_eq!(
+            normalized(
+                r#"{"target":{"point":{"x":80,"y":22.5}}}"#,
+                CoordSpace::SentPixels,
+                Some((160, 90)),
+            ),
+            (0.5, 0.25)
+        );
+        assert_eq!(
+            normalized(
+                r#"{"target":{"point":{"x":0.5,"y":0.25}}}"#,
+                CoordSpace::Norm1000,
+                Some((160, 90)),
+            ),
+            (0.5, 0.25)
+        );
+        assert_eq!(
+            normalized(
+                r#"{"target":{"point":{"x":161,"y":10}}}"#,
+                CoordSpace::SentPixels,
+                Some((160, 90)),
+            ),
+            (161.0, 10.0)
         );
     }
 }
