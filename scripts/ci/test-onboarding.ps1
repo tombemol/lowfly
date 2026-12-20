@@ -62,16 +62,20 @@ try {
 if ($LASTEXITCODE -ne 0) { throw 'Python tomllib rejected an onboarding TOML example.' }
 
 $manifestPath = Join-Path $root 'apps\lowfly\Cargo.toml'
-if (-not (Test-Path -LiteralPath 'E:\' -PathType Container)) {
-  throw 'E:\ is required to build the AppConfig validator into E:\lowfly-cargo\f4.'
-}
 $cargo = Get-Command 'cargo.exe' -ErrorAction SilentlyContinue
 if (-not $cargo) { throw 'cargo.exe is required for AppConfig schema validation.' }
 $oldBuildJobs = $env:CARGO_BUILD_JOBS
 $oldTargetDir = $env:CARGO_TARGET_DIR
+$cargoTargetDir = $env:CARGO_TARGET_DIR
+if ([string]::IsNullOrWhiteSpace($cargoTargetDir)) {
+  $cargoTargetDir = 'E:\lowfly-cargo\f4'
+}
+$cargoTargetDir = [IO.Path]::GetFullPath($cargoTargetDir)
 try {
   $env:CARGO_BUILD_JOBS = '1'
-  $env:CARGO_TARGET_DIR = 'E:\lowfly-cargo\f4'
+  if ([string]::IsNullOrWhiteSpace($oldTargetDir)) {
+    $env:CARGO_TARGET_DIR = $cargoTargetDir
+  }
   & $cargo.Source 'build' '--locked' '--manifest-path' $manifestPath
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
 } finally {
@@ -82,10 +86,10 @@ try {
 }
 $binaryPath = $null
 foreach ($binaryName in @('lowfly.exe', 'deskdive.exe')) {
-  $candidate = Join-Path 'E:\lowfly-cargo\f4\debug' $binaryName
+  $candidate = Join-Path (Join-Path $cargoTargetDir 'debug') $binaryName
   if (Test-Path -LiteralPath $candidate -PathType Leaf) { $binaryPath = $candidate; break }
 }
-if (-not $binaryPath) { throw 'Cargo build completed without producing lowfly.exe or deskdive.exe in E:\lowfly-cargo\f4\debug.' }
+if (-not $binaryPath) { throw "Cargo build completed without producing lowfly.exe or deskdive.exe in $(Join-Path $cargoTargetDir 'debug')." }
 foreach ($example in $validationConfigs) {
   & $binaryPath '--config' $example 'config' 'show' '--json' *> $null
   if ($LASTEXITCODE -ne 0) { throw "AppConfig rejected $example (exit code $LASTEXITCODE)." }

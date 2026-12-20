@@ -1,93 +1,86 @@
-# Arquitetura do TENET Desktop
+# Arquitetura do fork Rust DeskDive
 
-Status: decisões da Fase 0; o upstream foi incorporado como submódulo fixado na Fase 1.
-Idioma de produto: Português brasileiro; arquitetura preparada para inglês.
-Identidade visual: interface TENET própria; não copiar telas ou marca do Freefall.
+Status: o crate nativo está em apps/lowfly. Esta página descreve o código presente e separa testes determinísticos de sessões que precisam de serviços, chaves ou modelos instalados.
 
-## Decisões
+## Visão geral
 
-1. **Shell desktop:** Tauri 2, React, TypeScript strict, Vite e CSS com design tokens. A interface usa comandos/eventos Tauri tipados; não acessa diretamente APIs de automação nem o WebSocket do cérebro.
-2. **Host nativo:** Rust controla janelas Tauri, bandeja, atalhos, estado das sessões, processos filhos, consentimento, canal local, SQLite, Windows UI Automation e backends Windows de captura/entrada.
-3. **Motor:** Python derivado do Freefall, inicialmente fixado no commit `2a563a4d4ed8cb9bc462d7e97de3753e4363d534` (`main` observado em 17/12/2026). A tag v0.3.0 `8fc22dd0255aebf05d1aa777dd2920ebdcdd472a` permanece registrada como referência de auditoria. Na Fase 1, o repositório foi incorporado em `vendor/freefall` como submódulo fixado; manter as diferenças TENET fora do upstream e revisáveis.
-4. **Protocolo:** preservar o protocolo v1 do Freefall quando for compatível; qualquer extensão deve alterar primeiro o schema e ter contrato de compatibilidade testado. Versões incompatíveis negociam versão e falham com diagnóstico claro.
-5. **Armazenamento:** SQLite para configurações não secretas, histórico mínimo, estado e migrações. Segredos no Windows Credential Manager ou DPAPI; não no banco em texto puro.
-6. **Distribuição:** MSI Windows. O instalador contém a UI, o host Rust e o Python/engine com dependências lockadas. O MSI e binários distribuídos precisam ter um plano de assinatura antes de um GO de release.
+apps/lowfly concentra o ciclo de sessão: recebe configuração TOML, escolhe rotas de modelo, captura o alvo autorizado, processa voz, envia os dados ao provedor selecionado, interpreta respostas e delega a execução ao backend de desktop. As rotas de rede são escolhidas pela configuração; uma chamada para um provedor remoto pode enviar texto, áudio ou imagem para fora da máquina.
 
-## Diagrama de componentes
+## Captura e privacidade no Windows
 
-```mermaid
-flowchart LR
-    UI[React + TypeScript\nUI TENET] <-->|Tauri IPC tipado| HOST[Rust host\nprocesso, consentimento, SQLite, STOP]
-    HOST <-->|WebSocket loopback\nprotocolo versionado| ENGINE[Python engine\nplanner, safety gate, providers, MCP]
-    HOST --> WIN[Backends Windows\nWGC, UI Automation, hooks, input]
-    WIN --> APP[Aplicativo explicitamente autorizado]
-    HOST --> VAULT[Credential Manager / DPAPI]
-    HOST --> DB[(SQLite\nconfiguração e histórico mínimo)]
-    ENGINE --> AI[Provedor local ou externo\napós consentimento da sessão]
-```
+### Captura de tela
 
-## Limites entre componentes
+O backend Windows usa Windows.Graphics.Capture para capturar a área de trabalho ou uma janela alvo. Captura escopada ao alvo exige WGC. O backend mede as coordenadas em pixels físicos e mapeia a geometria da imagem capturada para as regiões da área de trabalho.
 
-### Interface React/Tauri
+### UI Automation e campos sensíveis
 
-- Dashboard, estados, chat, plano, confirmação, histórico e configurações.
-- Estados são explícitos: ocioso, ouvindo, interpretando, planejando, executando, aguardando confirmação, concluído, interrompido e erro.
-- A tela não decide permissões. O host Rust valida modo, alvo, capacidades, sessão de consentimento e confirmação antes de abrir qualquer caminho de captura ou entrada.
-- `STOP` em toda tela ativa envia cancelamento ao host; o host interrompe provedores, engine e tarefas de automação e libera entradas retidas.
-- A interface própria do TENET é excluída das fontes de captura sempre que a API permitir; se isso não puder ser garantido, a captura fica pausada quando a janela TENET se sobrepõe ao alvo.
+IUIAutomation coleta informações estruturais dos controles quando a rota pede a árvore de UI. Antes e depois da captura, o backend identifica regiões que podem conter senha. A segunda leitura cobre mudanças que aconteçam enquanto a imagem está sendo adquirida.
 
-### Host Rust e Windows
+IsPassword=true marca o controle como protegido. Um valor desconhecido é tratado com cautela; o código também inspeciona estilos nativos de campos de senha, inclusive quando um provedor UIA informa incorretamente IsPassword=false. O app não lê valores dos campos protegidos nem enumera seus descendentes. Texto de controles que sobreponham regiões protegidas é removido.
 
-- Uma única autoridade por sessão controla processo-alvo por PID e hora de início. Janela fechada, PID reutilizado, foco incompatível ou captura inválida interrompem a sessão.
-- `CHAT` não captura nem executa entrada. `OBSERVE` envia imagens somente após consentimento. `GUIDE` não executa comandos. `DRY-RUN` mostra o plano e não posta entrada. `BACKGROUND` só atua dentro de alvo autorizado. `DRIVE` permanece feature flag desligada até os gates de segurança da Fase 6.
-- Usar os crates `clients/core` e `clients/windows` do upstream quando a API permitir integração. Não substituir Win32/UIA maduros por automação baseada somente em coordenadas.
-- Preferir `InvokePattern`, `ValuePattern`, `SetFocus` e alvos de UIA. Mensagens de janela ficam restritas à instância autorizada. `SendInput` somente em Drive, nunca em background silencioso.
-- Captura e entrada param se não for possível confirmar alvo, consentimento, hook de emergência ou estado de proteção visual sensível.
+A imagem recebe uma máscara sólida preta e opaca sobre cada região protegida, com margem de dois pixels. A máscara é aplicada antes de entregar a captura e reaplicada depois de redimensionar a imagem, reduzindo vazamento por filtragem de pixels.
 
-### Engine Python
+### HUD
 
-- Isolar o processo e comunicar somente pelo contrato local autenticado. O host escolhe porta efêmera, inicia o engine, aguarda readiness, valida versão e encerra o processo em fechamento/cancelamento.
-- Usar o planner, parser, safety gate, adapters, fake provider e MCP existentes após revisão de cada versão.
-- Separar status de ação: planejada, aprovada, enviada, observada, confirmada, recusada, falhou ou cancelada. Comando enviado não prova resultado.
-- Defaults de execução: provedor Demo/fake e dry-run, sem chave, sem rede e sem captura real.
-- O caminho experimental de chat Ollama fica fora de `freefall run`: um bridge Python chama diretamente `OpenAICompatibleProvider.stream()` com contexto textual efêmero, `images=()` e `tools=()`. O endpoint é fixo em `127.0.0.1:11434`; a lista filtra entradas com metadados remotos, tags cloud e sem tamanho local positivo, sem baixar modelos. O chat não inicia executor/captura e grava apenas metadados de provider/mode/status/duração. A integração exige consentimento explícito para texto; o servidor ainda pode encaminhar pedidos segundo sua configuração, por isso o usuário deve desativar Ollama Cloud para exigir inferência local.
+As janelas do HUD recebem WDA_EXCLUDEFROMCAPTURE por SetWindowDisplayAffinity. O backend consulta o valor aplicado e considera a exclusão inválida se a chamada falhar ou o valor lido não corresponder. Captura é interrompida se o estado não puder ser confirmado ou mudar durante a aquisição da imagem.
 
-### Provedores e Codex
+## Voz e ciclo de áudio
 
-- Registro por capacidades: texto, imagem, streaming, decisão estruturada, ferramentas, STT e TTS. O seletor mostra apenas capacidades detectadas e testadas na instalação atual.
-- Para cada provider, o usuário escolhe o endpoint e modelo; o host testa conectividade e comunica limites de formato, multimodalidade, timeout e uso local/remoto.
-- O Codex será um adapter separado que chama o CLI/app-server oficial. Não ler `auth.json`, cookies ou tokens; usar o mecanismo de login oficial. O provider Freefall atual bloqueia Windows por não possuir checagem nativa de confiança do executável. A documentação oficial oferece stdio JSONL como transporte suportado; WebSocket é experimental e sem suporte. O protocolo e os recursos do app-server ainda exigem detecção de versão/capacidades, validação nativa de ACL no Windows e falha fechada diante de incompatibilidade. Um diagnóstico local de `initialize`, `account/read` e `model/list` está registrado em `COMPATIBILITY.md`; ainda não houve geração ou integração no TENET.
-- O painel atual do Codex é somente diagnóstico: verifica a instalação e o login oficial, sem enviar prompts. `codex exec --disable` não é aceito como isolamento de ferramentas. A integração de chat fica bloqueada até o app-server confirmar a API experimental `isolatedDynamicTools: true` e os hooks gerenciados serem controlados; ver [SECURITY.md](SECURITY.md) e [ROADMAP.md](ROADMAP.md).
-- Providers locais não baixam modelos automaticamente. Antes de uma instalação de modelo, mostrar tamanho, espaço e requisitos estimados e exigir escolha explícita.
+A captura de microfone usa o pipeline de áudio do aplicativo. A rota Whisper pode apontar para uma API de transcrição compatível ou para Whisper.cpp local. O onboarding configura a transcrição em português com o identificador de idioma pt.
 
-### Persistência e privacidade
+No Windows, o TTS usa WinRT SpeechSynthesizer e procura uma voz instalada correspondente ao idioma pedido, como pt-BR. O WAV retornado pela API é decodificado e convertido em frames PCM mono de 24 kHz para a saída. A saída possui suporte a barge-in: uma entrada do usuário interrompe a reprodução e a sessão mantém o ponto efetivamente reproduzido para a lógica de retomada.
 
-- SQLite guarda configurações não sensíveis, eventos resumidos de tarefa, duração, provider, resultado, status e preferências.
-- Por padrão, não persistir imagem, áudio, transcrição bruta, corpo completo de prompts nem valor de campos/UIA. Histórico desativável e com retenção configurável.
-- Exportação de diagnóstico remove segredos, prompt, captura, áudio e texto digitado; a exportação passa por sanitização e prévia.
-- Sem telemetria obrigatória.
+O caminho Whisper.cpp depende dos executáveis e pesos locais. A ferramenta de preparação os baixa somente quando o usuário autoriza e confere os hashes fixados. Nenhum teste de script, por si só, comprova que um modelo baixado transcreve fala real no hardware do usuário.
 
-## Integração upstream e manutenção
+## Provedores e roteamento
 
-- Origem fixada em `walidboulanouar/freefall`, commit `2a563a4d4ed8cb9bc462d7e97de3753e4363d534` em `vendor/freefall`; atualização exige diff da origem, revisão de segurança, licença, testes e novo registro aqui.
-- Preservar MIT e avisos originais dos componentes derivados. Manter `THIRD_PARTY_NOTICES.md` e inventário das dependências distribuídas.
-- Não manter um fork silencioso com alterações em arquivos upstream. Preferir camada de integração e patches pequenos com referência aos caminhos e commit de origem.
-- Não incluir cliente macOS Swift no build Windows. A estrutura upstream permanece intacta na área vendorizada para atualizações auditáveis.
+O catálogo e os adaptadores cobrem estes protocolos e engines:
 
-## Decisões ainda condicionadas a teste
+| Serviço ou engine | Uso implementado no catálogo |
+|---|---|
+| Gemini Live | Sessão realtime multimodal, configurável para voz e imagem |
+| OpenAI Realtime | Sessão realtime de voz e eventos de áudio |
+| Qwen Omni | Realtime via DashScope |
+| Anthropic | Mensagens e respostas de chat |
+| DeepSeek | Chat compatível com os modelos DeepSeek |
+| OpenRouter | Endpoint compatível com OpenAI configurável |
+| Ollama | Chat local via endpoint configurado |
+| llama.cpp | Servidor local compatível com API OpenAI; preset Vulkan para Qwen3-VL na RX 580 |
 
-- O submódulo fixado foi escolhido para manter a origem e o diff atualizáveis; `git clone --recurse-submodules` é necessário para builds de produto.
-- Versões exatas do Tauri, React, Vite, TypeScript e crates próprias serão pinadas no lockfile depois de build Windows limpo e revisão de compatibilidade.
-- Canal local: manter WebSocket loopback do protocolo somente com autenticação obrigatória e porta efêmera; se a prova atual não satisfizer o modelo de ameaça local, usar pipe nomeado autenticado ou envelope de sessão com nonce e MAC.
-- SQLite implementado pelo host Rust com migrações versionadas; nenhuma query direta da UI a tabelas sem validação do host.
-- O front-end segue princípios de acessibilidade, foco previsível, feedback imediato e animações reduzidas respeitando `prefers-reduced-motion`. A skill Impeccable não estava disponível neste ambiente; essa limitação foi registrada e os princípios de design correspondentes serão aplicados.
+O catálogo associa capacidades às rotas. A lista acima não significa que cada modelo ofereça todas as capacidades nem que todos os caminhos tenham sido exercitados com credenciais reais. O servidor local também precisa estar disponível e ter o modelo apropriado.
 
-## Versões do MVP Windows
+### Probe de capacidades
 
-- React `19.3.1`, TypeScript `7.1.2` strict, Vite `8.4.4`, `@tauri-apps/api` `2.13.0` e CLI `2.13.1`.
-- Rust mínimo `1.92` devido ao Tauri `2.13.1`; SQLite vem de `rusqlite 0.44.0` com SQLite embutido.
-- Dependências JavaScript e Rust ficam exatas nos manifests e lockfiles. O MSI permanece desativado até a Fase 7.
+models/probe.rs executa consultas ativas ao endpoint e modelo configurados para estimar suporte a texto, visão, ferramentas e modo JSON, além de verificar se o modelo foi encontrado quando a API permite. Não é uma verificação puramente local: se a rota aponta para serviço remoto, as consultas chegam ao serviço. O cache evita repetir probes idênticos dentro do processo. Respostas e erros de transporte não são ecoados no diagnóstico.
 
-## Fonte e compatibilidade de plataforma
+### Normalização de coordenadas
 
-Tauri 2 usa WebView2 no Windows e requer Microsoft C++ Build Tools para desenvolvimento; WebView2 vem no Windows 10 1803 ou posterior. O cliente upstream de captura documenta Windows 10 1903 ou posterior para Windows.Graphics.Capture. Ver [pré-requisitos Tauri](https://v2.tauri.app/start/prerequisites/) e [auditoria upstream](UPSTREAM_AUDIT.md).
+CoordSpace representa coordenadas em escala normalizada de 0 a 1, de 0 a 1000 ou em pixels da imagem enviada. A inferência por família de modelo sugere o formato; os valores são convertidos para 0–1. Coordenadas não finitas, negativas, fora dos limites ou sem geometria necessária são rejeitadas em vez de reinterpretadas como alvos válidos.
+
+### Set of Marks
+
+som.rs filtra controles UIA interativos, habilitados e dentro da captura, ordena-os por posição e atribui IDs até o limite de 120. annotate_frame desenha caixas e números sobre uma cópia da imagem, preservando o frame original. Esse caminho fornece referências visuais para elementos existentes na árvore UIA; não é um detector universal de controles apenas por pixels.
+
+## Sidecars e arquivos locais
+
+SidecarSupervisor lê as definições de Whisper e llama.cpp na configuração. Sem configuração de sidecar, não tenta iniciar esses serviços. Para um serviço configurado, exige que executável e modelo existam no runtime, inicia o processo em loopback, aguarda resposta de saúde e aplica o endpoint descoberto à configuração.
+
+No Windows, o supervisor cria um Job Object com JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE e associa o processo filho ao job. Fechar o supervisor fecha o job e encerra os processos associados, reduzindo a chance de workers órfãos. O script run-lowfly.ps1 também encerra os workers que ele próprio iniciou ao sair.
+
+O runtime padrão do crate é $HOME\.config\deskdive\runtime. setup-local-voice.ps1 aceita RuntimeDir, por exemplo E:\lowfly-runtime. run-lowfly.ps1 também honra LOWFLY_RUNTIME_DIR e, sem ela, escolhe E:\lowfly-runtime quando essa pasta existe; caso contrário, usa o runtime padrão.
+
+## Configuração e onboarding
+
+configure-lowfly.ps1 oferece presets para Gemini Live, OpenAI Realtime, API com Whisper local e execução local para RX 580. Pode gerar OpenRouter, Anthropic, OpenAI, Gemini HTTP e DeepSeek no preset API + Whisper. DryRun não grava arquivos e não pede chave. Fora do DryRun, a chave é opcional; quando informada, é guardada no arquivo env com ACL restrita ao usuário atual. A configuração contém o nome da variável de ambiente, não a chave em texto no TOML.
+
+setup-local-voice.ps1 lista estado e tamanho dos binários/modelos, valida SHA-256 e exige autorização antes de instalar downloads. CheckOnly e DryRun não instalam os arquivos.
+
+test-onboarding.ps1 valida a sintaxe PowerShell, os caminhos de configuração e o schema do app. O script executa CheckOnly e DryRun, carrega TOML de exemplo e gera configs sem chave. Sua passagem não implica que uma API-key tenha sido usada nem que pesos tenham sido baixados.
+
+## Evidências e limites
+
+As suítes unitárias cobrem regras de normalização, serialização, máscara de senha, planejamento de captura, roteamento e protocolos com fixtures. Isso testa funções e contratos locais; não equivale a testar todas as APIs ao vivo.
+
+test-voice-e2e.py tem dois modos. --self-test exercita o harness Python sem binário ou desktop. --binary usa um binário Windows, serviços simulados em loopback e uma janela fixture para checar diagnóstico, captura e dry-run. O fluxo de produto nessa verificação é text-only; não comprova STT com pesos Whisper instalados, fala audível no WinRT, uma sessão realtime com chave real ou inferência na RX 580.
+
+A verificação live de provedores, modelos baixados, áudio real, desempenho GPU e variantes de Windows permanece um gate separado. Consulte [docs/ROADMAP.md](ROADMAP.md).
