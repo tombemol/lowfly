@@ -17,18 +17,20 @@ use windows::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
                 CoUninitialize,
             },
-            Variant::{VARIANT_0_0, VT_BOOL, VariantClear},
+            Variant::{VARIANT, VARIANT_0_0, VT_BOOL, VariantClear},
         },
         UI::{
             Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-                TreeScope, TreeScope_Children, TreeScope_Element, UIA_BoundingRectanglePropertyId,
-                UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-                UIA_IsPasswordPropertyId, UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID,
-                UIA_ProcessIdPropertyId, UIA_WindowIsModalPropertyId,
+                TreeScope, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
+                UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+                UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+                UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
+                UIA_WindowIsModalPropertyId,
             },
             WindowsAndMessaging::{
-                EnumChildWindows, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, IsWindowVisible,
+                EnumChildWindows, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+                IsWindowVisible,
             },
         },
     },
@@ -43,8 +45,8 @@ use crate::desktop::{
 
 const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
 const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
-const MAX_ELEMENTS: usize = 20_000;
-const MAX_DEPTH: usize = 128;
+const MAX_ELEMENTS: usize = 400;
+const MAX_DEPTH: usize = 16;
 const INSPECTION_TIMEOUT: Duration = Duration::from_secs(3);
 static INSPECTION_BUSY: AtomicBool = AtomicBool::new(false);
 const CACHED_PROPERTIES: &[UIA_PROPERTY_ID] = &[
@@ -136,11 +138,17 @@ fn inspect_on_worker(
             |error| DesktopError::Unavailable(format!("UI Automation initialization: {error}")),
         )?;
     let cache = cache_request(&automation)?;
-    let condition = unsafe { automation.CreateTrueCondition() }
-        .map_err(|error| DesktopError::Unavailable(format!("UIA condition: {error}")))?;
+    let control_condition = unsafe { automation.ControlViewCondition() }
+        .map_err(|error| DesktopError::Unavailable(format!("UIA control condition: {error}")))?;
+    let password_value = VARIANT::from(true);
+    let password_condition =
+        unsafe { automation.CreatePropertyCondition(UIA_IsPasswordPropertyId, &password_value) }
+            .map_err(|error| {
+                DesktopError::Unavailable(format!("UIA password condition: {error}"))
+            })?;
     let mut elements = Vec::new();
     let mut regions = Vec::new();
-    let mut count = 0usize;
+    let foreground = unsafe { GetForegroundWindow() };
     let windows = probe::visible_windows(bounds)?;
     for window in windows {
         if capture_plan::project_rect(window.bounds, bounds, (bounds.width, bounds.height))
@@ -176,25 +184,15 @@ fn inspect_on_worker(
                 continue;
             }
         };
-        match scan_element(
-            &automation,
-            &condition,
+
+        match find_password_regions(
+            &password_condition,
             &cache,
             &root,
             bounds,
             window.process_id,
-            0,
-            &mut count,
-            include_tree,
         ) {
-            Ok((element, mut found)) => {
-                regions.append(&mut found);
-                if include_tree {
-                    if let Some(element) = element {
-                        elements.push(element);
-                    }
-                }
-            }
+            Ok(mut found) => regions.append(&mut found),
             Err(error) if error.code().0 == E_ACCESSDENIED => {
                 return Err(DesktopError::Unavailable(
                     "an elevated visible window blocks UI Automation inspection".into(),
@@ -211,6 +209,45 @@ fn inspect_on_worker(
                 Some(window.process_id),
                 None,
             )),
+        }
+
+        let include_window_tree = include_tree
+            && (target.is_some() || window.hwnd == foreground || window.root == foreground);
+        if include_window_tree {
+            let mut count = 0usize;
+            match scan_element(
+                &control_condition,
+                &cache,
+                &root,
+                bounds,
+                window.process_id,
+                0,
+                &mut count,
+                true,
+            ) {
+                Ok((element, mut found)) => {
+                    regions.append(&mut found);
+                    if let Some(element) = element {
+                        elements.push(element);
+                    }
+                }
+                Err(error) if error.code().0 == E_ACCESSDENIED => {
+                    return Err(DesktopError::Unavailable(
+                        "an elevated visible window blocks UI Automation inspection".into(),
+                    ));
+                }
+                Err(error) if error.code().0 == E_INVALIDARG => {
+                    return Err(DesktopError::Unavailable(
+                        "a visible password control has invalid bounds".into(),
+                    ));
+                }
+                Err(_) => regions.push(redaction(
+                    window.bounds,
+                    RedactionReason::UiaPassword,
+                    Some(window.process_id),
+                    None,
+                )),
+            }
         }
         let (owner_after, root_after) = probe::owner_of(window.hwnd);
         if owner_after != window.process_id
@@ -239,9 +276,38 @@ fn cache_request(automation: &IUIAutomation) -> Result<IUIAutomationCacheRequest
     Ok(cache)
 }
 
+fn find_password_regions(
+    password_condition: &windows::Win32::UI::Accessibility::IUIAutomationCondition,
+    cache: &IUIAutomationCacheRequest,
+    root: &IUIAutomationElement,
+    capture: Rect,
+    fallback_pid: u32,
+) -> Result<Vec<RedactedRegion>, windows::core::Error> {
+    let controls = unsafe {
+        root.FindAllBuildCache(TreeScope(TreeScope_Subtree.0), password_condition, cache)
+    }?;
+    let length = unsafe { controls.Length() }?;
+    let mut count = 0usize;
+    let mut regions = Vec::new();
+    for index in 0..length {
+        let control = unsafe { controls.GetElement(index) }?;
+        let (_, mut found) = scan_element(
+            password_condition,
+            cache,
+            &control,
+            capture,
+            fallback_pid,
+            0,
+            &mut count,
+            false,
+        )?;
+        regions.append(&mut found);
+    }
+    Ok(regions)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_element(
-    automation: &IUIAutomation,
     condition: &windows::Win32::UI::Accessibility::IUIAutomationCondition,
     cache: &IUIAutomationCacheRequest,
     element: &IUIAutomationElement,
@@ -251,11 +317,11 @@ fn scan_element(
     count: &mut usize,
     include_tree: bool,
 ) -> Result<(Option<UiElement>, Vec<RedactedRegion>), windows::core::Error> {
-    *count += 1;
-    if *count > MAX_ELEMENTS || depth > MAX_DEPTH {
-        return Err(windows::core::Error::from_hresult(HRESULT(
-            0x8000_4005u32 as i32,
-        )));
+    if include_tree {
+        if *count >= MAX_ELEMENTS || depth > MAX_DEPTH {
+            return Ok((None, Vec::new()));
+        }
+        *count += 1;
     }
 
     let mut is_password =
@@ -336,15 +402,17 @@ fn scan_element(
     };
 
     // Never enumerate or cache children below a password control.
-    if !password {
+    if include_tree && !password && depth < MAX_DEPTH {
         let children = unsafe {
             element.FindAllBuildCache(TreeScope(TreeScope_Children.0), condition, cache)
         }?;
         let length = unsafe { children.Length() }?;
         for index in 0..length {
+            if *count >= MAX_ELEMENTS {
+                break;
+            }
             let child = unsafe { children.GetElement(index) }?;
             let (child_output, mut child_regions) = scan_element(
-                automation,
                 condition,
                 cache,
                 &child,
@@ -352,7 +420,7 @@ fn scan_element(
                 fallback_pid,
                 depth + 1,
                 count,
-                include_tree,
+                true,
             )?;
             regions.append(&mut child_regions);
             if let (Some(parent), Some(child)) = (&mut output, child_output) {
@@ -360,7 +428,6 @@ fn scan_element(
             }
         }
     }
-    let _ = automation;
     Ok((output, regions))
 }
 

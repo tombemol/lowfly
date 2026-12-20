@@ -5,19 +5,21 @@ use std::ffi::c_void;
 use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT},
+        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         System::Threading::{
             GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
             WaitForSingleObject,
         },
         UI::WindowsAndMessaging::{
-            EnumChildWindows, EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId,
-            IsWindowVisible,
+            EnumChildWindows, EnumWindows, GetClassNameW, GetPropW, GetWindowRect,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible,
         },
     },
-    core::BOOL,
+    core::{BOOL, PCWSTR},
 };
 
-use crate::desktop::{DesktopError, Rect, capture_plan};
+use super::PILL_PROPERTY;
+use crate::desktop::{DesktopError, Rect, capture_plan, win32::registered_hud_windows};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Window {
@@ -84,8 +86,7 @@ fn pid_of(hwnd: HWND) -> u32 {
 }
 
 struct CoreWindowSearch {
-    root: HWND,
-    pid: u32,
+    owner: Option<(u32, HWND)>,
 }
 
 unsafe extern "system" fn find_core_window(hwnd: HWND, data: LPARAM) -> BOOL {
@@ -94,8 +95,7 @@ unsafe extern "system" fn find_core_window(hwnd: HWND, data: LPARAM) -> BOOL {
     if class == "Windows.UI.Core.CoreWindow" || class == "CoreWindow" {
         let pid = pid_of(hwnd);
         if pid != 0 {
-            search.root = hwnd;
-            search.pid = pid;
+            search.owner = Some((pid, hwnd));
             return BOOL(0);
         }
     }
@@ -106,13 +106,11 @@ unsafe extern "system" fn find_core_window(hwnd: HWND, data: LPARAM) -> BOOL {
 /// caller rechecks this relation after capture because HWND ownership can move.
 pub(crate) fn owner_of(hwnd: HWND) -> (u32, HWND) {
     let host_pid = pid_of(hwnd);
-    if class_name(hwnd) != "ApplicationFrameWindow" {
+    let class = class_name(hwnd);
+    if class != "ApplicationFrameWindow" {
         return (host_pid, hwnd);
     }
-    let mut search = CoreWindowSearch {
-        root: hwnd,
-        pid: host_pid,
-    };
+    let mut search = CoreWindowSearch { owner: None };
     unsafe {
         let _ = EnumChildWindows(
             Some(hwnd),
@@ -120,11 +118,22 @@ pub(crate) fn owner_of(hwnd: HWND) -> (u32, HWND) {
             LPARAM((&mut search as *mut CoreWindowSearch) as isize),
         );
     }
-    if search.root == hwnd {
-        (host_pid, hwnd)
-    } else {
-        (search.pid, search.root)
+    resolve_window_owner(&class, host_pid, hwnd, search.owner)
+}
+
+fn resolve_window_owner(
+    class: &str,
+    host_pid: u32,
+    hwnd: HWND,
+    core_window: Option<(u32, HWND)>,
+) -> (u32, HWND) {
+    if class == "ApplicationFrameWindow"
+        && let Some((pid, root)) = core_window
+        && pid != 0
+    {
+        return (pid, root);
     }
+    (host_pid, hwnd)
 }
 
 struct WindowCollector(Vec<HWND>);
@@ -148,6 +157,14 @@ fn required_start_time(pid: u32, start: Option<u64>) -> Result<u64, DesktopError
 /// omit a window whose geometry or process identity cannot be established.
 /// Callers enter PhysicalPixels before collecting virtual desktop bounds.
 pub(crate) fn visible_windows(capture: Rect) -> Result<Vec<Window>, DesktopError> {
+    let hud_windows = registered_hud_windows()?;
+    visible_windows_with_hud_windows(capture, hud_windows.as_slice())
+}
+
+pub(crate) fn visible_windows_with_hud_windows(
+    capture: Rect,
+    hud_windows: &[isize],
+) -> Result<Vec<Window>, DesktopError> {
     let mut collector = WindowCollector(Vec::new());
     unsafe {
         EnumWindows(
@@ -158,7 +175,12 @@ pub(crate) fn visible_windows(capture: Rect) -> Result<Vec<Window>, DesktopError
     .map_err(|error| DesktopError::Unavailable(format!("EnumWindows: {error}")))?;
     let mut windows = Vec::new();
     for hwnd in collector.0 {
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+        let cloaked = is_window_cloaked(hwnd);
+        let has_pill_property = !unsafe { GetPropW(hwnd, PCWSTR(PILL_PROPERTY)) }.0.is_null();
+        let registered_hud = hud_windows.contains(&(hwnd.0 as isize));
+        if !include_window(visible, iconic, cloaked, has_pill_property, registered_hud) {
             continue;
         }
         let mut raw = RECT::default();
@@ -184,11 +206,6 @@ pub(crate) fn visible_windows(capture: Rect) -> Result<Vec<Window>, DesktopError
             continue;
         }
         let (process_id, root) = owner_of(hwnd);
-        if class_name(hwnd) == "ApplicationFrameWindow" && root == hwnd {
-            return Err(DesktopError::Unavailable(
-                "cannot identify the owner of a visible application window".into(),
-            ));
-        }
         let process_start_time = required_start_time(process_id, start_time(process_id))?;
         windows.push(Window {
             hwnd,
@@ -199,6 +216,29 @@ pub(crate) fn visible_windows(capture: Rect) -> Result<Vec<Window>, DesktopError
         });
     }
     Ok(windows)
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    result.is_ok() && cloaked != 0
+}
+
+fn include_window(
+    visible: bool,
+    iconic: bool,
+    cloaked: bool,
+    has_pill_property: bool,
+    registered_hud: bool,
+) -> bool {
+    visible && !iconic && !cloaked && !has_pill_property && !registered_hud
 }
 
 pub(crate) fn hwnd_from_raw(raw: isize) -> HWND {
@@ -239,5 +279,42 @@ mod tests {
             required_start_time(42, None),
             Err(DesktopError::Unavailable(message)) if message.contains("visible window")
         ));
+    }
+
+    #[test]
+    fn skips_hidden_minimized_cloaked_and_hud_windows_and_keeps_unresolved_frame_host() {
+        assert!(include_window(true, false, false, false, false));
+        assert!(!include_window(false, false, false, false, false));
+        assert!(!include_window(true, true, false, false, false));
+        assert!(!include_window(true, false, true, false, false));
+        assert!(!include_window(true, false, false, true, false));
+        assert!(!include_window(true, false, false, false, true));
+
+        let frame = hwnd_from_raw(0x1234);
+        let store_app_pid = 55;
+        let (owner_pid, root) = resolve_window_owner("ApplicationFrameWindow", 42, frame, None);
+        assert_eq!((owner_pid, root), (42, frame));
+        assert_ne!(owner_pid, store_app_pid);
+        assert_eq!(required_start_time(owner_pid, Some(123)).unwrap(), 123);
+
+        let core_window = hwnd_from_raw(0x5678);
+        assert_eq!(
+            resolve_window_owner(
+                "ApplicationFrameWindow",
+                42,
+                frame,
+                Some((store_app_pid, core_window))
+            ),
+            (store_app_pid, core_window)
+        );
+        assert_eq!(
+            resolve_window_owner(
+                "OrdinaryWindow",
+                42,
+                frame,
+                Some((store_app_pid, core_window))
+            ),
+            (42, frame)
+        );
     }
 }
