@@ -9,6 +9,7 @@ Assistente pessoal de IA para Windows com shell desktop em **Tauri 2 + React/Typ
 | Área / Fase | Estado | O que existe hoje no código |
 |---|---|---|
 | **Fase 0 — Auditoria e fundação** | Concluída (`a05236c`) | Arquitetura, auditoria do Freefall, modelo de ameaças, matriz de compatibilidade, roadmap e validação documental na CI. |
+| **Base Rust (Stage 1)** | Importada | Fork nativo `lymvista/DeskDive` v0.4.1 em `apps/lowfly/`, mantendo o nome upstream `deskdive`; o protótipo Tauri e `vendor/freefall` permanecem disponíveis durante a migração. |
 | **Fase 1 — MVP offline** | **GO local** (`f4e3b1e`, `3d6c6c6`) | UI React/Tauri própria em `pt-BR`, host Rust supervisionando o motor Python em `127.0.0.1` com token de 256 bits e prova HMAC por sessão, cliente `freefall-windows` exclusivo em `--fake --mode dry-run`, histórico mínimo em SQLite (`history.sqlite`, sem texto do pedido), botão `STOP` e encerramento limpo do processo filho. |
 | **Fase 2 — Chat Ollama local** | Experimental (**NO-GO**) (`cf65201`) | Bridge textual `apps/desktop/engine/ollama_chat.py` via `OpenAICompatibleProvider.stream()` com `images=()` e `tools=()`, listagem em `127.0.0.1:11434/api/tags` omitindo modelos com `remote_host`, `remote_model`, tags `cloud` ou sem tamanho local positivo. Testado com fixtures HTTP; ainda não exercitado contra servidor e modelo Ollama reais neste ambiente. |
 | **Fase 2 — Codex CLI** | Diagnóstico (**NO-GO**) (`f179dd5`) | Verifica `codex --version` e `codex login status` pelo CLI oficial, sem enviar prompts e sem ler arquivos de credenciais. Chat permanece bloqueado até haver garantia preventiva de zero ferramentas e validação nativa de ACL no Windows. |
@@ -25,6 +26,7 @@ flowchart LR
     BRIDGE -->|127.0.0.1:11434| OLLAMA[Servidor Ollama local\napós consentimento da sessão]
 ```
 
+- **Base Rust (`apps/lowfly/`):** fork de `lymvista/DeskDive` v0.4.1, com nome de pacote/binário `deskdive` preservado para facilitar atualizações upstream. O código importado mantém sua licença MIT e os avisos de terceiros do upstream.
 - **Interface (`apps/desktop/src/`):** React `19.3.1`, TypeScript `7.1.2` (`strict`), Vite `8.4.4` e `@tauri-apps/api` `2.13.0`. Não acessa WebSocket do motor nem APIs de sistema diretamente; usa apenas comandos Tauri tipados (`app_snapshot`, `list_history`, `start_demo_task`, `list_ollama_models`, `start_ollama_chat`, `codex_cli_status`, `stop_task`).
 - **Host nativo (`apps/desktop/src-tauri/`):** Rust (`edition = 2024`, `rust-version = 1.92`, `tauri = 2.13.1`, `rusqlite = 0.44.0` com SQLite embutido, `unsafe_code = "forbid"`). Isola o ambiente dos subprocessos, valida entradas e consentimento, grava apenas metadados no SQLite (`started_at`, `finished_at`, `status`, `duration_ms`, `provider`, `mode`) e encerra processos filhos no `STOP` ou no fechamento da janela.
 - **Motor e bridges (`vendor/freefall/` e `apps/desktop/engine/`):** o fluxo Demo usa o cérebro Python do Freefall e o cliente Rust `freefall-windows --fake --mode dry-run` com configuração isolada (`fake:demo`). O chat Ollama chama diretamente `OpenAICompatibleProvider.stream()` em processo Python dedicado, sem iniciar `freefall run`, captura ou UI Automation.
@@ -35,6 +37,7 @@ flowchart LR
 lowfly/
 ├── .github/                  # CI Windows + scan de segredos e templates de PR/issue
 ├── apps/
+│   ├── lowfly/              # Base Rust nativa DeskDive (Stage 1)
 │   └── desktop/
 │       ├── engine/           # Bridge textual local do Ollama e testes unitários Python
 │       ├── src/              # Interface React + TypeScript strict + CSS
@@ -109,13 +112,19 @@ npm --prefix apps/desktop run build
 # Testes e linter do host Tauri em Rust
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+
+# Base Rust DeskDive em apps/lowfly
+cargo build --manifest-path apps/lowfly/Cargo.toml --locked
+cargo test --manifest-path apps/lowfly/Cargo.toml --locked
+cargo clippy --manifest-path apps/lowfly/Cargo.toml --locked --all-targets -- -D warnings
 ```
 
-O workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) executa três jobs em `push` e `pull_request`:
+O workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) executa quatro jobs em `push` e `pull_request`:
 
 1. **`secret-scan` (`ubuntu-latest`):** varre todo o histórico Git com `gitleaks`.
 2. **`documentation` (`windows-latest`):** executa `./scripts/ci/check-docs.ps1`.
-3. **`windows-mvp` (`windows-latest`):** audita dependências (`npm audit`, `pip-audit`, `cargo audit`), compila frontend e cliente Windows fixado, executa testes Python, Rust e `scripts/ci/test-demo.py`, além de `cargo clippy`.
+3. **`windows-lowfly-core` (`windows-latest`):** executa testes e `cargo clippy` para a base Rust em `apps/lowfly/`.
+4. **`windows-mvp` (`windows-latest`):** audita dependências (`npm audit`, `pip-audit`, `cargo audit`), compila frontend e cliente Windows fixado, executa testes Python, Rust e `scripts/ci/test-demo.py`, além de `cargo clippy`.
 
 ## Segurança e privacidade
 

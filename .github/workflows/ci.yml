@@ -39,6 +39,19 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/check-docs.ps1
 
+  windows-lowfly-core:
+    runs-on: windows-latest
+    env:
+      CARGO_BUILD_JOBS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Test DeskDive Rust base
+        run: cargo test --manifest-path apps/lowfly/Cargo.toml --locked
+
+      - name: Lint DeskDive Rust base
+        run: cargo clippy --manifest-path apps/lowfly/Cargo.toml --locked --all-targets -- -D warnings
+
   windows-mvp:
     runs-on: windows-latest
     steps:
