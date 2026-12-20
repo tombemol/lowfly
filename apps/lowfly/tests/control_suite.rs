@@ -75,6 +75,8 @@ async fn capture_excludes_the_hud_and_restores_even_after_a_backend_error() {
         .observe(CaptureRequest {
             monitor_id: Some("missing".into()),
             max_size: None,
+            target_process: None,
+            include_ui_tree: false,
         })
         .await;
     assert!(matches!(
@@ -6481,6 +6483,8 @@ async fn focus_window_does_not_retry_a_refused_id_with_an_ambiguous_title() {
         app: None,
         editable: None,
         bounds: None,
+        process_id: None,
+        process_start_time: None,
     }));
     let mut desktop = FocusDesktopWrapper::new(fake);
     desktop.refuse_activation = true;
@@ -6529,6 +6533,8 @@ async fn focus_window_reports_ambiguity_even_when_one_matching_window_is_active(
         app: Some("Editor".into()),
         editable: None,
         bounds: None,
+        process_id: None,
+        process_start_time: None,
     }));
     let desktop = Arc::new(FocusDesktopWrapper::new(fake));
     let control = start_control(
@@ -6587,6 +6593,8 @@ async fn focus_window_prefers_higher_tier_window_over_active_app_match_and_verif
         app: Some("Editor".into()),
         editable: None,
         bounds: None,
+        process_id: None,
+        process_start_time: None,
     }));
     let desktop = Arc::new(FocusDesktopWrapper::new(fake));
     let control = start_control(
@@ -6649,6 +6657,8 @@ async fn focus_window_refreshes_stale_cached_observation_before_already_focused_
         app: Some("ClassA".into()),
         editable: None,
         bounds: Some(desktop_bounds),
+        process_id: None,
+        process_start_time: None,
     }));
     let desktop = Arc::new(FocusDesktopWrapper::new(fake.clone()));
     let control = start_control(
@@ -6682,6 +6692,8 @@ async fn focus_window_refreshes_stale_cached_observation_before_already_focused_
             app: Some("ClassB".into()),
             editable: None,
             bounds: Some(desktop_bounds),
+            process_id: None,
+            process_start_time: None,
         }));
 
         let result = submit(&control, semantic("focus_window", "Window A"))
@@ -6730,6 +6742,8 @@ async fn focus_window_contradicts_when_post_activation_focus_lands_on_wrong_wind
             app: Some("Chrome_WidgetWin_1".into()),
             editable: None,
             bounds: None,
+            process_id: None,
+            process_start_time: None,
         },
         WindowInfo {
             id: "0x30".into(),
@@ -6737,6 +6751,8 @@ async fn focus_window_contradicts_when_post_activation_focus_lands_on_wrong_wind
             app: Some("EditorWindow".into()),
             editable: None,
             bounds: None,
+            process_id: None,
+            process_start_time: None,
         },
     ] {
         let io = Arc::new(Harness::default());
@@ -6761,6 +6777,8 @@ async fn focus_window_contradicts_when_post_activation_focus_lands_on_wrong_wind
             app: Some("Chrome_WidgetWin_1".into()),
             editable: None,
             bounds: None,
+            process_id: None,
+            process_start_time: None,
         }));
         let desktop = Arc::new(FocusDesktopWrapper::new(fake));
         *desktop.post_focus_override.lock().unwrap() = Some(wrong_window);
@@ -6860,6 +6878,8 @@ async fn focus_window_recaptures_when_focus_shifts_during_window_enumeration() {
         app: Some("ClassA".into()),
         editable: None,
         bounds: None,
+        process_id: None,
+        process_start_time: None,
     }));
     let desktop = Arc::new(FocusDesktopWrapper::new(fake.clone()));
     // Shift foreground focus externally while list_windows() is running, with
@@ -6870,6 +6890,8 @@ async fn focus_window_recaptures_when_focus_shifts_during_window_enumeration() {
         app: Some("ClassB".into()),
         editable: None,
         bounds: None,
+        process_id: None,
+        process_start_time: None,
     });
     let control = start_control(
         config(),

@@ -42,12 +42,26 @@ struct Slot {
     frame: Option<Arc<RgbaImage>>,
     active_window: Option<WindowInfo>,
     pointer: Option<PointerState>,
+    ui_elements: Vec<UiElement>,
+    redacted_regions: Vec<RedactedRegion>,
 }
 
 pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn core(&self) -> &DesktopCore;
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError>;
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError>;
+    fn capture_with_context(
+        &self,
+        bounds: Rect,
+        _request: &CaptureRequest,
+    ) -> Result<CaptureOutput, DesktopError> {
+        Ok(CaptureOutput {
+            frame: self.capture(bounds)?,
+            active_window: self.active_window()?,
+            ui_elements: Vec::new(),
+            redacted_regions: Vec::new(),
+        })
+    }
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError>;
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError>;
     fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError>;
@@ -140,6 +154,8 @@ impl DesktopCore {
                     monitors: slot.meta.monitors.clone(),
                     active_window: slot.active_window.clone(),
                     pointer: slot.pointer,
+                    ui_elements: slot.ui_elements.clone(),
+                    redacted_regions: slot.redacted_regions.clone(),
                 })
             })
             .collect()
@@ -202,12 +218,21 @@ fn observe_inner(
         return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));
     }
 
-    let frame = driver.capture(bounds)?;
+    let output = driver.capture_with_context(bounds, &request)?;
+    let mut frame = output.frame;
     let captured_at = Instant::now();
-    let active_window = driver.active_window()?;
+    let active_window = output.active_window;
+    let mut ui_elements = output.ui_elements;
+    let mut redacted_regions = output.redacted_regions;
     if frame.dimensions() != (bounds.width, bounds.height) || monitors != driver.monitors()? {
         return Err(DesktopError::Backend("capture geometry".into()));
     }
+    let source_size = frame.dimensions();
+    for region in &mut redacted_regions {
+        region.frame_bounds = capture_plan::project_rect(region.bounds, bounds, source_size);
+    }
+    capture_plan::project_ui_elements(&mut ui_elements, bounds, source_size);
+    redact::paint(&mut frame, bounds, &redacted_regions);
     let pointer = driver.pointer()?.and_then(|(x, y, left, right)| {
         Some(PointerState {
             point: NormPoint::from_pixel(bounds, x, y).ok()?,
@@ -220,7 +245,7 @@ fn observe_inner(
             },
         })
     });
-    let frame = if frame.width() > w || frame.height() > h {
+    let mut frame = if frame.width() > w || frame.height() > h {
         let scale =
             (f64::from(w) / f64::from(frame.width())).min(f64::from(h) / f64::from(frame.height()));
         let scaled = |n| (f64::from(n) * scale).round().max(1.0) as u32;
@@ -233,6 +258,16 @@ fn observe_inner(
     } else {
         frame
     };
+    let output_size = frame.dimensions();
+    if output_size != source_size {
+        for region in &mut redacted_regions {
+            region.frame_bounds = region
+                .frame_bounds
+                .and_then(|rect| capture_plan::project_local_rect(rect, source_size, output_size));
+        }
+        capture_plan::project_ui_elements_local(&mut ui_elements, source_size, output_size);
+        redact::paint_frame_bounds(&mut frame, &redacted_regions);
+    }
     if !publish {
         return Ok(Observation {
             observation_id: 0,
@@ -242,6 +277,8 @@ fn observe_inner(
             monitors,
             active_window,
             pointer,
+            ui_elements,
+            redacted_regions,
         });
     }
     let core = driver.core();
@@ -254,6 +291,8 @@ fn observe_inner(
         monitors,
         active_window,
         pointer,
+        ui_elements: ui_elements.clone(),
+        redacted_regions: redacted_regions.clone(),
     };
     history.retain(|o| o.meta.monitors == obs.monitors);
     if history.len() == HISTORY_LEN {
@@ -290,6 +329,8 @@ fn observe_inner(
         frame: cache.then(|| obs.frame.clone()),
         active_window: obs.active_window.clone(),
         pointer: obs.pointer,
+        ui_elements: obs.ui_elements.clone(),
+        redacted_regions: obs.redacted_regions.clone(),
     });
     Ok(obs)
 }

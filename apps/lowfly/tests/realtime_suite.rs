@@ -520,6 +520,8 @@ async fn image_is_a_conversation_item_without_pcm_and_microphone_keeps_its_rate_
                 monitors: vec![],
                 active_window: None,
                 pointer: None,
+                ui_elements: Vec::new(),
+                redacted_regions: Vec::new(),
             },
         })
         .unwrap();

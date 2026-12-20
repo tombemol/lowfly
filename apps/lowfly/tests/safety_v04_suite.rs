@@ -517,6 +517,8 @@ async fn review_and_confirmation_ignore_cached_pixels_and_mcp_capture_options() 
     let mcp = CaptureRequest {
         monitor_id: Some("remote".into()),
         max_size: None,
+        target_process: None,
+        include_ui_tree: false,
     };
     control.observe(mcp.clone()).await.unwrap();
     desktop.io.pixel.store(200, Ordering::Relaxed);
@@ -974,6 +976,8 @@ async fn selected_monitor_survives_risk_capture_preview_and_confirmation() {
     let selected = CaptureRequest {
         monitor_id: Some("screen--20".into()),
         max_size: None,
+        target_process: None,
+        include_ui_tree: false,
     };
     let client = CaptureRequest {
         max_size: Some((20, 20)),

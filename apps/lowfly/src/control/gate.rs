@@ -567,6 +567,8 @@ mod tests {
             monitors: vec![],
             active_window: None,
             pointer: None,
+            ui_elements: Vec::new(),
+            redacted_regions: Vec::new(),
         }
     }
 

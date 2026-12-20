@@ -1,9 +1,12 @@
 //! Physical-pixel Win32 desktop. No window handles cross thread boundaries.
 
+mod capture;
 mod focus;
 pub(crate) mod gdi;
 mod input;
 mod launcher;
+mod probe;
+mod uia;
 
 use std::{
     io,
@@ -37,6 +40,7 @@ pub struct Win32Desktop {
     capabilities: Capabilities,
     keys: Arc<Mutex<input::Keys>>,
     launcher: Arc<launcher::Launcher>,
+    hud_excluded: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn backend(error: io::Error) -> DesktopError {
@@ -46,14 +50,16 @@ fn backend(error: io::Error) -> DesktopError {
 impl Win32Desktop {
     pub fn new() -> Result<Self, DesktopError> {
         let monitoring = input::Hooks::install().is_ok();
+        let exclusion_confirmed = probe_exclusion();
         let desktop = Self {
             core: Arc::default(),
             capabilities: Capabilities {
                 capture: true,
-                capture_exclusion: probe_exclusion(),
+                capture_exclusion: exclusion_confirmed,
                 input_injection: true,
                 physical_input_monitoring: monitoring,
                 keyboard_confirmation: false,
+                ui_automation_redaction: true,
                 intervention: monitoring.then_some(crate::desktop::InterventionCapability {
                     source: crate::desktop::InterventionSource::Win32LowLevelHook,
                     relinquishment_bound: std::time::Duration::from_millis(100),
@@ -61,6 +67,7 @@ impl Win32Desktop {
             },
             keys: Arc::default(),
             launcher: Arc::new(launcher::Launcher::discover()),
+            hud_excluded: Arc::new(std::sync::atomic::AtomicBool::new(exclusion_confirmed)),
         };
         desktop.monitors()?;
         // Probe the actual input desktop. A service may have display metrics
@@ -78,6 +85,12 @@ impl Win32Desktop {
     /// Start one local application without passing arguments to a shell.
     pub async fn launch_app(&self, target: &str) -> Result<(), DesktopError> {
         self.launcher.launch(target).await
+    }
+
+    /// Set after the overlay confirms its current native capture affinity.
+    pub fn set_hud_excluded(&self, excluded: bool) {
+        self.hud_excluded
+            .store(excluded, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -257,6 +270,23 @@ impl Driver for Win32Desktop {
         Dib::capture(bounds).map_err(backend)
     }
 
+    fn capture_with_context(
+        &self,
+        bounds: Rect,
+        request: &CaptureRequest,
+    ) -> Result<CaptureOutput, DesktopError> {
+        let hud_excluded = self.hud_excluded.load(std::sync::atomic::Ordering::Acquire);
+        let frame = capture::capture(bounds, request, hud_excluded)?;
+        let (ui_elements, redacted_regions) =
+            uia::inspect(bounds, request.include_ui_tree, request.target_process)?;
+        Ok(CaptureOutput {
+            frame,
+            active_window: self.active_window()?,
+            ui_elements,
+            redacted_regions,
+        })
+    }
+
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
         let _pixels = PhysicalPixels::enter().map_err(backend)?;
         unsafe {
@@ -273,6 +303,14 @@ impl Driver for Win32Desktop {
                 title: String::from_utf16_lossy(&title[..length as usize]),
                 app: window_class(hwnd),
                 bounds: (GetWindowRect(hwnd, &mut bounds) != 0).then(|| rect(bounds)),
+                process_id: {
+                    let (pid, _) = probe::owner_of(probe::hwnd_from_raw(hwnd as isize));
+                    (pid != 0).then_some(pid)
+                },
+                process_start_time: {
+                    let (pid, _) = probe::owner_of(probe::hwnd_from_raw(hwnd as isize));
+                    probe::start_time(pid)
+                },
             }))
         }
     }
@@ -338,5 +376,53 @@ impl Driver for Win32Desktop {
 
     async fn focus_window_by_id(&self, id: &str) -> Result<bool, DesktopError> {
         focus::focus_window_by_id(id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::DesktopBackend;
+
+    #[test]
+    fn wda_exclude_from_capture_is_applied_and_read_back() {
+        let Ok(_pixels) = PhysicalPixels::enter() else {
+            return;
+        };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            return;
+        }
+        assert!(exclude_from_capture(hwnd));
+        unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[tokio::test]
+    async fn desktop_initializes_and_observes_a_frame_when_interactive_capture_is_available() {
+        let Ok(desktop) = Win32Desktop::new() else {
+            return;
+        };
+        let Ok(observation) = desktop.observe(CaptureRequest::default()).await else {
+            return;
+        };
+        assert_eq!(
+            observation.frame.dimensions(),
+            (observation.bounds.width, observation.bounds.height)
+        );
     }
 }

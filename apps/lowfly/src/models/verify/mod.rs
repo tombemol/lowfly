@@ -187,6 +187,8 @@ mod tests {
             monitors: vec![],
             active_window: None,
             pointer: None,
+            ui_elements: Vec::new(),
+            redacted_regions: Vec::new(),
         };
         let mut after = before.clone();
         after.observation_id = 2;
@@ -244,6 +246,8 @@ mod tests {
                 monitors: vec![],
                 active_window: None,
                 pointer: None,
+                ui_elements: Vec::new(),
+                redacted_regions: Vec::new(),
             };
             let mut after = before.clone();
             after.observation_id = 2;

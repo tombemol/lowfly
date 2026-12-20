@@ -49,6 +49,8 @@ fn window(id: &str, title: &str) -> WindowInfo {
         title: title.into(),
         app: Some("Files".into()),
         bounds: None,
+        process_id: None,
+        process_start_time: None,
     }
 }
 

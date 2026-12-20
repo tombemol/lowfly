@@ -226,6 +226,8 @@ mod tests {
             title: title.into(),
             app: Some(app.into()),
             bounds: None,
+            process_id: None,
+            process_start_time: None,
         };
         let firefox = window("FireFox", "Inbox");
         let chrome = window("org.chromium.Chromium", "Draft");
@@ -323,6 +325,8 @@ mod tests {
             title: "Inbox".into(),
             app: Some("Firefox".into()),
             bounds: None,
+            process_id: None,
+            process_start_time: None,
         };
         for text in [
             "select all and press delete",

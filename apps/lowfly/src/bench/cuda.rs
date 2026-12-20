@@ -46,6 +46,8 @@ fn fixture(state: &str, id: u64) -> Observation {
             right: false,
             scroll: 0,
         }),
+        ui_elements: Vec::new(),
+        redacted_regions: Vec::new(),
     }
 }
 

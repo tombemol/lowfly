@@ -109,6 +109,8 @@ async fn cropped_observation_keeps_original_bounds_and_expires_on_dpi_change() {
     let mut req = CaptureRequest {
         monitor_id: Some("right".into()),
         max_size: None,
+        target_process: None,
+        include_ui_tree: false,
     };
     let full = d.observe(req.clone()).await.unwrap();
     assert_eq!(full.frame.get_pixel(0, 0).0, [40, 80, 120, 255]);
@@ -651,6 +653,8 @@ mod wayland_tests {
             .observe(CaptureRequest {
                 monitor_id: None,
                 max_size: Some((480, 270)),
+                target_process: None,
+                include_ui_tree: false,
             })
             .await
             .unwrap();
@@ -739,6 +743,8 @@ mod x11_tests {
             .observe(CaptureRequest {
                 monitor_id: None,
                 max_size: Some((480, 270)),
+                target_process: None,
+                include_ui_tree: false,
             })
             .await
             .unwrap();
@@ -954,6 +960,8 @@ mod x11_tests {
             .observe(CaptureRequest {
                 monitor_id: Some("right".into()),
                 max_size: Some((280, 300)),
+                target_process: None,
+                include_ui_tree: false,
             })
             .await
             .unwrap();

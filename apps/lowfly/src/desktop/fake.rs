@@ -253,6 +253,7 @@ impl Driver for FakeDesktop {
             input_injection: true,
             physical_input_monitoring: true,
             keyboard_confirmation: false,
+            ui_automation_redaction: false,
             intervention: Some(crate::desktop::InterventionCapability {
                 source: crate::desktop::InterventionSource::Fake,
                 relinquishment_bound: std::time::Duration::from_millis(50),
@@ -285,6 +286,8 @@ impl Driver for FakeDesktop {
             app: chosen.class.clone().or_else(|| chosen.app.clone()),
             editable: None,
             bounds: Some(bounds),
+            process_id: None,
+            process_start_time: None,
         });
         Ok(true)
     }

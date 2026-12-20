@@ -27,6 +27,8 @@ async fn retained_4k_ids_resolve_after_pixel_eviction() {
             .observe(CaptureRequest {
                 monitor_id: Some(display.id.clone()),
                 max_size: None,
+                target_process: None,
+                include_ui_tree: false,
             })
             .await
             .unwrap();
