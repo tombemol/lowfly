@@ -100,7 +100,7 @@ A disponibilidade de áudio, visão, ferramentas e execução depende do adaptad
 
 O exemplo [`local-rx580-ptbr.toml`](apps/lowfly/examples/local-rx580-ptbr.toml) configura `llama.cpp` com Vulkan, `Qwen3VL-2B-Instruct-Q4_K_M.gguf`, uma vaga paralela e cache KV Q8, usando `E:\lowfly-runtime` como diretório sugerido pelo launcher. A configuração inclui Whisper local e TTS WinRT em `pt-BR`. Em Ollama, escolha um modelo local sem a tag `:cloud` para manter essa rota no próprio computador.
 
-No hardware de referência **AMD Radeon RX 580 4 GB**, foram observados cerca de 9 s para iniciar o worker Vulkan, aproximadamente 28 tokens/s na checagem de capacidade e cerca de 1 s na verificação do Whisper. Esses números registram verificações pontuais do preset, não uma promessa de desempenho. Conversas de voz ao vivo ponta a ponta ainda dependem de execução pelo usuário no ambiente de destino.
+Nos testes deste repositório em uma **AMD Radeon RX 580 4 GB** (Vulkan), o worker `llama-server` com `Qwen3VL-2B-Instruct-Q4_K_M.gguf` respondeu uma requisição multimodal em ~3,6 s (~11,8 tokens/s na geração, após carregamento em memória), e o `whisper-server` em CPU (`-t 8` com `ggml-large-v3-turbo-q5_0.bin`) transcreveu um áudio PT-BR de 6,2 s em ~16,9 s (modelos menores como `small` e `base` reduzem esse tempo). A inicialização completa em modo voz + HUD via launcher atingiu `Listening` e concluiu com código de saída `0`; conversas faladas pelo microfone ponta a ponta ainda dependem da interação ao vivo no ambiente de destino.
 
 ## Instalação e onboarding no Windows
 
@@ -144,10 +144,10 @@ O fluxo recomendado usa os scripts PowerShell da pasta `scripts`. Configure prim
 5. Inicie a aplicação usando a configuração criada:
 
    ```powershell
-   .\scripts\run-lowfly.ps1
+   .\scripts\run-lowfly.ps1 -Release
    ```
 
-   Para uma sessão sem entrada e saída de áudio, use `.scriptsun-lowfly.ps1 -TextOnly`. O runtime pode ser definido por `LOWFLY_RUNTIME_DIR`; sem essa variável, o launcher prioriza `E:\lowfly-runtime` quando ela existe e usa `~\.config\lowfly\runtime` como padrão.
+   Para uma sessão sem entrada e saída de áudio, use `.\scripts\run-lowfly.ps1 -Release -TextOnly`. O runtime pode ser definido por `LOWFLY_RUNTIME_DIR`; sem essa variável, o launcher prioriza `E:\lowfly-runtime` quando ela existe e usa `~\.config\lowfly\runtime` como padrão.
 
 ## Referência de comandos CLI
 
