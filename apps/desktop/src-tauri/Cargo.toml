@@ -1,8 +1,8 @@
 [package]
-name = "tenet-desktop"
+name = "lowfly-desktop"
 version = "0.1.0"
-description = "TENET Desktop Windows assistant"
-authors = ["TENET contributors"]
+description = "LowFly Windows Voice & Vision Assistant"
+authors = ["LowFly contributors"]
 edition = "2024"
 rust-version = "1.92"
 

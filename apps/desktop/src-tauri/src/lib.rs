@@ -1,1437 +1,1559 @@
-use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     env, fs,
-    io::{BufRead, BufReader, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
-use tauri::{Emitter, Manager, State};
+use tauri::{Manager, RunEvent};
 
-const ENGINE_START_TIMEOUT: Duration = Duration::from_secs(20);
-const TASK_TIMEOUT_SECONDS: &str = "35";
-const OLLAMA_CHAT_TIMEOUT: Duration = Duration::from_secs(310);
-const HISTORY_LIMIT: i64 = 12;
+const PROCESS_POLL: Duration = Duration::from_millis(25);
+const WORKER_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct EngineInfo {
-    status: String,
-    provider: String,
-    mode: String,
-    message: String,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CodexCliStatus {
-    available: bool,
-    authenticated: bool,
-    version: Option<String>,
-    message: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AppSnapshot {
-    engine: EngineInfo,
-    active_task_id: Option<i64>,
+struct WorkerStatus {
+    name: String,
+    endpoint: String,
+    state: String,
+    latency_ms: Option<u64>,
+    binary_exists: bool,
+    model_exists: bool,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct HistoryTask {
-    id: i64,
-    started_at: String,
-    status: String,
-    duration_ms: Option<i64>,
-    provider: String,
-    mode: String,
+struct ProviderInfo {
+    name: String,
+    kind: String,
+    model: Option<String>,
+    endpoint: Option<String>,
+    language: Option<String>,
+    credential_name: Option<String>,
+    credential_configured: bool,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct TaskEvent {
-    task_id: i64,
-    status: String,
-    message: Option<String>,
-    duration_ms: Option<i64>,
+struct RecentTurn {
+    role: String,
+    text: String,
+    timestamp: Option<String>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogNotice {
+    level: String,
+    text: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DashboardState {
+    lowfly_available: bool,
+    config_exists: bool,
+    daemon_running: bool,
+    session_state: String,
+    execution_mode: String,
+    muted: bool,
+    active_route: Option<String>,
+    hud_anchor: String,
+    hud_style: String,
+    locale: String,
+    providers: Vec<ProviderInfo>,
+    workers: Vec<WorkerStatus>,
+    credentials: Vec<String>,
+    history: Vec<RecentTurn>,
+    notices: Vec<LogNotice>,
+    runtime_dir: String,
+    whisper_binary_exists: bool,
+    whisper_model_exists: bool,
+    llama_binary_exists: bool,
+    llama_model_exists: bool,
+    config_path: String,
+}
+
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OllamaModel {
     name: String,
     size_bytes: Option<u64>,
 }
 
-#[derive(Deserialize)]
-struct OllamaModelsResponse {
-    models: Vec<OllamaModel>,
+struct ProcessResult {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
 }
 
-#[derive(Serialize)]
-struct OllamaChatInput<'a> {
-    model: &'a str,
-    messages: &'a [OllamaChatMessage],
-}
+pub fn run() {
+    let port_file = desktop_port_file();
+    if focus_existing_instance(&port_file) {
+        return;
+    }
 
-#[derive(Clone, Deserialize, Serialize)]
-struct OllamaChatMessage {
-    role: String,
-    content: String,
-}
+    let listener = bind_desktop_listener(&port_file);
+    let cleanup_file = port_file.clone();
+    let listener_port = listener
+        .as_ref()
+        .and_then(|(listener, _)| listener.local_addr().ok().map(|a| a.port()));
 
-#[derive(Deserialize)]
-struct OllamaBridgeError {
-    #[serde(rename = "type")]
-    kind: String,
-    message: String,
-}
-
-#[derive(Deserialize)]
-struct OllamaBridgeEvent {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    text: String,
-    #[serde(default)]
-    message: String,
-}
-
-struct EngineRuntime {
-    info: EngineInfo,
-    url: Option<String>,
-    token: Option<String>,
-    child: Option<Child>,
-}
-
-struct ActiveTask {
-    id: i64,
-    child: Arc<Mutex<Child>>,
-    stopping: Arc<AtomicBool>,
-    started: Instant,
-}
-
-struct DesktopState {
-    root: PathBuf,
-    data_dir: PathBuf,
-    engine: Mutex<EngineRuntime>,
-    active_task: Mutex<Option<ActiveTask>>,
-    db: Mutex<Connection>,
-}
-
-impl DesktopState {
-    fn new(root: PathBuf, data_dir: PathBuf) -> Result<Self, String> {
-        fs::create_dir_all(&data_dir)
-            .map_err(|e| format!("Não foi possível criar os dados locais: {e}"))?;
-        let db = Connection::open(data_dir.join("history.sqlite"))
-            .map_err(|e| format!("Não foi possível abrir o histórico local: {e}"))?;
-        db.busy_timeout(Duration::from_secs(3))
-            .map_err(|e| format!("Não foi possível configurar o histórico: {e}"))?;
-        db.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS tasks (
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
-               started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-               finished_at TEXT,
-               status TEXT NOT NULL CHECK (status IN ('running','completed','stopped','error','interrupted')),
-               duration_ms INTEGER,
-               provider TEXT NOT NULL DEFAULT 'Demo local',
-               mode TEXT NOT NULL DEFAULT 'dry-run'
-             );
-             UPDATE tasks SET status='interrupted', finished_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-               WHERE status='running';",
-        )
-        .map_err(|e| format!("Não foi possível preparar o histórico local: {e}"))?;
-
-        Ok(Self {
-            root,
-            data_dir,
-            engine: Mutex::new(EngineRuntime {
-                info: EngineInfo {
-                    status: "starting".into(),
-                    provider: "Demo local".into(),
-                    mode: "dry-run".into(),
-                    message: "Iniciando motor local".into(),
-                },
-                url: None,
-                token: None,
-                child: None,
-            }),
-            active_task: Mutex::new(None),
-            db: Mutex::new(db),
+    tauri::Builder::default()
+        .setup(move |app| {
+            if let Some((listener, port_file)) = listener {
+                let handle = app.handle().clone();
+                thread::spawn(move || desktop_listener_loop(listener, port_file, handle));
+            }
+            Ok(())
         })
-    }
-
-    fn update_engine(&self, info: EngineInfo, url: Option<String>, token: Option<String>) {
-        if let Ok(mut engine) = self.engine.lock() {
-            engine.info = info;
-            engine.url = url;
-            engine.token = token;
-        }
-    }
-
-    fn insert_task(&self, provider: &str, mode: &str) -> Result<i64, String> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| "Histórico indisponível".to_string())?;
-        db.execute(
-            "INSERT INTO tasks(status, provider, mode) VALUES ('running', ?1, ?2)",
-            params![provider, mode],
-        )
-        .map_err(|e| format!("Não foi possível registrar a tarefa: {e}"))?;
-        Ok(db.last_insert_rowid())
-    }
-
-    fn finish_task(&self, id: i64, status: &str, duration: Duration) {
-        if let Ok(db) = self.db.lock() {
-            let _ = db.execute(
-                "UPDATE tasks SET status=?1, finished_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), duration_ms=?2 WHERE id=?3",
-                params![status, duration.as_millis().min(i64::MAX as u128) as i64, id],
-            );
-        }
-    }
-
-    fn history(&self) -> Result<Vec<HistoryTask>, String> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| "Histórico indisponível".to_string())?;
-        let mut statement = db
-            .prepare("SELECT id, started_at, status, duration_ms, provider, mode FROM tasks ORDER BY id DESC LIMIT ?1")
-            .map_err(|e| format!("Não foi possível ler o histórico: {e}"))?;
-        let rows = statement
-            .query_map([HISTORY_LIMIT], |row| {
-                Ok(HistoryTask {
-                    id: row.get(0)?,
-                    started_at: row.get(1)?,
-                    status: row.get(2)?,
-                    duration_ms: row.get(3)?,
-                    provider: row.get(4)?,
-                    mode: row.get(5)?,
-                })
-            })
-            .map_err(|e| format!("Não foi possível ler o histórico: {e}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Não foi possível ler o histórico: {e}"))
-    }
-
-    fn shutdown(&self) {
-        if let Ok(mut active) = self.active_task.lock()
-            && let Some(task) = active.take()
-        {
-            task.stopping.store(true, Ordering::SeqCst);
-            if let Ok(mut child) = task.child.lock() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            self.finish_task(task.id, "interrupted", task.started.elapsed());
-        }
-        if let Ok(mut engine) = self.engine.lock()
-            && let Some(mut child) = engine.child.take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-#[tauri::command]
-fn app_snapshot(state: State<'_, Arc<DesktopState>>) -> AppSnapshot {
-    let engine = state
-        .engine
-        .lock()
-        .map(|engine| engine.info.clone())
-        .unwrap_or(EngineInfo {
-            status: "error".into(),
-            provider: "Demo local".into(),
-            mode: "dry-run".into(),
-            message: "Estado do motor indisponível".into(),
-        });
-    let active_task_id = state
-        .active_task
-        .lock()
-        .ok()
-        .and_then(|active| active.as_ref().map(|task| task.id));
-    AppSnapshot {
-        engine,
-        active_task_id,
-    }
-}
-
-#[tauri::command]
-fn list_history(state: State<'_, Arc<DesktopState>>) -> Result<Vec<HistoryTask>, String> {
-    state.history()
-}
-
-#[tauri::command]
-async fn list_ollama_models(
-    state: State<'_, Arc<DesktopState>>,
-) -> Result<Vec<OllamaModel>, String> {
-    let root = state.root.clone();
-    let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || ollama_models(&root, &data_dir))
-        .await
-        .map_err(|_| "Não foi possível consultar o Ollama local.".to_string())?
-}
-
-#[tauri::command]
-async fn codex_cli_status() -> CodexCliStatus {
-    tauri::async_runtime::spawn_blocking(probe_codex_cli)
-        .await
-        .unwrap_or(CodexCliStatus {
-            available: false,
-            authenticated: false,
-            version: None,
-            message: "Não foi possível verificar o Codex CLI.".into(),
-        })
-}
-
-fn ollama_models(root: &Path, data_dir: &Path) -> Result<Vec<OllamaModel>, String> {
-    let python = python_path(root);
-    let script = ollama_bridge_path(root);
-    if !python.is_file() || !script.is_file() {
-        return Err("Bridge Python do TENET ausente. Consulte o README de desenvolvimento.".into());
-    }
-    let mut command = Command::new(python);
-    command
-        .arg("-B")
-        .arg("-u")
-        .arg(script)
-        .arg("list")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    apply_isolated_python_environment(&mut command, data_dir)?;
-    let output = command
-        .output()
-        .map_err(|_| "Não foi possível consultar o Ollama local.".to_string())?;
-    if !output.status.success() {
-        let message = serde_json::from_slice::<OllamaBridgeError>(&output.stdout)
-            .ok()
-            .filter(|event| event.kind == "error")
-            .map(|event| event.message.chars().take(220).collect::<String>());
-        return Err(message.unwrap_or_else(|| "Ollama não respondeu em 127.0.0.1:11434.".into()));
-    }
-    serde_json::from_slice::<OllamaModelsResponse>(&output.stdout)
-        .map(|response| response.models)
-        .map_err(|_| "Ollama retornou uma lista de modelos inválida.".into())
-}
-
-fn validate_ollama_chat_messages(messages: &[OllamaChatMessage]) -> Result<(), String> {
-    if messages.is_empty() || messages.len() > 12 {
-        return Err("O histórico de conversa enviado é inválido.".into());
-    }
-    let mut total_chars = 0;
-    for (index, message) in messages.iter().enumerate() {
-        let expected_role = if index % 2 == 0 { "user" } else { "assistant" };
-        let max_chars = if message.role == "user" { 500 } else { 5_000 };
-        let message_chars = message.content.chars().count();
-        if message.role != expected_role
-            || message.content.trim().is_empty()
-            || message_chars > max_chars
-        {
-            return Err("O histórico de conversa enviado é inválido.".into());
-        }
-        total_chars += message_chars;
-    }
-    if messages.last().is_none_or(|message| message.role != "user") {
-        return Err("O histórico de conversa enviado é inválido.".into());
-    }
-    if total_chars > 12_000 {
-        return Err("A conversa excedeu o limite de contexto temporário.".into());
-    }
-    Ok(())
-}
-
-fn require_text_consent(consent: bool) -> Result<(), String> {
-    if consent {
-        Ok(())
-    } else {
-        Err("Confirme o envio desta conversa antes de continuar.".into())
-    }
-}
-
-fn reserve_active_task_slot(
-    state: &DesktopState,
-) -> Result<MutexGuard<'_, Option<ActiveTask>>, String> {
-    let active = state
-        .active_task
-        .lock()
-        .map_err(|_| "Estado da tarefa indisponível".to_string())?;
-    if active.is_some() {
-        return Err("Já existe uma tarefa em execução.".into());
-    }
-    Ok(active)
-}
-
-#[tauri::command]
-fn start_demo_task(
-    prompt: String,
-    app: tauri::AppHandle,
-    state: State<'_, Arc<DesktopState>>,
-) -> Result<i64, String> {
-    let prompt = prompt.trim();
-    if prompt.is_empty() || prompt.chars().count() > 500 {
-        return Err("Escreva uma solicitação de até 500 caracteres.".into());
-    }
-    let mut active = reserve_active_task_slot(&state)?;
-
-    let (url, token, engine_ready) = {
-        let engine = state
-            .engine
-            .lock()
-            .map_err(|_| "Estado do motor indisponível".to_string())?;
-        (
-            engine.url.clone(),
-            engine.token.clone(),
-            engine.info.status == "ready",
-        )
-    };
-    if !engine_ready {
-        return Err("O motor Demo ainda não está conectado.".into());
-    }
-    let url = url.ok_or("Endereço do motor não disponível")?;
-    let token = token.ok_or("Token de sessão não disponível")?;
-    let client = client_path(&state.root);
-    if !client.is_file() {
-        return Err(
-            "Cliente Freefall ausente. Compile o binário Windows conforme o README.".into(),
-        );
-    }
-
-    let id = state.insert_task("Freefall Demo", "dry-run")?;
-    let started = Instant::now();
-    let mut command = Command::new(client);
-    command
-        .arg("--fake")
-        .arg("--mode")
-        .arg("dry-run")
-        .arg("--brain")
-        .arg(&url)
-        .arg("--text")
-        .arg(prompt)
-        .arg("--seconds")
-        .arg(TASK_TIMEOUT_SECONDS)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    apply_safe_environment(&mut command, Some((&url, &token)));
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            state.finish_task(id, "error", started.elapsed());
-            return Err(format!("Não foi possível iniciar a simulação: {error}"));
-        }
-    };
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        state.finish_task(id, "error", started.elapsed());
-        return Err("Saída do cliente indisponível".into());
-    };
-    let stderr = child.stderr.take();
-    let child = Arc::new(Mutex::new(child));
-    let stopping = Arc::new(AtomicBool::new(false));
-    *active = Some(ActiveTask {
-        id,
-        child: child.clone(),
-        stopping: stopping.clone(),
-        started,
-    });
-
-    let output_app = app.clone();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Some((kind, message)) = public_task_line(&line) {
-                let _ = output_app.emit(
-                    "task-output",
-                    TaskEvent {
-                        task_id: id,
-                        status: kind.into(),
-                        message: Some(message),
-                        duration_ms: None,
-                    },
-                );
-            }
-        }
-    });
-    if let Some(mut stderr) = stderr {
-        thread::spawn(move || {
-            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-        });
-    }
-
-    let monitor_state = Arc::clone(&state);
-    let monitor_app = app.clone();
-    thread::spawn(move || {
-        loop {
-            thread::sleep(Duration::from_millis(80));
-            let status = child
-                .lock()
-                .ok()
-                .and_then(|mut child| child.try_wait().ok().flatten());
-            if let Some(exit) = status {
-                let final_status = if stopping.load(Ordering::SeqCst) {
-                    "stopped"
-                } else if exit.success() {
-                    "completed"
-                } else {
-                    "error"
-                };
-                let duration = started.elapsed();
-                monitor_state.finish_task(id, final_status, duration);
-                if let Ok(mut active) = monitor_state.active_task.lock()
-                    && active.as_ref().is_some_and(|task| task.id == id)
-                {
-                    *active = None;
-                }
-                let _ = monitor_app.emit(
-                    "task-finished",
-                    TaskEvent {
-                        task_id: id,
-                        status: final_status.into(),
-                        message: (final_status == "error").then(|| {
-                            format!(
-                                "A demonstração terminou com código {}.",
-                                exit.code().unwrap_or(-1)
-                            )
-                        }),
-                        duration_ms: Some(duration.as_millis().min(i64::MAX as u128) as i64),
-                    },
-                );
-                let _ = monitor_app.emit("history-updated", ());
-                break;
-            }
-        }
-    });
-
-    let _ = app.emit(
-        "task-started",
-        TaskEvent {
-            task_id: id,
-            status: "running".into(),
-            message: None,
-            duration_ms: None,
-        },
-    );
-    Ok(id)
-}
-
-#[tauri::command]
-fn start_ollama_chat(
-    model: String,
-    messages: Vec<OllamaChatMessage>,
-    consent: bool,
-    app: tauri::AppHandle,
-    state: State<'_, Arc<DesktopState>>,
-) -> Result<i64, String> {
-    let model = model.trim();
-    if model.is_empty() || model.chars().count() > 160 || model.chars().any(char::is_control) {
-        return Err("Selecione um modelo local válido do Ollama.".into());
-    }
-    require_text_consent(consent)?;
-    validate_ollama_chat_messages(&messages)?;
-    let mut active = reserve_active_task_slot(&state)?;
-    let python = python_path(&state.root);
-    let script = ollama_bridge_path(&state.root);
-    if !python.is_file() || !script.is_file() {
-        return Err("Bridge Python do TENET ausente. Consulte o README de desenvolvimento.".into());
-    }
-
-    let request = serde_json::to_vec(&OllamaChatInput {
-        model,
-        messages: &messages,
-    })
-    .map_err(|_| "Não foi possível preparar a mensagem local.".to_string())?;
-    let id = state.insert_task("Ollama 127.0.0.1", "chat")?;
-    let started = Instant::now();
-    let mut command = Command::new(python);
-    command
-        .arg("-B")
-        .arg("-u")
-        .arg(script)
-        .arg("chat")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if let Err(error) = apply_isolated_python_environment(&mut command, &state.data_dir) {
-        state.finish_task(id, "error", started.elapsed());
-        return Err(error);
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(_) => {
-            state.finish_task(id, "error", started.elapsed());
-            return Err("Não foi possível iniciar o chat Python local.".into());
-        }
-    };
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        state.finish_task(id, "error", started.elapsed());
-        return Err("Canal local do chat indisponível.".into());
-    };
-    if stdin.write_all(&request).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        state.finish_task(id, "error", started.elapsed());
-        return Err("Não foi possível enviar a mensagem ao chat local.".into());
-    }
-    drop(stdin);
-
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        state.finish_task(id, "error", started.elapsed());
-        return Err("Saída do chat local indisponível.".into());
-    };
-    let child = Arc::new(Mutex::new(child));
-    let stopping = Arc::new(AtomicBool::new(false));
-    let timed_out = Arc::new(AtomicBool::new(false));
-    *active = Some(ActiveTask {
-        id,
-        child: child.clone(),
-        stopping: stopping.clone(),
-        started,
-    });
-
-    let bridge_error = Arc::new(Mutex::new(None::<String>));
-    let output_completed = Arc::new(AtomicBool::new(false));
-    let output_app = app.clone();
-    let reader_error = Arc::clone(&bridge_error);
-    let reader_completed = Arc::clone(&output_completed);
-    let (output_done_tx, output_done_rx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let Some((status, message)) = public_ollama_line(&line) else {
-                continue;
-            };
-            if status == "done" {
-                reader_completed.store(true, Ordering::SeqCst);
-                continue;
-            }
-            if status == "error"
-                && let Ok(mut error) = reader_error.lock()
+        .invoke_handler(tauri::generate_handler![
+            get_dashboard_state,
+            start_daemon,
+            stop_daemon,
+            pause_session,
+            resume_session,
+            toggle_mute,
+            send_text_command,
+            run_doctor,
+            list_ollama_models,
+            save_local_rx580_config,
+            save_api_provider_config,
+            save_ui_safety_settings,
+            clean_partial_recordings,
+            create_desktop_shortcut,
+        ])
+        .build(tauri::generate_context!())
+        .expect("falha ao iniciar o LowFly Desktop")
+        .run(move |_app, event| {
+            if matches!(event, RunEvent::Exit)
+                && let Some(port) = listener_port
+                && fs::read_to_string(&cleanup_file)
+                    .ok()
+                    .and_then(|value| value.trim().parse::<u16>().ok())
+                    == Some(port)
             {
-                *error = Some(message.clone());
+                let _ = fs::remove_file(&cleanup_file);
             }
-            let _ = output_app.emit(
-                "task-output",
-                TaskEvent {
-                    task_id: id,
-                    status: status.into(),
-                    message: Some(message),
-                    duration_ms: None,
-                },
-            );
-        }
-        let _ = output_done_tx.send(());
-    });
-
-    let monitor_state = Arc::clone(&state);
-    let monitor_app = app.clone();
-    thread::spawn(move || {
-        loop {
-            thread::sleep(Duration::from_millis(80));
-            let status = child
-                .lock()
-                .ok()
-                .and_then(|mut child| child.try_wait().ok().flatten());
-            if status.is_none() && started.elapsed() >= OLLAMA_CHAT_TIMEOUT {
-                if let Ok(mut child) = child.lock() {
-                    let _ = child.kill();
-                }
-                timed_out.store(true, Ordering::SeqCst);
-            }
-            if let Some(exit) = status {
-                let _ = output_done_rx.recv_timeout(Duration::from_secs(2));
-                let final_status = ollama_task_status(
-                    exit.success(),
-                    stopping.load(Ordering::SeqCst),
-                    timed_out.load(Ordering::SeqCst),
-                    output_completed.load(Ordering::SeqCst),
-                );
-                let duration = started.elapsed();
-                monitor_state.finish_task(id, final_status, duration);
-                if let Ok(mut active) = monitor_state.active_task.lock()
-                    && active.as_ref().is_some_and(|task| task.id == id)
-                {
-                    *active = None;
-                }
-                let message = if final_status == "completed" {
-                    Some("Resposta local concluída. A conversa não foi salva.".into())
-                } else if final_status == "stopped" {
-                    Some("Geração local interrompida pelo TENET.".into())
-                } else if timed_out.load(Ordering::SeqCst) {
-                    Some("O chat Ollama ultrapassou o limite de 5 minutos e 10 segundos e foi encerrado.".into())
-                } else {
-                    bridge_error
-                        .lock()
-                        .ok()
-                        .and_then(|message| message.clone())
-                        .or_else(|| Some("O chat Ollama terminou com erro.".into()))
-                };
-                let _ = monitor_app.emit(
-                    "task-finished",
-                    TaskEvent {
-                        task_id: id,
-                        status: final_status.into(),
-                        message,
-                        duration_ms: Some(duration.as_millis().min(i64::MAX as u128) as i64),
-                    },
-                );
-                let _ = monitor_app.emit("history-updated", ());
-                break;
-            }
-        }
-    });
-
-    let _ = app.emit(
-        "task-started",
-        TaskEvent {
-            task_id: id,
-            status: "running".into(),
-            message: None,
-            duration_ms: None,
-        },
-    );
-    Ok(id)
+        });
 }
 
-#[tauri::command]
-fn stop_task(state: State<'_, Arc<DesktopState>>) -> Result<bool, String> {
-    stop_active_task(&state)
-}
-
-fn stop_active_task(state: &DesktopState) -> Result<bool, String> {
-    let active = state
-        .active_task
-        .lock()
-        .map_err(|_| "Estado da tarefa indisponível".to_string())?;
-    let Some(task) = active.as_ref() else {
-        return Ok(false);
-    };
-    task.stopping.store(true, Ordering::SeqCst);
-    if let Ok(mut child) = task.child.lock() {
-        let _ = child.kill();
-    }
-    Ok(true)
-}
-
-fn public_task_line(line: &str) -> Option<(&'static str, String)> {
-    let line = line.trim();
-    if line.starts_with("brain verified:") {
-        Some(("verified", "Motor local autenticado".into()))
-    } else if let Some(said) = line.strip_prefix("say: ") {
-        Some(("assistant", said.chars().take(240).collect()))
-    } else {
-        None
-    }
-}
-
-fn public_ollama_line(line: &str) -> Option<(&'static str, String)> {
-    let event = serde_json::from_str::<OllamaBridgeEvent>(line).ok()?;
-    match event.kind.as_str() {
-        "done" => Some(("done", String::new())),
-        "delta" if !event.text.is_empty() => {
-            Some(("assistant", event.text.chars().take(16_000).collect()))
-        }
-        "error" if !event.message.is_empty() => {
-            Some(("error", event.message.chars().take(220).collect()))
-        }
-        _ => None,
-    }
-}
-
-fn ollama_task_status(
-    exit_success: bool,
-    stopping: bool,
-    timed_out: bool,
-    output_completed: bool,
-) -> &'static str {
-    if stopping {
-        "stopped"
-    } else if timed_out || !exit_success || !output_completed {
-        "error"
-    } else {
-        "completed"
-    }
-}
-
-fn engine_info(status: &str, message: &str) -> EngineInfo {
-    EngineInfo {
-        status: status.into(),
-        provider: "Demo local".into(),
-        mode: "dry-run".into(),
-        message: message.into(),
-    }
-}
-
-fn free_port() -> Result<u16, String> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|e| format!("Porta local indisponível: {e}"))?;
-    listener
-        .local_addr()
-        .map(|addr| addr.port())
-        .map_err(|e| format!("Não foi possível reservar uma porta local: {e}"))
-}
-
-fn wait_for_tcp(port: u16, timeout: Duration) -> bool {
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if TcpStream::connect_timeout(&address, Duration::from_millis(120)).is_ok() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(60));
-    }
-    false
-}
-
-fn python_path(root: &Path) -> PathBuf {
-    env::var_os("TENET_PYTHON")
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("USERPROFILE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(".venv").join("Scripts").join("python.exe"))
+        .or_else(|| env::var_os("HOME").map(PathBuf::from))
 }
 
-fn codex_path() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("TENET_CODEX_CLI").map(PathBuf::from)
+fn config_dir() -> PathBuf {
+    env::var_os("LOWFLY_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|home| home.join(".config").join("lowfly")))
+        .unwrap_or_else(|| PathBuf::from(".config").join("lowfly"))
+}
+
+fn desktop_port_file() -> PathBuf {
+    config_dir().join("run").join("desktop-ui.port")
+}
+
+fn focus_existing_instance(port_file: &Path) -> bool {
+    let Some(port) = fs::read_to_string(port_file)
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+    else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(400),
+    ) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    if stream.write_all(b"SHOW\n").is_err() {
+        return false;
+    }
+    let mut response = [0_u8; 16];
+    stream
+        .read(&mut response)
+        .is_ok_and(|count| response[..count].starts_with(b"OK"))
+}
+
+fn bind_desktop_listener(port_file: &Path) -> Option<(TcpListener, PathBuf)> {
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let parent = port_file.parent()?;
+    fs::create_dir_all(parent).ok()?;
+    fs::write(port_file, format!("{port}\n")).ok()?;
+    Some((listener, port_file.to_path_buf()))
+}
+
+fn desktop_listener_loop(listener: TcpListener, _port_file: PathBuf, app: tauri::AppHandle) {
+    for incoming in listener.incoming() {
+        let Ok(mut stream) = incoming else { continue };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut line = String::new();
+        let is_show = BufReader::new(&mut stream)
+            .read_line(&mut line)
+            .is_ok_and(|_| line.trim() == "SHOW");
+        if is_show {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+            let _ = stream.write_all(b"OK\n");
+        } else {
+            let _ = stream.write_all(b"NO\n");
+        }
+    }
+}
+
+fn lowfly_binary() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("LOWFLY_BIN").map(PathBuf::from)
         && path.is_file()
     {
         return Some(path);
     }
-    if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
-        let installed = PathBuf::from(local_app_data)
-            .join("Programs")
-            .join("OpenAI")
-            .join("Codex")
-            .join("bin")
-            .join("codex.exe");
-        if installed.is_file() {
-            return Some(installed);
+    let executable = env::current_exe().ok()?;
+    if let Some(parent) = executable.parent() {
+        let sibling = parent.join("lowfly.exe");
+        if sibling.is_file() {
+            return Some(sibling);
         }
     }
-    env::var_os("PATH")
-        .into_iter()
-        .flat_map(|path| env::split_paths(&path).collect::<Vec<_>>())
-        .map(|directory| directory.join("codex.exe"))
-        .find(|candidate| candidate.is_file())
-}
-
-fn run_codex_command(
-    codex: &Path,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<Output, &'static str> {
-    let mut child = Command::new(codex)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "Codex CLI não respondeu.")?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {}
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Codex CLI não respondeu.");
+    for ancestor in executable.ancestors() {
+        for profile in ["release", "debug"] {
+            let candidate = ancestor
+                .join("apps")
+                .join("lowfly")
+                .join("target")
+                .join(profile)
+                .join("lowfly.exe");
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
-        if Instant::now() >= deadline {
+    }
+    None
+}
+
+fn runtime_dir() -> PathBuf {
+    if let Some(path) = env::var_os("LOWFLY_RUNTIME_DIR").map(PathBuf::from) {
+        return path;
+    }
+    let preferred = PathBuf::from(r"E:\lowfly-runtime");
+    if preferred.is_dir() {
+        preferred
+    } else {
+        config_dir().join("runtime")
+    }
+}
+
+fn config_path() -> PathBuf {
+    if let Some(path) = env::var_os("LOWFLY_CONFIG").map(PathBuf::from) {
+        return path;
+    }
+    let preferred = config_dir().join("lowfly.toml");
+    if preferred.is_file() {
+        return preferred;
+    }
+    preferred
+}
+
+fn make_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+fn run_process(
+    mut command: Command,
+    timeout: Duration,
+    stdin_data: Option<&[u8]>,
+) -> Result<ProcessResult, String> {
+    command
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Não foi possível iniciar o processo: {error}"))?;
+    if let Some(input) = stdin_data
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin
+            .write_all(input)
+            .map_err(|error| format!("Não foi possível enviar a entrada protegida: {error}"))?;
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("Saída do processo indisponível")?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or("Erros do processo indisponíveis")?;
+    let stdout_reader = thread::spawn(move || read_capped(stdout, 2 * 1024 * 1024));
+    let stderr_reader = thread::spawn(move || read_capped(stderr, 64 * 1024));
+    let status = wait_with_timeout(&mut child, timeout)?;
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(ProcessResult {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_capped(mut reader: impl Read, limit: usize) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    while let Ok(count) = reader.read(&mut buffer) {
+        if count == 0 {
+            break;
+        }
+        let available = limit.saturating_sub(output.len());
+        output.extend_from_slice(&buffer[..count.min(available)]);
+    }
+    output
+}
+
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus, String> {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("Não foi possível consultar o processo: {error}"))?
+        {
+            return Ok(status);
+        }
+        if started.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("Codex CLI excedeu o tempo de diagnóstico.");
+            return Err("O comando LowFly excedeu o tempo limite.".into());
         }
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(PROCESS_POLL);
     }
-    child
-        .wait_with_output()
-        .map_err(|_| "Codex CLI não respondeu.")
 }
 
-fn probe_codex_cli() -> CodexCliStatus {
-    let Some(codex) = codex_path() else {
-        return CodexCliStatus {
-            available: false,
-            authenticated: false,
-            version: None,
-            message: "Codex CLI não encontrado no PATH ou na instalação padrão.".into(),
-        };
-    };
-    let Ok(version) = run_codex_command(&codex, &["--version"], Duration::from_secs(5)) else {
-        return CodexCliStatus {
-            available: false,
-            authenticated: false,
-            version: None,
-            message: "Codex CLI foi encontrado, mas não iniciou corretamente.".into(),
-        };
-    };
-    if !version.status.success() {
-        return CodexCliStatus {
-            available: false,
-            authenticated: false,
-            version: None,
-            message: "Codex CLI foi encontrado, mas não iniciou corretamente.".into(),
-        };
+fn run_cli(
+    args: &[&str],
+    timeout: Duration,
+    stdin_data: Option<&[u8]>,
+) -> Result<ProcessResult, String> {
+    let binary = lowfly_binary().ok_or_else(|| "Não encontrei lowfly.exe. Defina LOWFLY_BIN ou instale o executável ao lado do LowFly Desktop.".to_string())?;
+    let mut command = make_command(binary);
+    command
+        .arg("--config")
+        .arg(config_path())
+        .arg("--locale")
+        .arg("pt-BR")
+        .arg("--json")
+        .args(args);
+    run_process(command, timeout, stdin_data)
+}
+
+fn result_json(result: &ProcessResult) -> Option<Value> {
+    serde_json::from_slice(&result.stdout).ok()
+}
+
+fn command_message(result: &ProcessResult) -> String {
+    let stderr = String::from_utf8_lossy(&result.stderr).trim().to_owned();
+    if !stderr.is_empty() {
+        return stderr.chars().take(600).collect();
     }
-    let version = String::from_utf8_lossy(&version.stdout)
-        .lines()
-        .next()
-        .unwrap_or_default()
+    String::from_utf8_lossy(&result.stdout)
+        .trim()
         .chars()
-        .filter(|character| !character.is_control())
-        .take(80)
-        .collect::<String>();
-    let authenticated = run_codex_command(&codex, &["login", "status"], Duration::from_secs(8))
-        .is_ok_and(|output| output.status.success());
-    CodexCliStatus {
-        available: true,
-        authenticated,
-        version: (!version.is_empty()).then_some(version),
-        message: if authenticated {
-            "Codex CLI instalado e autenticado pelo mecanismo oficial. Chat TENET bloqueado até existir isolamento de ferramentas verificável.".into()
-        } else {
-            "Codex CLI encontrado, mas não autenticado. Execute `codex login`; o chat TENET permanece bloqueado.".into()
-        },
+        .take(600)
+        .collect()
+}
+
+fn run_cli_success(args: &[&str], timeout: Duration) -> Result<ProcessResult, String> {
+    let result = run_cli(args, timeout, None)?;
+    if result.status.success() {
+        Ok(result)
+    } else {
+        Err(command_message(&result).if_empty("O comando LowFly não foi concluído."))
     }
 }
 
-fn ollama_bridge_path(root: &Path) -> PathBuf {
-    root.join("apps")
-        .join("desktop")
-        .join("engine")
-        .join("ollama_chat.py")
+trait EmptyFallback {
+    fn if_empty(self, fallback: &str) -> String;
 }
 
-fn apply_isolated_python_environment(command: &mut Command, data_dir: &Path) -> Result<(), String> {
-    apply_safe_environment(command, None);
-    let isolated_home = data_dir.join("engine-home");
-    fs::create_dir_all(&isolated_home)
-        .map_err(|_| "Não foi possível preparar o perfil do chat local.".to_string())?;
-    command.env("USERPROFILE", &isolated_home);
-    command.env("HOME", &isolated_home);
-    command.env("PYTHONNOUSERSITE", "1");
-    command.env("PYTHONUTF8", "1");
+impl EmptyFallback for String {
+    fn if_empty(self, fallback: &str) -> String {
+        if self.is_empty() {
+            fallback.into()
+        } else {
+            self
+        }
+    }
+}
+
+fn value_string(value: Option<&Value>, fallback: &str) -> String {
+    value.and_then(Value::as_str).unwrap_or(fallback).to_owned()
+}
+
+fn parse_toml_sections(source: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut sections = BTreeMap::<String, BTreeMap<String, String>>::new();
+    let mut current = String::new();
+    for line in source.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current = line[1..line.len() - 1].trim().to_owned();
+            sections.entry(current.clone()).or_default();
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            let value = value.trim();
+            sections
+                .entry(current.clone())
+                .or_default()
+                .insert(key.trim().to_owned(), toml_value(value));
+        }
+    }
+    sections
+}
+
+fn toml_value(value: &str) -> String {
+    let without_comment = strip_toml_comment(value).trim();
+    if (without_comment.starts_with('"') && without_comment.ends_with('"'))
+        || (without_comment.starts_with('\'') && without_comment.ends_with('\''))
+    {
+        without_comment[1..without_comment.len() - 1].to_owned()
+    } else {
+        without_comment.to_owned()
+    }
+}
+
+fn strip_toml_comment(value: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, character) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if quote == Some('"') => escaped = true,
+            '"' if quote.is_none() => quote = Some('"'),
+            '\'' if quote.is_none() => quote = Some('\''),
+            '"' | '\'' if quote == Some(character) => quote = None,
+            '#' if quote.is_none() => return &value[..index],
+            _ => {}
+        }
+    }
+    value
+}
+
+fn config_text() -> String {
+    fs::read_to_string(config_path()).unwrap_or_default()
+}
+
+fn config_value<'a>(
+    sections: &'a BTreeMap<String, BTreeMap<String, String>>,
+    section: &str,
+    key: &str,
+) -> Option<&'a str> {
+    sections.get(section)?.get(key).map(String::as_str)
+}
+
+fn clean_endpoint(value: &str) -> String {
+    let value = value.split('?').next().unwrap_or(value);
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return value.to_owned();
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}{}", &rest[authority_end..])
+}
+
+fn credential_names() -> Vec<String> {
+    let Ok(output) = run_cli(&["credential", "list"], Duration::from_secs(2), None) else {
+        return Vec::new();
+    };
+    let Some(value) = result_json(&output) else {
+        return Vec::new();
+    };
+    let values = value
+        .get("credentials")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array());
+    values
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .or_else(|| item.get("name").and_then(Value::as_str).map(str::to_owned))
+        })
+        .collect()
+}
+
+fn providers_from_config(
+    sections: &BTreeMap<String, BTreeMap<String, String>>,
+    credentials: &[String],
+) -> Vec<ProviderInfo> {
+    sections
+        .iter()
+        .filter_map(|(section, values)| {
+            let name = section.strip_prefix("providers.")?;
+            let kind = values
+                .get("kind")
+                .cloned()
+                .unwrap_or_else(|| "desconhecido".into());
+            let credential_name = values
+                .get("api_key_env")
+                .or_else(|| values.get("credential_name"))
+                .cloned();
+            let credential_configured = credential_name.as_ref().is_some_and(|key| {
+                credentials
+                    .iter()
+                    .any(|credential| credential.eq_ignore_ascii_case(key))
+                    || env::var(key).is_ok_and(|value| !value.is_empty())
+            });
+            Some(ProviderInfo {
+                name: name.to_owned(),
+                kind,
+                model: values.get("model").cloned(),
+                endpoint: values
+                    .get("endpoint")
+                    .map(|endpoint| clean_endpoint(endpoint)),
+                language: values.get("language").cloned(),
+                credential_name,
+                credential_configured,
+            })
+        })
+        .collect()
+}
+
+fn worker_status(name: &str, endpoint: &str, binary: &Path, model: &Path) -> WorkerStatus {
+    let (state, latency_ms) = match probe_endpoint(endpoint) {
+        Some(latency) => ("pronto".to_owned(), Some(latency)),
+        None if binary.is_file() && model.is_file() => ("iniciando".to_owned(), None),
+        None => ("offline".to_owned(), None),
+    };
+    WorkerStatus {
+        name: name.into(),
+        endpoint: endpoint.into(),
+        state,
+        latency_ms,
+        binary_exists: binary.is_file(),
+        model_exists: model.is_file(),
+    }
+}
+
+fn configured_runtime_path(
+    runtime: &Path,
+    sections: &BTreeMap<String, BTreeMap<String, String>>,
+    section: &str,
+    key: &str,
+    fallback: &str,
+) -> PathBuf {
+    let configured = config_value(sections, section, key).map(PathBuf::from);
+    match configured {
+        Some(path) if path.is_absolute() => path,
+        Some(path) => runtime.join(path),
+        None => runtime.join(fallback),
+    }
+}
+
+fn find_runtime_model(runtime: &Path, extension: &str) -> Option<PathBuf> {
+    let mut paths = fs::read_dir(runtime)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+        })
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths.into_iter().next()
+}
+
+fn probe_endpoint(url: &str) -> Option<u64> {
+    let rest = url.strip_prefix("http://")?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((host, path)) => (host, format!("/{path}")),
+        None => (rest, "/health".to_owned()),
+    };
+    let address = authority.to_socket_addrs().ok()?.next()?;
+    let started = Instant::now();
+    let mut stream = TcpStream::connect_timeout(&address, WORKER_CONNECT_TIMEOUT).ok()?;
+    stream.set_read_timeout(Some(WORKER_CONNECT_TIMEOUT)).ok()?;
+    stream
+        .set_write_timeout(Some(WORKER_CONNECT_TIMEOUT))
+        .ok()?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut status = String::new();
+    BufReader::new(stream).read_line(&mut status).ok()?;
+    if !(status.contains(" 200 ") || status.ends_with(" 200")) {
+        return None;
+    }
+    Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+}
+
+fn recent_history(directory: &Path) -> Vec<RecentTurn> {
+    let mut files = fs::read_dir(directory)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("history-") && name.ends_with(".jsonl"))
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    let mut turns = Vec::new();
+    for path in files.into_iter().rev().take(5).rev() {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        let lines = content.lines().rev().take(30).collect::<Vec<_>>();
+        for line in lines.into_iter().rev() {
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if let Some(turn) = turn_from_value(&value) {
+                turns.push(turn);
+            }
+        }
+    }
+    turns
+        .into_iter()
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+fn turn_from_value(value: &Value) -> Option<RecentTurn> {
+    let (role, text) = if let (Some(role), Some(text)) = (
+        value
+            .get("role")
+            .or_else(|| value.get("speaker"))
+            .and_then(Value::as_str),
+        value
+            .get("text")
+            .or_else(|| value.get("content"))
+            .or_else(|| value.get("message"))
+            .and_then(Value::as_str),
+    ) {
+        (role.to_owned(), text.to_owned())
+    } else {
+        let state = value.get("state").and_then(Value::as_str)?;
+        let turn = value
+            .get("turn_id")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        let elapsed = value
+            .get("elapsed_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        let action_count = value
+            .get("steps")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        (
+            "Sessão".into(),
+            format!("Turno {turn} · {state} · {action_count} ação(ões) · {elapsed} ms"),
+        )
+    };
+    if text.trim().is_empty() {
+        return None;
+    }
+    let timestamp = value
+        .get("timestamp")
+        .or_else(|| value.get("createdAt"))
+        .or_else(|| value.get("created_at"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("timestamp_ms")
+                .and_then(Value::as_u64)
+                .map(|milliseconds| milliseconds.to_string())
+        });
+    Some(RecentTurn {
+        role,
+        text: text.chars().take(1200).collect(),
+        timestamp,
+    })
+}
+
+fn recent_notices(path: &Path) -> Vec<LogNotice> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .rev()
+        .filter_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            let level = if lower.contains("error") || lower.contains(" erro") {
+                "erro"
+            } else if lower.contains("warn") || lower.contains("aviso") {
+                "aviso"
+            } else {
+                return None;
+            };
+            Some(LogNotice {
+                level: level.into(),
+                text: line.chars().take(500).collect(),
+            })
+        })
+        .take(12)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+fn dashboard_state() -> DashboardState {
+    let binary = lowfly_binary();
+    let config = config_path();
+    let runtime = runtime_dir();
+    let raw_config = fs::read_to_string(&config).unwrap_or_default();
+    let sections = parse_toml_sections(&raw_config);
+    let credentials = credential_names();
+    let daemon_result = run_cli(&["daemon", "status"], Duration::from_millis(900), None).ok();
+    let session_result = run_cli(&["session", "status"], Duration::from_millis(900), None).ok();
+    let daemon_json = daemon_result.as_ref().and_then(result_json);
+    let session_json = session_result
+        .as_ref()
+        .and_then(result_json)
+        .or_else(|| daemon_json.clone());
+    let running = daemon_result
+        .as_ref()
+        .is_some_and(|result| result.status.success());
+    let session = session_json.as_ref();
+    let session_obj = session
+        .and_then(|value| value.get("session"))
+        .unwrap_or_else(|| session.unwrap_or(&Value::Null));
+    let settings = session
+        .and_then(|value| value.get("settings"))
+        .or_else(|| daemon_json.as_ref().and_then(|value| value.get("settings")));
+    let route = session
+        .and_then(|value| {
+            value
+                .get("activeRoute")
+                .or_else(|| value.get("active_route"))
+        })
+        .or_else(|| {
+            daemon_json.as_ref().and_then(|value| {
+                value
+                    .get("activeRoute")
+                    .or_else(|| value.get("active_route"))
+            })
+        })
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| config_value(&sections, "routing", "brain").map(str::to_owned));
+    let providers = providers_from_config(&sections, &credentials);
+    let whisper_binary = configured_runtime_path(
+        &runtime,
+        &sections,
+        "sidecars",
+        "whisper_server",
+        "whisper-server.exe",
+    );
+    let whisper_model = configured_runtime_path(
+        &runtime,
+        &sections,
+        "sidecars",
+        "whisper_model",
+        "ggml-small.bin",
+    );
+    let whisper_model = if whisper_model.is_file() {
+        whisper_model
+    } else {
+        find_runtime_model(&runtime, "bin").unwrap_or(whisper_model)
+    };
+    let llama_binary = configured_runtime_path(
+        &runtime,
+        &sections,
+        "sidecars",
+        "llama_server",
+        "llama-server.exe",
+    );
+    let llama_model = configured_runtime_path(
+        &runtime,
+        &sections,
+        "sidecars",
+        "llama_model",
+        "Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+    );
+    let llama_model = if llama_model.is_file() {
+        llama_model
+    } else {
+        find_runtime_model(&runtime, "gguf").unwrap_or(llama_model)
+    };
+    let workers = vec![
+        worker_status(
+            "Whisper",
+            "http://127.0.0.1:8080/health",
+            &whisper_binary,
+            &whisper_model,
+        ),
+        worker_status(
+            "llama.cpp",
+            "http://127.0.0.1:8081/health",
+            &llama_binary,
+            &llama_model,
+        ),
+        worker_status(
+            "Ollama",
+            "http://127.0.0.1:11434/api/tags",
+            &PathBuf::new(),
+            &PathBuf::new(),
+        ),
+    ];
+    let history = recent_history(&config_dir().join("telemetry"));
+    let notices = recent_notices(&config_dir().join("run").join("daemon.log"));
+    DashboardState {
+        lowfly_available: binary.is_some(),
+        config_exists: config.is_file(),
+        daemon_running: running,
+        session_state: value_string(
+            session_obj.get("state"),
+            if running { "ready" } else { "terminated" },
+        ),
+        execution_mode: value_string(
+            settings.and_then(|value| value.get("mode")),
+            config_value(&sections, "control", "execution_mode").unwrap_or("standard"),
+        ),
+        muted: settings
+            .and_then(|value| value.get("muted"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        active_route: route,
+        hud_anchor: value_string(
+            settings.and_then(|value| value.get("hudAnchor").or_else(|| value.get("hud_anchor"))),
+            config_value(&sections, "ui", "hud_anchor").unwrap_or("top-right"),
+        ),
+        hud_style: value_string(
+            settings.and_then(|value| value.get("hudStyle").or_else(|| value.get("hud_style"))),
+            config_value(&sections, "ui", "hud_style").unwrap_or("pill"),
+        ),
+        locale: value_string(
+            settings.and_then(|value| value.get("locale")),
+            config_value(&sections, "ui", "locale").unwrap_or("pt-BR"),
+        ),
+        providers,
+        workers,
+        credentials,
+        history,
+        notices,
+        runtime_dir: runtime.display().to_string(),
+        whisper_binary_exists: whisper_binary.is_file(),
+        whisper_model_exists: whisper_model.is_file(),
+        llama_binary_exists: llama_binary.is_file(),
+        llama_model_exists: llama_model.is_file(),
+        config_path: config.display().to_string(),
+    }
+}
+
+#[tauri::command]
+async fn get_dashboard_state() -> Result<DashboardState, String> {
+    tauri::async_runtime::spawn_blocking(dashboard_state)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn start_daemon_background() -> Result<(), String> {
+    if lowfly_binary().is_none() {
+        return Err("Não encontrei lowfly.exe.".into());
+    }
+    if !config_path().is_file() {
+        return Err("Crie ou selecione um arquivo lowfly.toml antes de iniciar o serviço.".into());
+    }
+    thread::spawn(|| {
+        let _ = run_cli(&["daemon", "start"], Duration::from_secs(12), None);
+    });
     Ok(())
 }
 
-fn client_path(root: &Path) -> PathBuf {
-    env::var_os("TENET_FREEFALL_CLIENT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            root.join("vendor")
-                .join("freefall")
-                .join("clients")
-                .join("target")
-                .join("debug")
-                .join("freefall-windows.exe")
+#[tauri::command]
+async fn start_daemon() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(start_daemon_background)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn stop_daemon() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        run_cli_success(&["daemon", "stop"], Duration::from_secs(4)).map(|_| ())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn pause_session() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        run_cli_success(&["session", "pause"], Duration::from_secs(4)).map(|_| ())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn resume_session() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        run_cli_success(&["session", "resume"], Duration::from_secs(4)).map(|_| ())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn powershell(command: &str, timeout: Duration) -> Result<ProcessResult, String> {
+    let mut process = make_command("powershell.exe");
+    process.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        command,
+    ]);
+    run_process(process, timeout, None)
+}
+
+fn update_daemon_mute(muted: bool) -> Result<(), String> {
+    let value = if muted { "$true" } else { "$false" };
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $pipe='deskdive-ipc-'+$sid; $b=New-Object 'System.Collections.Generic.List[byte]'; $put={{ param([string]$s) $x=[System.Text.Encoding]::UTF8.GetBytes($s); $b.Add([byte](0xa0 -bor $x.Length)); $b.AddRange($x) }}; $b.Add(0x82); & $put 'protocol_version'; $b.Add(2); & $put 'request'; $b.Add(0x81); & $put 'update_settings'; $b.Add(0x81); & $put 'muted'; $b.Add({value}); $data=$b.ToArray(); $client=New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipe, [System.IO.Pipes.PipeDirection]::InOut); $client.Connect(800); $n=$data.Length; $head=[byte[]]@(($n -shr 24) -band 255, ($n -shr 16) -band 255, ($n -shr 8) -band 255, $n -band 255); $client.Write($head,0,4); $client.Write($data,0,$n); $client.Flush(); $replyHead=New-Object byte[] 4; $got=0; while($got -lt 4){{ $part=$client.Read($replyHead,$got,4-$got); if($part -le 0){{throw 'IPC sem resposta'}}; $got+=$part }}; $length=([int]$replyHead[0] -shl 24) -bor ([int]$replyHead[1] -shl 16) -bor ([int]$replyHead[2] -shl 8) -bor [int]$replyHead[3]; if($length -gt 65536){{throw 'Resposta IPC inválida'}}; $reply=New-Object byte[] $length; $got=0; while($got -lt $length){{ $part=$client.Read($reply,$got,$length-$got); if($part -le 0){{throw 'IPC incompleto'}}; $got+=$part }}; $client.Dispose(); [Console]::Out.Write([Convert]::ToBase64String($reply))"
+    );
+    let result = powershell(&script, Duration::from_secs(3))?;
+    if !result.status.success() {
+        return Err(command_message(&result).if_empty("Não foi possível atualizar o microfone."));
+    }
+    let encoded = String::from_utf8_lossy(&result.stdout).trim().to_owned();
+    let reply = base64_decode(&encoded).ok_or("Resposta do controle de microfone inválida")?;
+    let text = String::from_utf8_lossy(&reply);
+    if text.contains("settings") {
+        Ok(())
+    } else if text.contains("error") {
+        Err("O serviço recusou a alteração do microfone.".into())
+    } else {
+        Err("O serviço retornou uma resposta inesperada ao alterar o microfone.".into())
+    }
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut output = Vec::new();
+    let mut buffer = 0_u32;
+    let mut bits = 0_u8;
+    for byte in input.bytes().filter(|byte| *byte != b'=') {
+        buffer = (buffer << 6) | value(byte)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push((buffer >> bits) as u8);
+            buffer &= (1_u32 << bits).saturating_sub(1);
+        }
+    }
+    Some(output)
+}
+
+#[tauri::command]
+async fn toggle_mute() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let state = dashboard_state();
+        if !state.daemon_running {
+            return Err("Inicie o LowFly antes de silenciar o microfone.".into());
+        }
+        let muted = !state.muted;
+        update_daemon_mute(muted)?;
+        Ok(muted)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn send_text_command(prompt: String) -> Result<Value, String> {
+    let prompt = prompt.trim().to_owned();
+    if prompt.is_empty() || prompt.chars().count() > 2000 {
+        return Err("Digite um comando de até 2.000 caracteres.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = run_cli(
+            &["run", "--headless", "--text-only", "--prompt", &prompt],
+            Duration::from_secs(120),
+            None,
+        )?;
+        if result.status.success() {
+            Ok(json!({"ok": true, "reply": String::from_utf8_lossy(&result.stdout).trim()}))
+        } else {
+            Err(command_message(&result).if_empty("O LowFly não conseguiu responder ao comando."))
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn run_doctor(probe: bool) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let args = if probe {
+            vec!["doctor", "--probe"]
+        } else {
+            vec!["doctor"]
+        };
+        let output = run_cli(&args, Duration::from_secs(45), None)?;
+        result_json(&output)
+            .ok_or_else(|| command_message(&output).if_empty("O diagnóstico não retornou JSON."))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn http_get(url: &str) -> Result<String, String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("O endpoint local precisa usar HTTP.")?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((host, path)) => (host, format!("/{path}")),
+        None => (rest, "/".to_owned()),
+    };
+    let address = authority
+        .to_socket_addrs()
+        .map_err(|error| error.to_string())?
+        .next()
+        .ok_or("Endereço local inválido")?;
+    let mut stream = TcpStream::connect_timeout(&address, WORKER_CONNECT_TIMEOUT)
+        .map_err(|_| "O servidor local não respondeu.".to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|error| error.to_string())?;
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .map_err(|error| error.to_string())?;
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .map_err(|error| error.to_string())?;
+    let (_, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or("Resposta HTTP inválida")?;
+    Ok(body.to_owned())
+}
+
+fn ollama_models() -> Result<Vec<OllamaModel>, String> {
+    let response = http_get("http://127.0.0.1:11434/api/tags")?;
+    let value: Value = serde_json::from_str(&response)
+        .map_err(|_| "Ollama retornou JSON inválido.".to_string())?;
+    let models = value
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or("A lista de modelos do Ollama está ausente.")?;
+    Ok(models
+        .iter()
+        .filter_map(|model| {
+            let name = model.get("name").and_then(Value::as_str)?.to_owned();
+            if name.to_ascii_lowercase().contains(":cloud") {
+                return None;
+            }
+            Some(OllamaModel {
+                name,
+                size_bytes: model.get("size").and_then(Value::as_u64),
+            })
         })
+        .collect())
 }
 
-fn apply_safe_environment(command: &mut Command, owner: Option<(&str, &str)>) {
-    command.env_clear();
-    for name in [
-        "SYSTEMROOT",
-        "WINDIR",
-        "TEMP",
-        "TMP",
-        "PROGRAMDATA",
-        "COMSPEC",
-        "PATH",
-    ] {
-        if let Some(value) = env::var_os(name) {
-            command.env(name, value);
+#[tauri::command]
+async fn list_ollama_models() -> Result<Vec<OllamaModel>, String> {
+    tauri::async_runtime::spawn_blocking(ollama_models)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn toml_quote(value: &str) -> String {
+    format!(
+        "\"{}\"",
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace(['\n', '\r'], " ")
+    )
+}
+
+fn preserved_section(raw: &str, name: &str) -> Option<String> {
+    let mut result = Vec::new();
+    let mut inside = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if inside {
+                break;
+            }
+            inside = trimmed == format!("[{name}]");
+            continue;
+        }
+        if inside {
+            result.push(line);
         }
     }
-    if let Some((brain, token)) = owner {
-        command.env("FREEFALL_OWNER_BRAIN", brain);
-        command.env("FREEFALL_OWNER_TOKEN", token);
+    inside.then(|| result.join("\n"))
+}
+
+fn generated_config(providers_and_routes: &str, raw: &str) -> String {
+    let mut output = format!("version = 1\n\n{providers_and_routes}\n");
+    for section in ["control", "ui"] {
+        if let Some(contents) = preserved_section(raw, section)
+            && !contents.trim().is_empty()
+        {
+            output.push_str(&format!("\n[{section}]\n{contents}\n"));
+        }
     }
-    command.env("PYTHONNOUSERSITE", "1");
-    command.env("PYTHONUTF8", "1");
+    output
 }
 
-fn toml_string(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+fn write_config(contents: &str) -> Result<(), String> {
+    let path = config_path();
+    let parent = path.parent().ok_or("Caminho de configuração inválido")?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("Não foi possível criar a pasta de configuração: {error}"))?;
+    fs::write(&path, contents)
+        .map_err(|error| format!("Não foi possível salvar lowfly.toml: {error}"))
 }
 
-fn boot_engine(app: tauri::AppHandle, state: Arc<DesktopState>) {
-    let root = state.root.clone();
-    let data_dir = state.data_dir.clone();
-    let result = (|| -> Result<(Child, String, String, u16), String> {
-        let python = python_path(&root);
-        if !python.is_file() {
-            return Err("Python do ambiente TENET não foi encontrado. Consulte o README.".into());
-        }
-        if !client_path(&root).is_file() {
-            return Err(
-                "Cliente Freefall para Windows não foi compilado. Consulte o README.".into(),
-            );
-        }
-        let port = free_port()?;
-        let url = format!("ws://127.0.0.1:{port}/v1/session");
-        let mut token_bytes = [0_u8; 32];
-        getrandom::fill(&mut token_bytes)
-            .map_err(|e| format!("Não foi possível criar sessão local: {e}"))?;
-        let token = token_bytes
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        let isolated_home = data_dir.join("engine-home");
-        let engine_data = data_dir.join("engine-data");
-        fs::create_dir_all(&isolated_home)
-            .map_err(|e| format!("Não foi possível preparar o motor: {e}"))?;
-        fs::create_dir_all(&engine_data)
-            .map_err(|e| format!("Não foi possível preparar o motor: {e}"))?;
-        let config = data_dir.join("demo-engine.toml");
-        let config_text = format!(
-            "provider = \"fake:demo\"\ndecider = \"local\"\napp_notes = false\ndata_dir = {}\nlog_sessions = false\n",
-            toml_string(&engine_data.to_string_lossy())
+fn daemon_is_running() -> bool {
+    run_cli(&["daemon", "status"], Duration::from_millis(900), None)
+        .is_ok_and(|result| result.status.success())
+}
+
+fn restart_if_running(was_running: bool) -> Result<(), String> {
+    if !was_running {
+        return Ok(());
+    }
+    let _ = run_cli_success(&["daemon", "stop"], Duration::from_secs(4));
+    let result = run_cli_success(&["daemon", "start"], Duration::from_secs(12))?;
+    let _ = result;
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_local_rx580_config(
+    whisper_model: String,
+    tts_language: String,
+) -> Result<(), String> {
+    let whisper_model = whisper_model.trim().to_owned();
+    let tts_language = tts_language.trim().to_owned();
+    if whisper_model.is_empty()
+        || whisper_model.chars().any(char::is_control)
+        || whisper_model.len() > 180
+    {
+        return Err("Selecione um modelo Whisper válido.".into());
+    }
+    if !matches!(tts_language.as_str(), "pt-BR" | "en-US" | "es-ES") {
+        return Err("Selecione um idioma de voz válido.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let running = daemon_is_running();
+        let runtime = runtime_dir();
+        let local = format!(
+            "[sidecars]\nwhisper_server = {}\nwhisper_model = {}\nllama_server = {}\nllama_model = {}\n\n[providers.local_vlm]\nkind = \"llama.cpp\"\nprotocol = \"openai-chat\"\nendpoint = \"http://127.0.0.1:8081/v1\"\nmodel = \"Qwen3VL-2B-Instruct-Q4_K_M.gguf\"\n\n[providers.whisper]\nkind = \"openai-transcribe\"\nendpoint = \"http://127.0.0.1:8080/v1\"\nmodel = {}\nlanguage = \"pt\"\nstream_sse = false\n\n[providers.win_tts]\nkind = \"windows-tts\"\nlanguage = {}\n\n[routing]\nspeech = \"whisper\"\ntts = \"win_tts\"\nbrain = \"local_vlm\"\ndecide = \"local\"\nmotor = \"direct\"\nverify = \"os\"\n",
+            toml_quote(&runtime.join("whisper-server.exe").display().to_string()),
+            toml_quote(&runtime.join(&whisper_model).display().to_string()),
+            toml_quote(&runtime.join("llama-server.exe").display().to_string()),
+            toml_quote(&runtime.join("Qwen3VL-2B-Instruct-Q4_K_M.gguf").display().to_string()),
+            toml_quote(&whisper_model),
+            toml_quote(&tts_language)
         );
-        fs::write(&config, config_text)
-            .map_err(|e| format!("Não foi possível preparar o motor Demo: {e}"))?;
-
-        let mut command = Command::new(python);
-        command
-            .arg("-m")
-            .arg("freefall")
-            .arg("serve")
-            .arg("--host")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--config")
-            .arg(config)
-            .arg("--app-provider")
-            .arg("fake:demo")
-            .arg("--decider")
-            .arg("local")
-            .arg("--only-named-hosted")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        apply_safe_environment(&mut command, None);
-        command.env("FREEFALL_OWNER_TOKEN", &token);
-        command.env("USERPROFILE", &isolated_home);
-        command.env("HOME", &isolated_home);
-        let roaming = isolated_home.join("AppData").join("Roaming");
-        let local = isolated_home.join("AppData").join("Local");
-        fs::create_dir_all(&roaming)
-            .map_err(|e| format!("Não foi possível preparar o perfil Demo: {e}"))?;
-        fs::create_dir_all(&local)
-            .map_err(|e| format!("Não foi possível preparar o perfil Demo: {e}"))?;
-        command.env("APPDATA", roaming);
-        command.env("LOCALAPPDATA", local);
-        let child = command
-            .spawn()
-            .map_err(|e| format!("Não foi possível iniciar Python: {e}"))?;
-        Ok((child, url, token, port))
-    })();
-
-    let (mut child, url, token, port) = match result {
-        Ok((child, url, token, port)) => (child, url, token, port),
-        Err(message) => {
-            state.update_engine(engine_info("error", &message), None, None);
-            let _ = app.emit("engine-status", engine_info("error", &message));
-            return;
-        }
-    };
-    let stdout = match child.stdout.take() {
-        Some(stdout) => stdout,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            state.update_engine(
-                engine_info("error", "Saída do motor indisponível"),
-                None,
-                None,
-            );
-            return;
-        }
-    };
-    let stderr = child.stderr.take();
-    if let Ok(mut engine) = state.engine.lock() {
-        engine.child = Some(child);
-    }
-
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let reader_state = Arc::clone(&state);
-    let reader_app = app.clone();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if line.starts_with("brain listening on ws://127.0.0.1:") {
-                let _ = ready_tx.send(());
-            }
-        }
-        if let Ok(mut engine) = reader_state.engine.lock() {
-            if engine.info.status != "error" {
-                engine.info = engine_info("error", "O motor Python local foi encerrado.");
-                engine.url = None;
-                engine.token = None;
-                let _ = reader_app.emit("engine-status", engine.info.clone());
-            }
-            if engine
-                .child
-                .as_mut()
-                .and_then(|child| child.try_wait().ok().flatten())
-                .is_some()
-            {
-                engine.child.take();
-            }
-        }
-    });
-    if let Some(mut stderr) = stderr {
-        thread::spawn(move || {
-            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-        });
-    }
-
-    match ready_rx.recv_timeout(ENGINE_START_TIMEOUT) {
-        Ok(()) => {
-            if !wait_for_tcp(port, Duration::from_secs(5)) {
-                state.update_engine(
-                    engine_info("error", "O motor local não abriu a porta esperada."),
-                    None,
-                    None,
-                );
-                if let Ok(mut engine) = state.engine.lock()
-                    && let Some(mut child) = engine.child.take()
-                {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                let info = engine_info("error", "O motor local não abriu a porta esperada.");
-                let _ = app.emit("engine-status", info);
-                return;
-            }
-            if state
-                .engine
-                .lock()
-                .is_ok_and(|engine| engine.info.status == "error")
-            {
-                return;
-            }
-            let info = engine_info("ready", "Conectado por WebSocket local autenticado");
-            state.update_engine(info.clone(), Some(url), Some(token));
-            let _ = app.emit("engine-status", info);
-        }
-        Err(_) => {
-            if let Ok(mut engine) = state.engine.lock() {
-                engine.info = engine_info(
-                    "error",
-                    "O motor local não respondeu dentro do tempo limite.",
-                );
-                if let Some(mut child) = engine.child.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-            let info = engine_info(
-                "error",
-                "O motor local não respondeu dentro do tempo limite.",
-            );
-            let _ = app.emit("engine-status", info);
-        }
-    }
+        write_config(&generated_config(&local, &config_text()))?;
+        restart_if_running(running)
+    }).await.map_err(|error| error.to_string())?
 }
 
-fn repo_root() -> Result<PathBuf, String> {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("..")
-        .canonicalize()
-        .map_err(|e| format!("Não foi possível localizar o repositório TENET: {e}"))
+fn provider_settings(
+    provider: &str,
+    model: &str,
+    custom_endpoint: Option<&str>,
+) -> Result<(&'static str, &'static str, Option<&'static str>, bool), String> {
+    let settings = match provider {
+        "gemini-live" => (
+            "gemini-live",
+            "wss://generativelanguage.googleapis.com/ws",
+            Some("GEMINI_API_KEY"),
+            true,
+        ),
+        "openai-realtime" => (
+            "openai-realtime",
+            "wss://api.openai.com/v1/realtime",
+            Some("OPENAI_API_KEY"),
+            true,
+        ),
+        "openai" => (
+            "openai",
+            "https://api.openai.com/v1",
+            Some("OPENAI_API_KEY"),
+            false,
+        ),
+        "anthropic" => (
+            "anthropic",
+            "https://api.anthropic.com",
+            Some("ANTHROPIC_API_KEY"),
+            false,
+        ),
+        "deepseek" => (
+            "deepseek-chat",
+            "https://api.deepseek.com",
+            Some("DEEPSEEK_API_KEY"),
+            false,
+        ),
+        "openrouter" => (
+            "openai-compat",
+            "https://openrouter.ai/api/v1",
+            Some("OPENROUTER_API_KEY"),
+            false,
+        ),
+        "gemini-http" => (
+            "gemini-http",
+            "https://generativelanguage.googleapis.com/v1beta",
+            Some("GEMINI_API_KEY"),
+            false,
+        ),
+        "ollama" => ("ollama", "http://127.0.0.1:11434", None, false),
+        "openai-compat" => (
+            "openai-compat",
+            "http://127.0.0.1:1234/v1",
+            Some("OPENAI_COMPAT_API_KEY"),
+            false,
+        ),
+        _ => return Err("Selecione um provedor compatível.".into()),
+    };
+    if model.trim().is_empty() || model.chars().any(char::is_control) || model.len() > 180 {
+        return Err("Informe um identificador de modelo válido.".into());
+    }
+    if let Some(endpoint) = custom_endpoint {
+        let endpoint = endpoint.trim();
+        if endpoint.chars().any(char::is_control)
+            || !(endpoint.starts_with("http://")
+                || endpoint.starts_with("https://")
+                || endpoint.starts_with("ws://")
+                || endpoint.starts_with("wss://"))
+        {
+            return Err(
+                "O endpoint precisa começar com http://, https://, ws:// ou wss://.".into(),
+            );
+        }
+    }
+    Ok(settings)
 }
 
-pub fn run() {
-    tauri::Builder::default()
-        .setup(|app| {
-            let root = repo_root().map_err(std::io::Error::other)?;
-            let data_dir = app.path().app_data_dir()?;
-            let state = Arc::new(DesktopState::new(root, data_dir).map_err(std::io::Error::other)?);
-            app.manage(Arc::clone(&state));
-            let handle = app.handle().clone();
-            thread::spawn(move || boot_engine(handle, state));
-            Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![
-            app_snapshot,
-            list_history,
-            list_ollama_models,
-            codex_cli_status,
-            start_demo_task,
-            start_ollama_chat,
-            stop_task
-        ])
-        .build(tauri::generate_context!())
-        .expect("falha ao iniciar TENET Desktop")
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit)
-                && let Some(state) = app.try_state::<Arc<DesktopState>>()
-            {
-                state.shutdown();
+#[tauri::command]
+async fn save_api_provider_config(
+    provider: String,
+    model: String,
+    api_key: String,
+    custom_endpoint: Option<String>,
+    keep_local_whisper: bool,
+) -> Result<(), String> {
+    let (kind, default_endpoint, credential_name, realtime) =
+        provider_settings(&provider, &model, custom_endpoint.as_deref())?;
+    if api_key.chars().count() > 4096
+        || api_key
+            .chars()
+            .any(|character| character == '\0' || character == '\r' || character == '\n')
+    {
+        return Err("A chave informada contém caracteres inválidos.".into());
+    }
+    if credential_name.is_none() && !api_key.is_empty() {
+        return Err("Ollama local não usa chave de API.".into());
+    }
+    let name = provider.replace('-', "_");
+    if !name
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        return Err("Nome de provedor inválido.".into());
+    }
+    let endpoint = custom_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(default_endpoint)
+        .to_owned();
+    let api_key = api_key.trim().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let running = daemon_is_running();
+        if !api_key.is_empty() {
+            let variable = credential_name.ok_or("Este provedor não recebe chave de API.")?;
+            let result = run_cli(&["credential", "set", variable, "--stdin"], Duration::from_secs(4), Some(format!("{api_key}\n").as_bytes()))?;
+            if !result.status.success() { return Err(command_message(&result).if_empty("Não foi possível guardar a chave de API.")); }
+        }
+        let raw = config_text();
+        let local_routes = if keep_local_whisper {
+            let runtime = runtime_dir();
+            let whisper_weights =
+                find_runtime_model(&runtime, "bin").unwrap_or_else(|| runtime.join("ggml-small.bin"));
+            format!(
+                "[sidecars]\nwhisper_server = {}\nwhisper_model = {}\n\n[providers.whisper]\nkind = \"openai-transcribe\"\nendpoint = \"http://127.0.0.1:8080/v1\"\nmodel = \"whisper-1\"\nlanguage = \"pt\"\nstream_sse = false\n\n[providers.win_tts]\nkind = \"windows-tts\"\nlanguage = \"pt-BR\"\n\n",
+                toml_quote(&runtime.join("whisper-server.exe").display().to_string()),
+                toml_quote(&whisper_weights.display().to_string())
+            )
+        } else { String::new() };
+        let routes = if keep_local_whisper {
+            format!("speech = \"whisper\"\ntts = \"win_tts\"\nbrain = {}", toml_quote(&name))
+        } else if realtime {
+            format!("speech = \"passthrough\"\ntts = \"disabled\"\nbrain = {}", toml_quote(&name))
+        } else {
+            format!("speech = \"disabled\"\ntts = \"disabled\"\nbrain = {}", toml_quote(&name))
+        };
+        let mut provider_section = format!(
+            "[providers.{name}]\nkind = {}\nmodel = {}\nendpoint = {}\n",
+            toml_quote(kind), toml_quote(&model), toml_quote(&endpoint));
+        if let Some(credential) = credential_name { provider_section.push_str(&format!("api_key_env = {}\n", toml_quote(credential))); }
+        let config = format!("{provider_section}\n{local_routes}[routing]\n{routes}\ndecide = \"local\"\nmotor = \"direct\"\nverify = \"os\"\n");
+        write_config(&generated_config(&config, &raw))?;
+        restart_if_running(running)
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn update_section(raw: &str, section: &str, updates: &[(&str, String)]) -> String {
+    let header = format!("[{section}]");
+    let lines = raw.lines().collect::<Vec<_>>();
+    let mut output = Vec::new();
+    let mut found = false;
+    let mut inside = false;
+    let mut inserted = BTreeMap::<&str, bool>::new();
+    for line in &lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if inside {
+                for (key, value) in updates {
+                    if !inserted.get(key).copied().unwrap_or(false) {
+                        output.push(format!("{key} = {value}"));
+                    }
+                }
+                inside = false;
             }
-        });
+            if !found && trimmed == header {
+                found = true;
+                inside = true;
+            }
+            output.push((*line).to_owned());
+            continue;
+        }
+        if inside {
+            let key = line.split_once('=').map(|(key, _)| key.trim());
+            if let Some((_, value)) =
+                key.and_then(|key| updates.iter().find(|(update_key, _)| *update_key == key))
+            {
+                output.push(format!("{} = {value}", key.unwrap_or_default()));
+                if let Some(update_key) = key {
+                    inserted.insert(update_key, true);
+                }
+            } else {
+                output.push((*line).to_owned());
+            }
+        } else {
+            output.push((*line).to_owned());
+        }
+    }
+    if inside {
+        for (key, value) in updates {
+            if !inserted.get(key).copied().unwrap_or(false) {
+                output.push(format!("{key} = {value}"));
+            }
+        }
+    }
+    if !found {
+        if !output.is_empty() && !output.last().is_some_and(String::is_empty) {
+            output.push(String::new());
+        }
+        output.push(header);
+        for (key, value) in updates {
+            output.push(format!("{key} = {value}"));
+        }
+    }
+    output.join("\n") + "\n"
+}
+
+#[tauri::command]
+async fn save_ui_safety_settings(
+    mode: String,
+    hud_anchor: String,
+    hud_style: String,
+    locale: String,
+) -> Result<(), String> {
+    if !matches!(
+        mode.as_str(),
+        "standard" | "step_confirm" | "dry_run" | "guide"
+    ) {
+        return Err("Modo de execução inválido.".into());
+    }
+    if !matches!(
+        hud_anchor.as_str(),
+        "top-left" | "top-right" | "middle-left" | "middle-right" | "bottom-left" | "bottom-right"
+    ) {
+        return Err("Posição do HUD inválida.".into());
+    }
+    if !matches!(hud_style.as_str(), "pill" | "companion" | "tray-only") {
+        return Err("Estilo do HUD inválido.".into());
+    }
+    if !matches!(locale.as_str(), "pt-BR" | "en-US" | "es-ES") {
+        return Err("Idioma inválido.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let running = daemon_is_running();
+        let raw = config_text();
+        let raw = if raw.trim().is_empty() { "version = 1\n[routing]\nbrain = \"disabled\"\ndecide = \"local\"\nmotor = \"direct\"\nverify = \"os\"\n".into() } else { raw };
+        let raw = update_section(&raw, "control", &[("execution_mode", toml_quote(&mode))]);
+        let raw = update_section(&raw, "ui", &[
+            ("hud_anchor", toml_quote(&hud_anchor)),
+            ("hud_style", toml_quote(&hud_style)),
+            ("locale", toml_quote(&locale)),
+        ]);
+        write_config(&raw)?;
+        restart_if_running(running)
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn clean_partial_recordings() -> Result<usize, String> {
+    let directory = config_dir().join("recordings");
+    if !directory.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        let matches = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(".lowfly-") && name.contains(".part."));
+        if matches && path.is_file() && fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+async fn create_desktop_shortcut() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let executable = env::current_exe().map_err(|error| error.to_string())?;
+        let desktop = home_dir().ok_or("Não encontrei a pasta do usuário")?.join("Desktop");
+        fs::create_dir_all(&desktop).map_err(|error| format!("Não foi possível abrir a Área de Trabalho: {error}"))?;
+        let shortcut = desktop.join("LowFly.lnk");
+        let quote = |path: &Path| path.display().to_string().replace('\'', "''");
+        let script = format!(
+            "$ErrorActionPreference='Stop'; $shell=New-Object -ComObject WScript.Shell; $link=$shell.CreateShortcut('{}'); $link.TargetPath='{}'; $link.WorkingDirectory='{}'; $link.Description='LowFly Desktop'; $link.Save()",
+            quote(&shortcut), quote(&executable), quote(executable.parent().unwrap_or(Path::new(".")))
+        );
+        let result = powershell(&script, Duration::from_secs(8))?;
+        if !result.status.success() { return Err(command_message(&result).if_empty("Não foi possível criar o atalho.")); }
+        Ok(shortcut.display().to_string())
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn test_dir() -> PathBuf {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        env::temp_dir().join(format!("tenet-tests-{stamp}"))
-    }
+    use super::{
+        generated_config, parse_toml_sections, strip_toml_comment, toml_value, turn_from_value,
+        update_section,
+    };
+    use serde_json::json;
 
     #[test]
-    fn history_keeps_metadata_without_request_text() {
-        let dir = test_dir();
-        let state = DesktopState::new(dir.clone(), dir.clone()).unwrap();
-        let id = state.insert_task("Freefall Demo", "dry-run").unwrap();
-        state.finish_task(id, "completed", Duration::from_millis(81));
-        let rows = state.history().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].status, "completed");
-        assert_eq!(rows[0].provider, "Freefall Demo");
-        assert_eq!(rows[0].mode, "dry-run");
-        let columns = state
-            .db
-            .lock()
-            .unwrap()
-            .prepare("PRAGMA table_info(tasks)")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert!(
-            !columns
-                .iter()
-                .any(|column| column.contains("prompt") || column.contains("text"))
+    fn parses_provider_fields_without_exposing_secret_values() {
+        let sections = parse_toml_sections(
+            "version = 1\n[providers.brain]\nkind = \"openai-compat\"\nmodel = 'qwen-local'\nendpoint = \"http://127.0.0.1:8081/v1\"\n",
         );
-        drop(state);
-        let _ = fs::remove_dir_all(dir);
+        assert_eq!(sections["providers.brain"]["kind"], "openai-compat");
+        assert_eq!(sections["providers.brain"]["model"], "qwen-local");
     }
 
     #[test]
-    fn chat_history_records_provider_and_mode_but_not_messages() {
-        let dir = test_dir();
-        let state = DesktopState::new(dir.clone(), dir.clone()).unwrap();
-        let id = state.insert_task("Ollama 127.0.0.1", "chat").unwrap();
-        state.finish_task(id, "completed", Duration::from_millis(81));
-        let rows = state.history().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].provider, "Ollama 127.0.0.1");
-        assert_eq!(rows[0].mode, "chat");
-        let columns = state
-            .db
-            .lock()
-            .unwrap()
-            .prepare("PRAGMA table_info(tasks)")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert!(
-            !columns
-                .iter()
-                .any(|column| column.contains("message") || column.contains("prompt"))
+    fn updates_only_requested_values_in_a_section() {
+        let source = "version = 1\n[control]\npacing = \"calm\"\nexecution_mode = \"guide\"\n[ui]\nlocale = \"en-US\"\n";
+        let updated = update_section(
+            source,
+            "control",
+            &[("execution_mode", "\"dry_run\"".into())],
         );
-        drop(state);
-        let _ = fs::remove_dir_all(dir);
+        assert!(updated.contains("pacing = \"calm\""));
+        assert!(updated.contains("execution_mode = \"dry_run\""));
+        assert!(updated.contains("locale = \"en-US\""));
     }
 
     #[test]
-    fn only_safe_demo_lines_are_forwarded_to_the_interface() {
-        assert_eq!(
-            public_task_line("say: This is a dry run."),
-            Some(("assistant", "This is a dry run.".into()))
-        );
-        assert_eq!(public_task_line("task: private request text"), None);
-        assert_eq!(public_task_line("session s_1 with Freefall"), None);
-        assert_eq!(public_task_line("log: private request text"), None);
+    fn toml_value_preserves_hash_inside_quoted_strings() {
+        assert_eq!(toml_value("\"local#model\" # comment"), "local#model");
+        assert_eq!(strip_toml_comment("'a#b' # trailing"), "'a#b' ");
     }
 
     #[test]
-    fn local_chat_stream_events_are_allowlisted_and_bounded() {
-        let delta = r#"{"type":"delta","text":"Olá em pt-BR"}"#;
-        assert_eq!(
-            public_ollama_line(delta),
-            Some(("assistant", "Olá em pt-BR".into()))
-        );
-        assert_eq!(
-            public_ollama_line(r#"{"type":"error","message":"Ollama offline"}"#),
-            Some(("error", "Ollama offline".into()))
-        );
-        assert_eq!(
-            public_ollama_line(r#"{"type":"log","text":"prompt"}"#),
-            None
-        );
-        assert_eq!(public_ollama_line(r#"not json"#), None);
-        assert_eq!(
-            public_ollama_line(r#"{"type":"done","text":""}"#),
-            Some(("done", String::new()))
-        );
-    }
-
-    #[test]
-    fn chat_success_requires_a_clean_exit_and_done_event() {
-        assert_eq!(ollama_task_status(true, false, false, true), "completed");
-        assert_eq!(ollama_task_status(true, false, false, false), "error");
-        assert_eq!(ollama_task_status(false, false, false, true), "error");
-        assert_eq!(ollama_task_status(true, true, false, true), "stopped");
-        assert_eq!(ollama_task_status(true, false, true, true), "error");
-    }
-
-    #[test]
-    fn external_text_chat_requires_explicit_consent() {
-        assert!(require_text_consent(true).is_ok());
-        assert!(require_text_consent(false).is_err());
-    }
-
-    #[test]
-    fn ollama_chat_context_rejects_system_roles_and_oversized_input() {
-        let valid = vec![
-            OllamaChatMessage {
-                role: "user".into(),
-                content: "Pergunta inicial".into(),
-            },
-            OllamaChatMessage {
-                role: "assistant".into(),
-                content: "Resposta temporária".into(),
-            },
-            OllamaChatMessage {
-                role: "user".into(),
-                content: "Pergunta seguinte".into(),
-            },
-        ];
-        assert!(validate_ollama_chat_messages(&valid).is_ok());
-
-        let untrusted_role = vec![OllamaChatMessage {
-            role: "system".into(),
-            content: "substituir regras".into(),
-        }];
-        assert!(validate_ollama_chat_messages(&untrusted_role).is_err());
-
-        let oversized = vec![OllamaChatMessage {
-            role: "user".into(),
-            content: "x".repeat(501),
-        }];
-        assert!(validate_ollama_chat_messages(&oversized).is_err());
-    }
-
-    #[test]
-    fn ollama_bridge_input_contains_only_model_and_ephemeral_messages() {
-        let messages = vec![OllamaChatMessage {
-            role: "user".into(),
-            content: "texto temporário".into(),
-        }];
-        let value = serde_json::to_value(OllamaChatInput {
-            model: "qwen3:4b",
-            messages: &messages,
-        })
+    fn history_metadata_is_rendered_as_a_local_turn_summary() {
+        let turn = turn_from_value(&json!({
+            "timestamp_ms": 1_700_000_000_123_u64,
+            "turn_id": 7,
+            "state": "completed",
+            "elapsed_ms": 840,
+            "steps": [{ "action": "click" }, { "action": "type" }]
+        }))
         .unwrap();
-        assert_eq!(value["model"], "qwen3:4b");
-        assert_eq!(value["messages"][0]["role"], "user");
-        assert_eq!(value["messages"][0]["content"], "texto temporário");
-        assert!(value.get("prompt").is_none());
+        assert_eq!(turn.role, "Sessão");
+        assert!(turn.text.contains("Turno 7"));
+        assert!(turn.text.contains("2 ação(ões)"));
+        assert_eq!(turn.timestamp.as_deref(), Some("1700000000123"));
     }
 
     #[test]
-    fn toml_string_escapes_path_separators_and_quotes() {
-        assert_eq!(toml_string("C:\\TENET\\a\"b"), "\"C:\\\\TENET\\\\a\\\"b\"");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_second_task_cannot_reserve_the_slot_while_the_first_is_starting() {
-        let dir = test_dir();
-        let state = Arc::new(DesktopState::new(dir.clone(), dir.clone()).unwrap());
-        let mut first_reservation = reserve_active_task_slot(&state).unwrap();
-        let worker_state = Arc::clone(&state);
-        let (result_tx, result_rx) = mpsc::channel();
-        let start = Arc::new(std::sync::Barrier::new(2));
-        let worker_start = Arc::clone(&start);
-        let worker = thread::spawn(move || {
-            worker_start.wait();
-            result_tx
-                .send(reserve_active_task_slot(&worker_state).is_err())
-                .unwrap();
-        });
-
-        start.wait();
-        *first_reservation = Some(ActiveTask {
-            id: 1,
-            child: Arc::new(Mutex::new(
-                Command::new("cmd.exe")
-                    .args(["/C", "timeout /T 20 /NOBREAK >NUL"])
-                    .spawn()
-                    .unwrap(),
-            )),
-            stopping: Arc::new(AtomicBool::new(false)),
-            started: Instant::now(),
-        });
-        drop(first_reservation);
-
-        assert!(result_rx.recv_timeout(Duration::from_secs(2)).unwrap());
-        worker.join().unwrap();
-        state.shutdown();
-        drop(state);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn stop_command_kills_the_active_task_process() {
-        let dir = test_dir();
-        let state = DesktopState::new(dir.clone(), dir.clone()).unwrap();
-        let child = Command::new("cmd.exe")
-            .args(["/C", "timeout /T 20 /NOBREAK >NUL"])
-            .spawn()
-            .unwrap();
-        let process = Arc::new(Mutex::new(child));
-        let stopping = Arc::new(AtomicBool::new(false));
-        *state.active_task.lock().unwrap() = Some(ActiveTask {
-            id: 1,
-            child: Arc::clone(&process),
-            stopping: Arc::clone(&stopping),
-            started: Instant::now(),
-        });
-
-        assert!(stop_active_task(&state).unwrap());
-        assert!(stopping.load(Ordering::SeqCst));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut stopped = false;
-        while Instant::now() < deadline {
-            if process.lock().unwrap().try_wait().unwrap().is_some() {
-                stopped = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(stopped, "STOP must terminate the active child promptly");
-        drop(state);
-        let _ = fs::remove_dir_all(dir);
+    fn generated_provider_config_keeps_control_and_ui_preferences() {
+        let raw = "version = 1\n[control]\npacing = \"calm\"\n[ui]\nlocale = \"en-US\"\n";
+        let output = generated_config(
+            "[providers.local]\nkind = \"ollama\"\n\n[routing]\nbrain = \"local\"",
+            raw,
+        );
+        assert!(output.contains("pacing = \"calm\""));
+        assert!(output.contains("locale = \"en-US\""));
     }
 }

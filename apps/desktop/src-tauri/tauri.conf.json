@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "TENET Desktop",
+  "productName": "LowFly",
   "version": "0.1.0",
-  "identifier": "com.tenet.desktop",
+  "identifier": "com.lowfly.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,14 +13,14 @@
     "windows": [
       {
         "label": "main",
-        "title": "TENET Desktop",
-        "width": 1120,
-        "height": 780,
-        "minWidth": 920,
-        "minHeight": 660,
+        "title": "LowFly",
+        "width": 1060,
+        "height": 740,
+        "minWidth": 880,
+        "minHeight": 620,
         "resizable": true,
         "center": true,
-        "backgroundColor": "#090b11"
+        "backgroundColor": "#0b0d11"
       }
     ],
     "security": {
