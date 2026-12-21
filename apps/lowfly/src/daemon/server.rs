@@ -747,10 +747,9 @@ impl DaemonServer {
                 self.0.cancel.cancel();
                 return IpcResponse::Accepted;
             }
-            OpenConsole => {
-                let exe = std::env::current_exe().ok();
+            OpenConsole | OpenSettings => {
                 let config_path = self.0.config.clone();
-                let spawned = exe.is_some_and(|exe| spawn_console(&exe, &config_path));
+                let spawned = open_desktop_or_console(Some(&config_path));
                 return if spawned {
                     IpcResponse::Accepted
                 } else {
@@ -881,6 +880,102 @@ impl DaemonServer {
         self.refresh_panel().await;
         Ok(IpcResponse::Settings(s))
     }
+}
+
+/// Focus the running desktop UI, start it when installed, or use the TUI when
+/// no desktop executable is present.
+pub(crate) fn open_desktop_or_console(config_path: Option<&std::path::Path>) -> bool {
+    if desktop_ui_responds() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(executable) = desktop_executable() {
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+        };
+        return Command::new(executable)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000 | 0x0000_0008) // CREATE_NO_WINDOW | DETACHED_PROCESS
+            .spawn()
+            .is_ok();
+    }
+    let executable = match std::env::current_exe() {
+        Ok(executable) => executable,
+        Err(_) => return false,
+    };
+    let default_config = crate::config::default_config_dir().map(|root| root.join("lowfly.toml"));
+    let config_path = config_path.or(default_config.as_deref());
+    let empty = std::path::Path::new("");
+    spawn_console(&executable, config_path.unwrap_or(empty))
+}
+
+fn desktop_ui_responds() -> bool {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::{SocketAddr, TcpStream},
+        time::Duration,
+    };
+    let Some(port_file) =
+        crate::config::default_config_dir().map(|root| root.join("run").join("desktop-ui.port"))
+    else {
+        return false;
+    };
+    let Ok(port) = std::fs::read_to_string(port_file) else {
+        return false;
+    };
+    let Ok(port) = port.trim().parse::<u16>() else {
+        return false;
+    };
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(350)) else {
+        return false;
+    };
+    if stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .is_err()
+        || stream.write_all(b"SHOW\n").is_err()
+    {
+        return false;
+    }
+    let mut response = String::new();
+    BufReader::new(stream)
+        .read_line(&mut response)
+        .is_ok_and(|_| response.trim() == "OK")
+}
+
+#[cfg(target_os = "windows")]
+fn desktop_executable() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    if let Some(path) = std::env::var_os("LOWFLY_DESKTOP_EXE").map(PathBuf::from)
+        && path.is_file()
+    {
+        return Some(path);
+    }
+    let current = std::env::current_exe().ok()?;
+    if let Some(path) = current
+        .parent()
+        .map(|directory| directory.join("lowfly-desktop.exe"))
+        .filter(|path| path.is_file())
+    {
+        return Some(path);
+    }
+    for ancestor in current.ancestors() {
+        for profile in ["release", "debug"] {
+            let path = ancestor
+                .join("desktop")
+                .join("src-tauri")
+                .join("target")
+                .join(profile)
+                .join("lowfly-desktop.exe");
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {

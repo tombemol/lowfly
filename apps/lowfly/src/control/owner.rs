@@ -631,6 +631,9 @@ impl Owner {
             OverlayEvent::StopClicked => {
                 let _ = self.interrupt(Terminated).await;
             }
+            OverlayEvent::OpenSettings => {
+                let _ = crate::daemon::server::open_desktop_or_console(None);
+            }
             OverlayEvent::BeginEdit => {
                 let _ = self.begin_edit().await;
             }
@@ -824,7 +827,11 @@ impl Owner {
             ResetSession => {
                 let _ = self.reset_session(SessionResetReason::UserRequested).await;
             }
-            ShowAgentPermission | ReplayHistory { .. } | OpenConsole => return,
+            ShowAgentPermission | ReplayHistory { .. } => return,
+            OpenConsole | OpenSettings => {
+                let _ = crate::daemon::server::open_desktop_or_console(None);
+                return;
+            }
         }
         self.refresh_local_panel();
     }

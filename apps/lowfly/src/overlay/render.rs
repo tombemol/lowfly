@@ -186,6 +186,46 @@ pub(super) fn fill(pixels: &mut Pixmap, path: &Path, color: Color) {
     );
 }
 
+fn draw_gear(pixels: &mut Pixmap, bounds: Rect, scale: f32) {
+    if bounds.width == 0 || bounds.height == 0 {
+        return;
+    }
+    let center = (
+        bounds.x as f32 + bounds.width as f32 / 2.,
+        bounds.y as f32 + bounds.height as f32 / 2.,
+    );
+    let root = 5.8 * scale;
+    let tooth = 7.7 * scale;
+    let mut gear = PathBuilder::new();
+    for index in 0..32 {
+        let angle = std::f32::consts::TAU * index as f32 / 32. - std::f32::consts::FRAC_PI_2;
+        let radius = if index % 4 < 2 { root } else { tooth };
+        let point = (
+            center.0 + angle.cos() * radius,
+            center.1 + angle.sin() * radius,
+        );
+        if point.0 < 0.
+            || point.1 < 0.
+            || point.0 >= pixels.width() as f32
+            || point.1 >= pixels.height() as f32
+        {
+            return;
+        }
+        if index == 0 {
+            gear.move_to(point.0, point.1);
+        } else {
+            gear.line_to(point.0, point.1);
+        }
+    }
+    gear.close();
+    if let Some(path) = gear.finish() {
+        fill(pixels, &path, INK);
+    }
+    if let Some(hole) = PathBuilder::from_circle(center.0, center.1, 2.9 * scale) {
+        fill(pixels, &hole, DARK);
+    }
+}
+
 pub(super) fn rounded(b: Rect, radius: f32) -> Option<Path> {
     let (x, y, w, h) = (b.x as f32, b.y as f32, b.width as f32, b.height as f32);
     if w <= 0.0 || h <= 0.0 {
@@ -1074,6 +1114,9 @@ impl Renderer {
         }
         if let Some(mark) = &layout.recording {
             self.recording_mark(&mut p, layout, mark);
+        }
+        if let Some(settings) = layout.settings {
+            draw_gear(&mut p, settings, s);
         }
         if let Some(b) = layout.stop {
             let square = Rect {

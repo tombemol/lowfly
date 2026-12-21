@@ -183,6 +183,7 @@ pub struct PillLayout {
     pub scale: f32,
     pub orb: Rect,
     pub editor: Option<Rect>,
+    pub settings: Option<Rect>,
     pub stop: Option<Rect>,
     pub resume: Option<Rect>,
     pub confirm: Option<Rect>,
@@ -239,6 +240,7 @@ impl InputShape {
 pub(super) struct InteractiveLayout {
     bounds: Rect,
     editor: Option<Rect>,
+    settings: Option<Rect>,
     resume: Option<Rect>,
     orb: Rect,
     pub stop: Option<(Rect, Rect)>,
@@ -333,6 +335,7 @@ impl PillLayout {
             orb: empty,
             status: empty,
             editor: None,
+            settings: None,
             stop: None,
             resume: None,
             confirm: None,
@@ -387,13 +390,13 @@ impl PillLayout {
                 .unwrap()
                 .max(72);
             let available = (host.width as f32 / s).floor() as u32;
-            let secondary = !stopped && (can_edit || paused) && 94 + longest + stop_w <= available;
+            let secondary = !stopped && (can_edit || paused) && 134 + longest + stop_w <= available;
             let reserved = if stopped {
                 54
             } else if secondary {
-                94 + stop_w
+                134 + stop_w
             } else {
-                54 + stop_w
+                94 + stop_w
             };
             let live_w = (reserved + longest).min(available);
             let w = if editing { 448.min(available) } else { live_w };
@@ -417,11 +420,12 @@ impl PillLayout {
             if !stopped {
                 let x = w - 6 - stop_w;
                 l.stop = Some(control(x, stop_w));
+                l.settings = Some(control(x - 40, 32));
                 if editing {
-                    l.editor = Some(control(36, x - 48));
+                    l.editor = Some(control(36, x - 84));
                     preferred_right = Some((host.width + px(live_w)) / 2);
                 } else if secondary {
-                    let action = control(x - 40, 32);
+                    let action = control(x - 80, 32);
                     if paused {
                         l.resume = Some(action);
                     } else {
@@ -470,7 +474,12 @@ impl PillLayout {
         self.bounds.x -= delta;
         self.bounds.width = width;
         self.status.width = self.status.width.saturating_add_signed(delta);
-        for control in self.editor.iter_mut().chain(&mut self.stop) {
+        for control in self
+            .editor
+            .iter_mut()
+            .chain(&mut self.settings)
+            .chain(&mut self.stop)
+        {
             control.x += delta;
         }
         width < cap
@@ -702,6 +711,7 @@ impl PillLayout {
         InteractiveLayout {
             bounds: self.bounds,
             editor: self.editor,
+            settings: self.settings,
             resume: self.resume,
             orb: self.orb,
             stop: self.stop.map(local_and_screen),
@@ -771,6 +781,9 @@ impl PillLayout {
             }
             return None;
         }
+        if hit(self.settings) {
+            return Some(OpenSettings);
+        }
         // The compact surface routes its only hit through the Quick Panel.
         // It has no editor, resume control or standalone Stop button.
         self.stop?;
@@ -818,6 +831,60 @@ mod tests {
                 .y,
             72
         );
+    }
+
+    #[test]
+    fn settings_gear_is_visible_and_opens_settings_without_changing_voice_state() {
+        let now = Instant::now();
+        let base = scene();
+        for state in [
+            PillState::Ready,
+            PillState::Listening,
+            PillState::Running,
+            PillState::Paused,
+            PillState::Editing,
+        ] {
+            let layout = PillLayout::new(
+                &Scene {
+                    pill: state.clone(),
+                    ..base.clone()
+                },
+                base.bounds,
+            );
+            let settings = layout.settings.expect("active HUD should show settings");
+            assert_eq!(
+                layout.hit_test(
+                    &state,
+                    settings.x + settings.width as i32 / 2,
+                    settings.y + settings.height as i32 / 2,
+                    now,
+                    crate::desktop::InputSource::Physical,
+                ),
+                Some(OverlayEvent::OpenSettings)
+            );
+        }
+        let stopped = PillLayout::new(
+            &Scene {
+                pill: PillState::Terminated,
+                ..base.clone()
+            },
+            base.bounds,
+        );
+        assert!(stopped.settings.is_none());
+    }
+
+    #[test]
+    fn recording_reservation_does_not_move_settings_or_editor_controls() {
+        let scene = Scene {
+            pill: PillState::Listening,
+            ..scene()
+        };
+        let mut layout = PillLayout::new(&scene, scene.bounds);
+        let settings = layout.settings;
+        let editor = layout.editor;
+        layout.reserve_recording(&scene.pill);
+        assert_eq!(layout.settings, settings);
+        assert_eq!(layout.editor, editor);
     }
 
     #[test]

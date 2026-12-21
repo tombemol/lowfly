@@ -1,6 +1,6 @@
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     os::windows::{io::AsRawHandle, process::CommandExt},
     process::{Child, ChildStdin, Command, Stdio},
     thread,
@@ -20,12 +20,12 @@ use crate::{config::AppConfig, models::ModelError};
 
 use super::{
     SidecarKind, SidecarPlan, SidecarSettings, available_port, command_args, health_is_ready,
-    runtime_dir,
+    matching_mmproj, runtime_dir, runtime_dirs,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
 
 struct Job(isize);
 
@@ -90,6 +90,10 @@ pub struct SidecarSupervisor {
 impl SidecarSupervisor {
     pub fn start_configured(settings: &SidecarSettings) -> Result<Self, ModelError> {
         let plans = settings.plans(&runtime_dir()?)?;
+        Self::start_plans(plans)
+    }
+
+    fn start_plans(plans: Vec<SidecarPlan>) -> Result<Self, ModelError> {
         let mut supervisor = Self {
             children: Vec::with_capacity(plans.len()),
             whisper_endpoint: None,
@@ -102,12 +106,121 @@ impl SidecarSupervisor {
         Ok(supervisor)
     }
 
+    pub fn start_for_app(settings: &SidecarSettings, app: &AppConfig) -> Result<Self, ModelError> {
+        settings.validate()?;
+        if sidecars_are_explicit(settings) {
+            return Self::start_plans(settings.plans(&super::effective_runtime_dir()?)?);
+        }
+
+        let mut supervisor = Self {
+            children: Vec::new(),
+            whisper_endpoint: None,
+            llama_endpoint: None,
+        };
+        let mut plans = Vec::new();
+        for runtime in runtime_dirs() {
+            plans.extend(SidecarSettings::default().plans(&runtime)?);
+        }
+
+        let speech = app.providers.get(app.routing.speech.provider());
+        if let Some(provider) = speech.filter(|provider| is_whisper(&provider.kind)) {
+            let endpoint = provider.endpoint.as_deref();
+            if let Some(endpoint) = endpoint {
+                // A remote speech provider is never replaced by a local server.
+                if let Some((port, true)) = loopback_port(endpoint) {
+                    let address = SocketAddr::from(([127, 0, 0, 1], port));
+                    if !health(address)
+                        && may_start_auto_sidecar(port, 8080)
+                        && let Some(plan) =
+                            plans.iter().find(|plan| plan.kind == SidecarKind::Whisper)
+                    {
+                        let inference_path = transcription_path(endpoint);
+                        let args = whisper_auto_args(
+                            plan,
+                            port,
+                            provider.language.as_deref(),
+                            inference_path,
+                        );
+                        supervisor.start_with_args(
+                            plan.clone(),
+                            port,
+                            args,
+                            Some(inference_path),
+                        )?;
+                    }
+                }
+            } else {
+                let port = 8080;
+                let address = SocketAddr::from(([127, 0, 0, 1], port));
+                if health(address) {
+                    supervisor.whisper_endpoint = Some(format!("http://127.0.0.1:{port}"));
+                } else if may_start_auto_sidecar(port, 8080)
+                    && let Some(plan) = plans.iter().find(|plan| plan.kind == SidecarKind::Whisper)
+                {
+                    let args = whisper_auto_args(
+                        plan,
+                        port,
+                        provider.language.as_deref(),
+                        "/audio/transcriptions",
+                    );
+                    supervisor.start_with_args(
+                        plan.clone(),
+                        port,
+                        args,
+                        Some("/audio/transcriptions"),
+                    )?;
+                }
+            }
+        }
+
+        let brain = app.providers.get(app.routing.brain.provider());
+        if let Some(provider) = brain.filter(|provider| is_llama(&provider.kind)) {
+            let endpoint = provider.endpoint.as_deref();
+            if let Some(endpoint) = endpoint {
+                if let Some((port, true)) = loopback_port(endpoint) {
+                    let address = SocketAddr::from(([127, 0, 0, 1], port));
+                    if !health(address)
+                        && may_start_auto_sidecar(port, 8081)
+                        && let Some(plan) =
+                            plans.iter().find(|plan| plan.kind == SidecarKind::Llama)
+                    {
+                        let args = llama_auto_args(plan, port, provider.model.as_deref());
+                        supervisor.start_with_args(plan.clone(), port, args, None)?;
+                    }
+                }
+            } else {
+                let port = 8081;
+                let address = SocketAddr::from(([127, 0, 0, 1], port));
+                if health(address) {
+                    supervisor.llama_endpoint = Some(format!("http://127.0.0.1:{port}/v1"));
+                } else if may_start_auto_sidecar(port, 8081)
+                    && let Some(plan) = plans.iter().find(|plan| plan.kind == SidecarKind::Llama)
+                {
+                    let args = llama_auto_args(plan, port, provider.model.as_deref());
+                    supervisor.start_with_args(plan.clone(), port, args, None)?;
+                }
+            }
+        }
+        Ok(supervisor)
+    }
+
     fn start(&mut self, plan: SidecarPlan, port: u16) -> Result<String, ModelError> {
+        let args = command_args(plan.kind, &plan.model, port)?;
+        let inference_path = (plan.kind == SidecarKind::Whisper).then_some("/audio/transcriptions");
+        self.start_with_args(plan, port, args, inference_path)
+    }
+
+    fn start_with_args(
+        &mut self,
+        plan: SidecarPlan,
+        port: u16,
+        args: Vec<std::ffi::OsString>,
+        inference_path: Option<&str>,
+    ) -> Result<String, ModelError> {
         let model_dir = plan
             .model
             .parent()
             .ok_or_else(|| ModelError::Config("Sidecar model needs a parent directory".into()))?;
-        let args = command_args(plan.kind, &plan.model, port)?;
         let mut command = Command::new(&plan.executable);
         command
             .args(args)
@@ -134,7 +247,7 @@ impl SidecarSupervisor {
             _stdin: stdin,
         });
         let address = SocketAddr::from(([127, 0, 0, 1], port));
-        self.wait_until_ready(plan.kind, address)?;
+        self.wait_until_ready(plan.kind, address, inference_path)?;
         let endpoint = format!("http://127.0.0.1:{port}");
         match plan.kind {
             SidecarKind::Whisper => self.whisper_endpoint = Some(endpoint.clone()),
@@ -147,6 +260,7 @@ impl SidecarSupervisor {
         &mut self,
         kind: SidecarKind,
         address: SocketAddr,
+        inference_path: Option<&str>,
     ) -> Result<(), ModelError> {
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         while Instant::now() < deadline {
@@ -169,7 +283,7 @@ impl SidecarSupervisor {
             }
             if health(address) {
                 if kind == SidecarKind::Whisper {
-                    warmup_whisper(address)?;
+                    warmup_whisper(address, inference_path.unwrap_or("/audio/transcriptions"))?;
                     if let Some(status) = self
                         .children
                         .last_mut()
@@ -218,10 +332,166 @@ impl SidecarSupervisor {
     }
 }
 
+fn sidecars_are_explicit(settings: &SidecarSettings) -> bool {
+    settings.whisper_server.is_some()
+        || settings.whisper_model.is_some()
+        || settings.whisper_port.is_some()
+        || settings.llama_server.is_some()
+        || settings.llama_model.is_some()
+        || settings.llama_port.is_some()
+}
+
+fn is_whisper(kind: &str) -> bool {
+    [
+        "whisper",
+        "openai-transcribe",
+        "openai-transcription",
+        "openai-stt",
+    ]
+    .iter()
+    .any(|candidate| kind.eq_ignore_ascii_case(candidate))
+}
+
+fn is_llama(kind: &str) -> bool {
+    ["llama.cpp", "llama-cpp", "llamacpp"]
+        .iter()
+        .any(|candidate| kind.eq_ignore_ascii_case(candidate))
+}
+
+fn loopback_port(endpoint: &str) -> Option<(u16, bool)> {
+    let url = url::Url::parse(endpoint).ok()?;
+    if url.scheme() != "http" {
+        return None;
+    }
+    let host = url.host_str()?;
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    Some((url.port_or_known_default()?, loopback))
+}
+
+fn transcription_path(endpoint: &str) -> &'static str {
+    if url::Url::parse(endpoint)
+        .ok()
+        .is_some_and(|url| url.path().trim_end_matches('/').ends_with("/v1"))
+    {
+        "/v1/audio/transcriptions"
+    } else {
+        "/audio/transcriptions"
+    }
+}
+
+fn whisper_auto_args(
+    plan: &SidecarPlan,
+    port: u16,
+    language: Option<&str>,
+    inference_path: &str,
+) -> Vec<std::ffi::OsString> {
+    let model = plan.model.file_name().unwrap_or_default();
+    let language = language
+        .and_then(|value| value.split('-').next())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("auto");
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |cpus| cpus.get().saturating_sub(2).clamp(4, 8));
+    [
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string().into(),
+        "--inference-path".into(),
+        inference_path.into(),
+        "-l".into(),
+        language.into(),
+        "-t".into(),
+        threads.to_string().into(),
+        "-m".into(),
+        model.to_os_string(),
+    ]
+    .into()
+}
+
+fn llama_auto_args(plan: &SidecarPlan, port: u16, alias: Option<&str>) -> Vec<std::ffi::OsString> {
+    let model = plan.model.file_name().unwrap_or_default();
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string().into(),
+        "-m".into(),
+        model.to_os_string(),
+    ];
+    if let Some(mmproj) = matching_mmproj(&plan.model) {
+        args.extend([
+            "--mmproj".into(),
+            mmproj.file_name().unwrap_or_default().to_os_string(),
+        ]);
+    }
+    if let Some(alias) = alias.filter(|alias| !alias.trim().is_empty()) {
+        args.extend(["--alias".into(), alias.into()]);
+    }
+    args.extend([
+        "-ngl".into(),
+        "99".into(),
+        "--ctx-size".into(),
+        "8192".into(),
+        "--parallel".into(),
+        "1".into(),
+        "-ctk".into(),
+        "q8_0".into(),
+        "-ctv".into(),
+        "q8_0".into(),
+    ]);
+    args
+}
+
+fn may_start_auto_sidecar(port: u16, default_port: u16) -> bool {
+    let forced = std::env::var("LOWFLY_FORCE_AUTO_SIDECAR").as_deref() == Ok("1");
+    let disabled = std::env::var_os("LOWFLY_NO_AUTO_SIDECAR").is_some();
+    auto_start_allowed(is_test_process(), port, default_port, disabled, forced)
+}
+
+fn auto_start_allowed(
+    is_test: bool,
+    port: u16,
+    default_port: u16,
+    disabled: bool,
+    forced: bool,
+) -> bool {
+    if forced {
+        return true;
+    }
+    if disabled {
+        return false;
+    }
+    // Custom ports in test processes require the force override so mocked
+    // providers cannot have their port unexpectedly claimed by a child.
+    if is_test && port != default_port {
+        return false;
+    }
+    !is_test
+}
+
+fn is_test_process() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.file_stem()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .is_some_and(|name| name.ends_with("_suite") || name.contains("_suite-"))
+}
+
 fn health(address: SocketAddr) -> bool {
     match health_at(address, "/health") {
         Some(true) => true,
-        Some(false) => health_at(address, "/").unwrap_or(false),
+        Some(false) => {
+            health_at(address, "/") == Some(true) || health_at(address, "/v1/models") == Some(true)
+        }
         None => false,
     }
 }
@@ -256,7 +526,7 @@ fn health_at(address: SocketAddr, path: &str) -> Option<bool> {
     Some(health_is_ready(&line))
 }
 
-fn warmup_whisper(address: SocketAddr) -> Result<(), ModelError> {
+fn warmup_whisper(address: SocketAddr, inference_path: &str) -> Result<(), ModelError> {
     let mut wav = Vec::with_capacity(32_044);
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&32_036_u32.to_le_bytes());
@@ -290,7 +560,7 @@ fn warmup_whisper(address: SocketAddr) -> Result<(), ModelError> {
         })?;
     write!(
         stream,
-        "POST /audio/transcriptions HTTP/1.1\r\nHost: {address}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {inference_path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
     .and_then(|_| stream.write_all(&body))
@@ -325,6 +595,104 @@ mod tests {
     use super::{Job, SidecarSupervisor, health, warmup_whisper};
 
     #[test]
+    fn automatic_whisper_args_follow_openai_v1_path_and_short_language() {
+        use crate::sidecar::{SidecarKind, SidecarPlan};
+        let plan = SidecarPlan {
+            kind: SidecarKind::Whisper,
+            executable: "whisper-server.exe".into(),
+            model: "models/ggml-large-v3-turbo-q5_0.bin".into(),
+            port: None,
+        };
+        let args = super::whisper_auto_args(&plan, 8080, Some("pt-BR"), "/v1/audio/transcriptions");
+        let args = args
+            .iter()
+            .map(|argument| argument.to_string_lossy())
+            .collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--inference-path", "/v1/audio/transcriptions"])
+        );
+        assert!(args.windows(2).any(|pair| pair == ["-l", "pt"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-m", "ggml-large-v3-turbo-q5_0.bin"])
+        );
+        assert!(args.windows(2).any(
+            |pair| pair[0] == "-t" && pair[1].parse::<u8>().is_ok_and(|n| (4..=8).contains(&n))
+        ));
+    }
+
+    #[test]
+    fn automatic_llama_args_attach_matching_mmproj_and_provider_alias() {
+        use crate::sidecar::{SidecarKind, SidecarPlan};
+        let runtime = tempfile::tempdir().unwrap();
+        let model_dir = runtime.path().join("llama/models");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let model = model_dir.join("Qwen3VL-2B-Instruct-Q4_K_M.gguf");
+        std::fs::write(&model, []).unwrap();
+        std::fs::write(model_dir.join("mmproj-Qwen3VL-2B-Instruct-F16.gguf"), []).unwrap();
+        let plan = SidecarPlan {
+            kind: SidecarKind::Llama,
+            executable: runtime.path().join("llama/llama-server.exe"),
+            model,
+            port: Some(8081),
+        };
+        let args = super::llama_auto_args(&plan, 8081, Some("Qwen3VL-local"));
+        let args = args
+            .iter()
+            .map(|argument| argument.to_string_lossy())
+            .collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--mmproj", "mmproj-Qwen3VL-2B-Instruct-F16.gguf"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--alias", "Qwen3VL-local"])
+        );
+        for (flag, value) in [
+            ("-ngl", "99"),
+            ("--ctx-size", "8192"),
+            ("--parallel", "1"),
+            ("-ctk", "q8_0"),
+            ("-ctv", "q8_0"),
+        ] {
+            assert!(args.windows(2).any(|pair| pair == [flag, value]));
+        }
+    }
+
+    #[test]
+    fn loopback_detection_and_test_port_safety_are_explicit() {
+        assert_eq!(
+            super::loopback_port("http://127.0.0.1:8080/v1"),
+            Some((8080, true))
+        );
+        assert_eq!(
+            super::loopback_port("http://localhost:8081/v1"),
+            Some((8081, true))
+        );
+        assert_eq!(
+            super::loopback_port("http://example.com/v1"),
+            Some((80, false))
+        );
+        assert_eq!(
+            super::transcription_path("http://127.0.0.1:8080/v1"),
+            "/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            super::transcription_path("http://127.0.0.1:8080"),
+            "/audio/transcriptions"
+        );
+        assert!(!super::auto_start_allowed(true, 8080, 8080, false, false));
+        assert!(!super::auto_start_allowed(true, 43125, 8080, false, false));
+        assert!(!super::auto_start_allowed(false, 43125, 8080, true, false));
+        assert!(super::auto_start_allowed(false, 8080, 8080, false, false));
+        assert!(super::auto_start_allowed(false, 8081, 8081, false, false));
+        assert!(super::auto_start_allowed(false, 43125, 8080, false, false));
+        assert!(super::auto_start_allowed(true, 43125, 8080, true, true));
+    }
+
+    #[test]
     fn closing_the_job_terminates_the_managed_process() {
         use std::os::windows::process::CommandExt;
         let mut child = std::process::Command::new("powershell.exe")
@@ -336,7 +704,10 @@ mod tests {
         drop(job);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while child.try_wait().unwrap().is_none() {
-            assert!(std::time::Instant::now() < deadline, "child outlived its job");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child outlived its job"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
@@ -344,27 +715,39 @@ mod tests {
     #[test]
     fn supervised_whisper_defaults_to_non_streaming_without_overriding_remote_routes() {
         let mut app = crate::config::AppConfig::default();
-        app.providers.insert("local".into(), crate::config::ProviderConfig {
-            kind: "whisper".into(),
-            model: Some("large-v3".into()),
-            language: Some("pt-BR".into()),
-            ..Default::default()
-        });
-        app.providers.insert("remote".into(), crate::config::ProviderConfig {
-            kind: "openai-transcribe".into(),
-            endpoint: Some("https://example.com/v1".into()),
-            stream_sse: Some(true),
-            ..Default::default()
-        });
+        app.providers.insert(
+            "local".into(),
+            crate::config::ProviderConfig {
+                kind: "whisper".into(),
+                model: Some("large-v3".into()),
+                language: Some("pt-BR".into()),
+                ..Default::default()
+            },
+        );
+        app.providers.insert(
+            "remote".into(),
+            crate::config::ProviderConfig {
+                kind: "openai-transcribe".into(),
+                endpoint: Some("https://example.com/v1".into()),
+                stream_sse: Some(true),
+                ..Default::default()
+            },
+        );
         let supervisor = SidecarSupervisor {
             children: Vec::new(),
             whisper_endpoint: Some("http://127.0.0.1:43125".into()),
             llama_endpoint: None,
         };
         supervisor.apply_endpoints(&mut app);
-        assert_eq!(app.providers["local"].endpoint.as_deref(), Some("http://127.0.0.1:43125"));
+        assert_eq!(
+            app.providers["local"].endpoint.as_deref(),
+            Some("http://127.0.0.1:43125")
+        );
         assert_eq!(app.providers["local"].stream_sse, Some(false));
-        assert_eq!(app.providers["remote"].endpoint.as_deref(), Some("https://example.com/v1"));
+        assert_eq!(
+            app.providers["remote"].endpoint.as_deref(),
+            Some("https://example.com/v1")
+        );
         assert_eq!(app.providers["remote"].stream_sse, Some(true));
     }
 
@@ -411,19 +794,28 @@ fn main() {
             .arg(&source)
             .output()
             .unwrap();
-        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
         let port = super::available_port().unwrap();
         let mut supervisor = SidecarSupervisor {
             children: Vec::new(),
             whisper_endpoint: None,
             llama_endpoint: None,
         };
-        let endpoint = supervisor.start(super::SidecarPlan {
-            kind: super::SidecarKind::Whisper,
-            executable,
-            model,
-            port: None,
-        }, port).unwrap();
+        let endpoint = supervisor
+            .start(
+                super::SidecarPlan {
+                    kind: super::SidecarKind::Whisper,
+                    executable,
+                    model,
+                    port: None,
+                },
+                port,
+            )
+            .unwrap();
         assert_eq!(endpoint, format!("http://127.0.0.1:{port}"));
         let log = std::fs::read_to_string(model_dir.join("fixture.log")).unwrap();
         assert!(log.contains(&format!("cwd={}", model_dir.display())));
@@ -436,8 +828,13 @@ fn main() {
         drop(supervisor);
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(100)).is_ok() {
-            assert!(std::time::Instant::now() < deadline, "sidecar survived supervisor drop");
+        while std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(100))
+            .is_ok()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sidecar survived supervisor drop"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
@@ -464,8 +861,14 @@ fn main() {
                 };
                 let mut bytes = [0_u8; 1024];
                 let count = stream.read(&mut bytes).unwrap();
-                assert!(String::from_utf8_lossy(&bytes[..count]).starts_with(&format!("GET {path} ")));
-                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                assert!(
+                    String::from_utf8_lossy(&bytes[..count]).starts_with(&format!("GET {path} "))
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
             }
         });
         let ready = health(address);
@@ -513,7 +916,45 @@ fn main() {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .unwrap();
         });
-        assert!(warmup_whisper(address).is_ok());
+        assert!(warmup_whisper(address, "/audio/transcriptions").is_ok());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn whisper_v1_warmup_uses_the_configured_inference_path() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut bytes = Vec::new();
+            let mut block = [0_u8; 4096];
+            let headers_end = loop {
+                let read = stream.read(&mut block).unwrap();
+                assert_ne!(read, 0, "warm-up request ended before headers");
+                bytes.extend_from_slice(&block[..read]);
+                if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&bytes[..headers_end]);
+            assert!(headers.starts_with("POST /v1/audio/transcriptions HTTP/1.1\r\n"));
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let mut body_len = bytes.len().saturating_sub(headers_end);
+            while body_len < length {
+                let read = stream.read(&mut block).unwrap();
+                assert_ne!(read, 0, "warm-up request ended before body");
+                body_len += read;
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        assert!(warmup_whisper(address, "/v1/audio/transcriptions").is_ok());
         server.join().unwrap();
     }
 }

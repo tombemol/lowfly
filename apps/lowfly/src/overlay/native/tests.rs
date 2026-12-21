@@ -207,6 +207,7 @@ fn narrow_pill_preserves_status_and_review_controls() {
             layout.cancel,
             layout.resume,
             layout.editor,
+            layout.settings,
         ]
         .into_iter()
         .flatten()
@@ -250,6 +251,21 @@ fn focus_requires_ack_and_unfocused_keystrokes_are_ignored() {
         hud.windows.canvas_updates,
         if cfg!(target_os = "macos") { 1 } else { 2 }
     );
+}
+
+#[test]
+fn gear_click_opens_settings_without_changing_listening_state() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Listening), true).unwrap();
+    let settings = hud.layout.as_ref().unwrap().settings;
+    hud.windows.inputs = vec![click(settings)];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::OpenSettings
+    );
+    assert_eq!(hud.scene.as_ref().unwrap().pill, PillState::Listening);
 }
 
 #[test]

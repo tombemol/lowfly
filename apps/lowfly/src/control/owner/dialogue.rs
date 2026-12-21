@@ -936,11 +936,17 @@ mod tts_dialogue_tests {
         };
 
         let delta = dialogue.next_event(false, false, false).await.unwrap();
-        assert!(matches!(delta, BrainStep::Event(BrainEvent::TextDelta(_), _)));
+        assert!(matches!(
+            delta,
+            BrainStep::Event(BrainEvent::TextDelta(_), _)
+        ));
         dialogue.queue_tts("Hello world.", 1);
 
         let finished = dialogue.next_event(false, false, false).await.unwrap();
-        assert!(matches!(finished, BrainStep::Event(BrainEvent::Finished, _)));
+        assert!(matches!(
+            finished,
+            BrainStep::Event(BrainEvent::Finished, _)
+        ));
         dialogue.flush_tts(1);
         dialogue.finishing += 1;
 
@@ -2205,6 +2211,7 @@ impl Owner {
                 self.partial(String::new());
                 if let Some(Err(error)) = event {
                     tracing::warn!("Voice input stopped. {error}");
+                    self.report_error(format!("Voice input stopped: {error}"));
                 }
                 self.speech = None;
                 if self.status.state == Listening {
