@@ -178,7 +178,8 @@ try {
       if (-not $model -and $availableModels.Count -gt 0) { $model = $availableModels | Sort-Object Name | Select-Object -First 1 }
       if (-not $model) { throw "Modelo Whisper ausente em $modelsDir. Execute scripts\setup-local-voice.ps1 -AcceptDownloads -RuntimeDir '$runtimeDir'." }
       $port = Get-EndpointPort $speech.endpoint 8080
-      $whisperArgs = @('--host', '127.0.0.1', '--port', [string]$port, '--inference-path', '/v1/audio/transcriptions', '-l', 'pt', '-m', $model.FullName)
+      $whisperThreads = [Math]::Min(8, [Math]::Max(4, [Environment]::ProcessorCount - 2))
+      $whisperArgs = @('--host', '127.0.0.1', '--port', [string]$port, '--inference-path', '/v1/audio/transcriptions', '-l', 'pt', '-t', [string]$whisperThreads, '-m', $model.FullName)
       $started = Start-Worker $whisperExe $whisperArgs $speech.endpoint $port 'whisper-server' 45
       if ($started) { $ownedProcesses.Add($started) }
     }
@@ -256,7 +257,7 @@ try {
     $process = $ownedProcesses[$index]
     if (-not $process.HasExited) {
       Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-      try { $process.WaitForExit(5000) } catch { }
+      try { $null = $process.WaitForExit(5000) } catch { }
       Write-Output "Encerrado worker iniciado por este launcher (PID $($process.Id))."
     }
   }
