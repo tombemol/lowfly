@@ -65,6 +65,10 @@ impl LocalDecider {
             "could you ",
             "can you ",
             "please ",
+            "você pode ",
+            "voce pode ",
+            "pode ",
+            "por favor ",
             "请",
             "帮我",
             "можешь ",
@@ -76,7 +80,7 @@ impl LocalDecider {
             return Ignore;
         }
         if instruction(phrase)
-            || (phrase == "again"
+            || ((phrase == "again" || phrase == "de novo")
                 && lines
                     .last()
                     .is_some_and(|line| instruction(&normalized(line))))
@@ -99,6 +103,15 @@ fn chatter(phrase: &str) -> bool {
             | "thank you"
             | "hello"
             | "yeah"
+            | "oi"
+            | "olá"
+            | "ola"
+            | "obrigado"
+            | "obrigada"
+            | "valeu"
+            | "beleza"
+            | "tá"
+            | "ta"
             | "嗯"
             | "好的"
             | "谢谢"
@@ -150,6 +163,62 @@ fn instruction(phrase: &str) -> bool {
         "minimize",
         "maximize",
         "focus",
+        "clica",
+        "clique",
+        "clicar",
+        "abre",
+        "abra",
+        "abrir",
+        "inicia",
+        "inicie",
+        "iniciar",
+        "fecha",
+        "feche",
+        "fechar",
+        "digita",
+        "digite",
+        "digitar",
+        "escreve",
+        "escreva",
+        "escrever",
+        "rola",
+        "role",
+        "rolar",
+        "arrasta",
+        "arraste",
+        "arrastar",
+        "foca",
+        "foque",
+        "focar",
+        "minimiza",
+        "minimize",
+        "minimizar",
+        "maximiza",
+        "maximize",
+        "maximizar",
+        "salva",
+        "salve",
+        "salvar",
+        "apaga",
+        "apague",
+        "apagar",
+        "exclui",
+        "exclua",
+        "excluir",
+        "parar",
+        "pare",
+        "cancela",
+        "cancele",
+        "cancelar",
+        "copia",
+        "copie",
+        "copiar",
+        "cola",
+        "cole",
+        "colar",
+        "seleciona",
+        "selecione",
+        "selecionar",
         "нажми",
         "кликни",
         "открой",
@@ -325,6 +394,17 @@ fn sensitive(text: &str) -> bool {
         "publish",
         "trash",
         "reset",
+        "excluir",
+        "apagar",
+        "pagar",
+        "comprar",
+        "enviar",
+        "confirmar",
+        "transferir",
+        "publicar",
+        "sobrescrever",
+        "desinstalar",
+        "desligar",
         "удалить",
         "отправить",
         "оплатить",
@@ -383,5 +463,31 @@ fn risky(input: &RiskInput) -> bool {
             _ => true,
         },
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod ptbr_tests {
+    use super::*;
+
+    #[test]
+    fn portuguese_commands_chatter_and_repeat_classify_cleanly() {
+        let local = LocalDecider::default();
+        assert_eq!(
+            local.classify("Por favor, abra o Bloco de Notas", &[]),
+            AddressabilityVerdict::Command
+        );
+        assert_eq!(
+            local.classify("Você pode clicar em Salvar?", &[]),
+            AddressabilityVerdict::Command
+        );
+        assert_eq!(
+            local.classify("de novo", &["abra o Bloco de Notas".into()]),
+            AddressabilityVerdict::Command
+        );
+        assert_eq!(local.classify("Obrigado!", &[]), AddressabilityVerdict::Ignore);
+        assert_eq!(local.classify("Olá", &[]), AddressabilityVerdict::Ignore);
+        assert!(sensitive("Excluir arquivo"));
+        assert!(sensitive("Enviar pagamento"));
     }
 }

@@ -2061,6 +2061,10 @@ impl Owner {
                 {
                     "stop"
                     | "emergency stop"
+                    | "parar"
+                    | "pare"
+                    | "parada de emergência"
+                    | "parada de emergencia"
                     | "停止"
                     | "停"
                     | "стоп"
@@ -2069,7 +2073,8 @@ impl Owner {
                         let _ = self.interrupt(Terminated).await;
                         return;
                     }
-                    "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
+                    "cancel" | "cancelar" | "cancela" | "取消" | "отмена" | "отмени"
+                    | "отменить" => {
                         let _ = self.interrupt(Paused).await;
                         return;
                     }

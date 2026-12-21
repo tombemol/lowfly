@@ -641,7 +641,7 @@ pub(crate) async fn models(
         }
         if matches!(
             profile.adapter.as_str(),
-            "disabled" | "os" | "direct" | "passthrough"
+            "disabled" | "os" | "direct" | "passthrough" | "windows-tts"
         ) {
             continue;
         }
