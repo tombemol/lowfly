@@ -1079,11 +1079,15 @@ fn powershell(command: &str, timeout: Duration) -> Result<ProcessResult, String>
     run_process(process, timeout, None)
 }
 
-fn update_daemon_mute(muted: bool) -> Result<(), String> {
+fn update_daemon_mute_script(muted: bool) -> String {
     let value = if muted { "0xc3" } else { "0xc2" };
-    let script = format!(
-        "$ErrorActionPreference='Stop'; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $pipe='deskdive-ipc-'+$sid; $b=New-Object 'System.Collections.Generic.List[byte]'; $put={{ param([string]$s) $x=[System.Text.Encoding]::UTF8.GetBytes($s); $b.Add([byte](0xa0 -bor $x.Length)); $b.AddRange($x) }}; $b.Add([byte]0x82); & $put 'protocol_version'; $b.Add([byte]2); & $put 'request'; $b.Add([byte]0x81); & $put 'update_settings'; $b.Add([byte]0x81); & $put 'muted'; $b.Add([byte]{value}); $data=$b.ToArray(); $client=New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipe, [System.IO.Pipes.PipeDirection]::InOut); $client.Connect(800); $n=$data.Length; $head=[byte[]]@(($n -shr 24) -band 255, ($n -shr 16) -band 255, ($n -shr 8) -band 255, $n -band 255); $client.Write($head,0,4); $client.Write($data,0,$n); $client.Flush(); $replyHead=New-Object byte[] 4; $got=0; while($got -lt 4){{ $part=$client.Read($replyHead,$got,4-$got); if($part -le 0){{throw 'IPC sem resposta'}}; $got+=$part }}; $length=([int]$replyHead[0] -shl 24) -bor ([int]$replyHead[1] -shl 16) -bor ([int]$replyHead[2] -shl 8) -bor [int]$replyHead[3]; if($length -gt 65536){{throw 'Resposta IPC inválida'}}; $reply=New-Object byte[] $length; $got=0; while($got -lt $length){{ $part=$client.Read($reply,$got,$length-$got); if($part -le 0){{throw 'IPC incompleto'}}; $got+=$part }}; $client.Dispose(); [Console]::Out.Write([Convert]::ToBase64String($reply))"
-    );
+    format!(
+        "$ErrorActionPreference='Stop'; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $pipe='deskdive-ipc-'+$sid; $b=New-Object 'System.Collections.Generic.List[byte]'; $put={{ param([string]$s) $x=[System.Text.Encoding]::UTF8.GetBytes($s); $b.Add([byte](0xa0 -bor $x.Length)); $b.AddRange($x) }}; $b.Add([byte]0x82); & $put 'protocol_version'; $b.Add([byte]2); & $put 'request'; $b.Add([byte]0x81); & $put 'update_settings'; $b.Add([byte]0x81); & $put 'muted'; $b.Add([byte]{value}); $data=$b.ToArray(); $client=New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipe, [System.IO.Pipes.PipeDirection]::InOut); $client.Connect(800); $n=$data.Length; $head=[byte[]]@((($n -shr 24) -band 255), (($n -shr 16) -band 255), (($n -shr 8) -band 255), ($n -band 255)); $client.Write($head,0,4); $client.Write($data,0,$n); $client.Flush(); $replyHead=New-Object byte[] 4; $got=0; while($got -lt 4){{ $part=$client.Read($replyHead,$got,4-$got); if($part -le 0){{throw 'IPC sem resposta'}}; $got+=$part }}; $length=(([int]$replyHead[0] -shl 24) -bor ([int]$replyHead[1] -shl 16) -bor ([int]$replyHead[2] -shl 8) -bor [int]$replyHead[3]); if($length -gt 65536){{throw 'Resposta IPC inválida'}}; $reply=New-Object byte[] $length; $got=0; while($got -lt $length){{ $part=$client.Read($reply,$got,$length-$got); if($part -le 0){{throw 'IPC incompleto'}}; $got+=$part }}; $client.Dispose(); [Console]::Out.Write([Convert]::ToBase64String($reply))"
+    )
+}
+
+fn update_daemon_mute(muted: bool) -> Result<(), String> {
+    let script = update_daemon_mute_script(muted);
     let result = powershell(&script, Duration::from_secs(3))?;
     if !result.status.success() {
         return Err(command_message(&result).if_empty("Não foi possível atualizar o microfone."));
@@ -1628,7 +1632,7 @@ async fn create_desktop_shortcut() -> Result<String, String> {
 mod tests {
     use super::{
         generated_config, parse_toml_sections, status_parts, strip_toml_comment, toml_value,
-        turn_from_value, update_section,
+        turn_from_value, update_daemon_mute_script, update_section,
     };
     use serde_json::{Value, json};
 
@@ -1707,5 +1711,14 @@ mod tests {
         assert_eq!(settings.and_then(|v| v.get("muted")).and_then(Value::as_bool), Some(true));
         assert_eq!(settings.and_then(|v| v.get("hud_style")).and_then(Value::as_str), Some("companion"));
         assert_eq!(route.as_deref(), Some("local_vlm"));
+    }
+
+    #[test]
+    fn mute_script_parenthesizes_every_big_endian_header_byte() {
+        let on = update_daemon_mute_script(true);
+        let off = update_daemon_mute_script(false);
+        assert!(on.contains("@((($n -shr 24) -band 255), (($n -shr 16) -band 255), (($n -shr 8) -band 255), ($n -band 255))"));
+        assert!(on.contains("[byte]0xc3"));
+        assert!(off.contains("[byte]0xc2"));
     }
 }

@@ -565,7 +565,7 @@ fn warmup_whisper(address: SocketAddr, inference_path: &str) -> Result<(), Model
             ModelError::Unavailable(format!("Whisper warm-up connection failed: {error}"))
         })?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(Duration::from_secs(45)))
         .map_err(|error| {
             ModelError::Unavailable(format!("Whisper warm-up timeout setup failed: {error}"))
         })?;

@@ -53,7 +53,7 @@ type DoctorReport = { status?: string; checks?: DoctorCheck[]; nextSteps?: strin
 type ActivityItem = { id: string; tone: "notice" | "error" | "user" | "assistant"; text: string };
 
 const providerDefaults: Record<string, string> = {
-  "gemini-live": "gemini-2.5-flash-native-audio-preview-12-2025",
+  "gemini-live": "gemini-4-live",
   "openai-realtime": "gpt-realtime-2.1-mini",
   openai: "gpt-4.1-mini",
   anthropic: "claude-sonnet-4-5",
@@ -400,6 +400,12 @@ function App() {
   const status = displayState(dashboard);
   const activeProvider = dashboard?.providers.find((item) => item.name === dashboard.activeRoute) ?? dashboard?.providers[0];
   const activeWorker = dashboard?.workers.find((worker) => worker.state === "pronto");
+  const speechProvider = dashboard?.providers.find((item) => item.kind.includes("transcribe") || item.kind.includes("whisper"));
+  const voiceSummary = activeWorker?.name
+    ?? speechProvider?.name
+    ?? (activeProvider?.kind.includes("live") || activeProvider?.kind.includes("realtime")
+      ? "Áudio direto em tempo real"
+      : "Aguardando configuração");
 
   return (
     <div className="app-shell">
@@ -449,7 +455,7 @@ function App() {
                   <div className="route-line">
                     <span><small>Cérebro</small><strong>{activeProvider?.model ?? activeProvider?.name ?? "Rota não configurada"}</strong></span>
                     <span className="route-divider" />
-                    <span><small>Voz / entrada</small><strong>{activeWorker?.name ?? (dashboard?.providers.find((item) => item.kind.includes("transcribe"))?.name ?? "Aguardando configuração")}</strong></span>
+                    <span><small>Voz / entrada</small><strong>{voiceSummary}</strong></span>
                   </div>
                 </div>
                 <div className="hero-actions">
