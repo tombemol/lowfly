@@ -650,6 +650,40 @@ async fn public_probes_recognize_post_only_routes_and_healthz_without_inference(
 }
 
 #[tokio::test]
+async fn public_probes_fall_back_to_health_for_sidecar_endpoints() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/v1", listener.local_addr().unwrap())).unwrap();
+    let serve = async {
+        for (path, status) in [
+            ("/v1", "404 Not Found"),
+            ("/models", "404 Not Found"),
+            ("/healthz", "404 Not Found"),
+            ("/health", "200 OK"),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 2048];
+            let n = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]);
+            assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+            socket
+                .write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(doctor::probe(&url), serve)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
 async fn public_probes_fall_back_to_sibling_models_without_inference() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!(

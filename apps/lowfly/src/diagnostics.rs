@@ -281,10 +281,13 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
                 candidate.set_path(&path);
                 candidate
             });
+        let mut healthz = url.clone();
+        healthz.set_path("/healthz");
         let mut health = url.clone();
-        health.set_path("/healthz");
+        health.set_path("/health");
         for candidate in sibling
             .into_iter()
+            .chain((healthz != *url).then_some(healthz))
             .chain((health != *url).then_some(health))
             .filter(|candidate| candidate != url)
         {
