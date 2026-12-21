@@ -1,6 +1,6 @@
-# DeskDive configuration schema v1.
-# Run with: deskdive run --config deskdive.example.toml
-# Keep credentials in your environment or ~/.config/deskdive/env.
+# LowFly configuration schema v1.
+# Run with: lowfly run --config lowfly.example.toml
+# Keep credentials in your environment or ~/.config/lowfly/env.
 # The selected brain receives commands and screen captures.
 version = 1
 
