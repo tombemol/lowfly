@@ -205,6 +205,18 @@ fn instruction(phrase: &str) -> bool {
         "exclui",
         "exclua",
         "excluir",
+        "tira",
+        "tire",
+        "tirar",
+        "manda",
+        "mande",
+        "mandar",
+        "mostra",
+        "mostre",
+        "mostrar",
+        "cria",
+        "crie",
+        "criar",
         "parar",
         "pare",
         "cancela",
@@ -395,16 +407,49 @@ fn sensitive(text: &str) -> bool {
         "trash",
         "reset",
         "excluir",
+        "exclui",
+        "exclua",
         "apagar",
+        "apaga",
+        "apague",
+        "deletar",
+        "deleta",
+        "remover",
+        "remova",
+        "limpar",
+        "limpe",
         "pagar",
+        "paga",
+        "pague",
+        "pagamento",
         "comprar",
+        "compra",
+        "compre",
         "enviar",
+        "envia",
+        "envie",
         "confirmar",
+        "confirma",
+        "confirme",
+        "autorizar",
+        "autorize",
+        "senha",
         "transferir",
+        "transfere",
+        "transfira",
         "publicar",
+        "publica",
+        "publique",
         "sobrescrever",
+        "sobrescreva",
         "desinstalar",
+        "desinstale",
         "desligar",
+        "desligue",
+        "reiniciar",
+        "reinicie",
+        "formatar",
+        "formate",
         "удалить",
         "отправить",
         "оплатить",
@@ -485,9 +530,17 @@ mod ptbr_tests {
             local.classify("de novo", &["abra o Bloco de Notas".into()]),
             AddressabilityVerdict::Command
         );
+        assert_eq!(
+            local.classify("tira print", &[]),
+            AddressabilityVerdict::Command
+        );
         assert_eq!(local.classify("Obrigado!", &[]), AddressabilityVerdict::Ignore);
         assert_eq!(local.classify("Olá", &[]), AddressabilityVerdict::Ignore);
         assert!(sensitive("Excluir arquivo"));
+        assert!(sensitive("Apague o arquivo"));
+        assert!(sensitive("Exclua isso"));
         assert!(sensitive("Enviar pagamento"));
+        assert!(sensitive("Confirme o pagamento"));
+        assert!(sensitive("Envie o e-mail"));
     }
 }

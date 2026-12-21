@@ -2057,16 +2057,21 @@ impl Owner {
             && let Some(Ok(speech)) = &event
         {
             if let SpeechEvent::Partial(text) | SpeechEvent::Final(text) = speech {
-                match addressed(&self.config, text)
+                let lower = addressed(&self.config, text)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(text)
+                    .to_lowercase();
+                let trimmed = lower
                     .trim()
-                    .trim_end_matches(['.', '!', '。', '！'])
-                    .to_lowercase()
-                    .as_str()
-                {
+                    .trim_end_matches(['.', '!', '?', ',', '。', '！', '？', ' ']);
+                let clean = trimmed
+                    .strip_suffix("por favor")
+                    .unwrap_or(trimmed)
+                    .trim_end_matches(['.', '!', '?', ',', ' ']);
+                match clean {
                     "stop"
                     | "emergency stop"
+                    | "para"
                     | "parar"
                     | "pare"
                     | "parada de emergência"
@@ -2079,8 +2084,8 @@ impl Owner {
                         let _ = self.interrupt(Terminated).await;
                         return;
                     }
-                    "cancel" | "cancelar" | "cancela" | "取消" | "отмена" | "отмени"
-                    | "отменить" => {
+                    "cancel" | "cancelar" | "cancela" | "cancele" | "取消" | "отмена"
+                    | "отмени" | "отменить" => {
                         let _ = self.interrupt(Paused).await;
                         return;
                     }

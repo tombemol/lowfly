@@ -108,7 +108,15 @@ impl SidecarSupervisor {
 
     pub fn start_for_app(settings: &SidecarSettings, app: &AppConfig) -> Result<Self, ModelError> {
         settings.validate()?;
-        if sidecars_are_explicit(settings) {
+        let has_matching_provider = app
+            .providers
+            .get(app.routing.speech.provider())
+            .is_some_and(|provider| is_whisper(&provider.kind))
+            || app
+                .providers
+                .get(app.routing.brain.provider())
+                .is_some_and(|provider| is_llama(&provider.kind));
+        if sidecars_are_explicit(settings) && !has_matching_provider {
             return Self::start_plans(settings.plans(&super::effective_runtime_dir()?)?);
         }
 
@@ -117,9 +125,16 @@ impl SidecarSupervisor {
             whisper_endpoint: None,
             llama_endpoint: None,
         };
+        let mut dirs = runtime_dirs();
+        if dirs.is_empty()
+            && sidecars_are_explicit(settings)
+            && let Ok(fallback) = super::effective_runtime_dir()
+        {
+            dirs.push(fallback);
+        }
         let mut plans = Vec::new();
-        for runtime in runtime_dirs() {
-            plans.extend(SidecarSettings::default().plans(&runtime)?);
+        for runtime in dirs {
+            plans.extend(settings.plans(&runtime)?);
         }
 
         let speech = app.providers.get(app.routing.speech.provider());
@@ -149,14 +164,12 @@ impl SidecarSupervisor {
                         )?;
                     }
                 }
-            } else {
-                let port = 8080;
+            } else if let Some(plan) = plans.iter().find(|plan| plan.kind == SidecarKind::Whisper) {
+                let port = plan.port.unwrap_or(8080);
                 let address = SocketAddr::from(([127, 0, 0, 1], port));
                 if health(address) {
                     supervisor.whisper_endpoint = Some(format!("http://127.0.0.1:{port}"));
-                } else if may_start_auto_sidecar(port, 8080)
-                    && let Some(plan) = plans.iter().find(|plan| plan.kind == SidecarKind::Whisper)
-                {
+                } else if may_start_auto_sidecar(port, 8080) {
                     let args = whisper_auto_args(
                         plan,
                         port,
@@ -188,14 +201,12 @@ impl SidecarSupervisor {
                         supervisor.start_with_args(plan.clone(), port, args, None)?;
                     }
                 }
-            } else {
-                let port = 8081;
+            } else if let Some(plan) = plans.iter().find(|plan| plan.kind == SidecarKind::Llama) {
+                let port = plan.port.unwrap_or(8081);
                 let address = SocketAddr::from(([127, 0, 0, 1], port));
                 if health(address) {
                     supervisor.llama_endpoint = Some(format!("http://127.0.0.1:{port}/v1"));
-                } else if may_start_auto_sidecar(port, 8081)
-                    && let Some(plan) = plans.iter().find(|plan| plan.kind == SidecarKind::Llama)
-                {
+                } else if may_start_auto_sidecar(port, 8081) {
                     let args = llama_auto_args(plan, port, provider.model.as_deref());
                     supervisor.start_with_args(plan.clone(), port, args, None)?;
                 }
@@ -956,5 +967,78 @@ fn main() {
         });
         assert!(warmup_whisper(address, "/v1/audio/transcriptions").is_ok());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn partial_whisper_model_override_preserves_auto_llama_plan() {
+        use crate::sidecar::SidecarKind;
+        let runtime = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(runtime.path().join("whisper")).unwrap();
+        std::fs::create_dir_all(runtime.path().join("models")).unwrap();
+        std::fs::create_dir_all(runtime.path().join("llama/models")).unwrap();
+        std::fs::write(runtime.path().join("whisper/whisper-server.exe"), []).unwrap();
+        std::fs::write(runtime.path().join("models/ggml-small-q5_1.bin"), []).unwrap();
+        std::fs::write(
+            runtime.path().join("models/ggml-large-v3-turbo-q5_0.bin"),
+            [],
+        )
+        .unwrap();
+        std::fs::write(runtime.path().join("llama/llama-server.exe"), []).unwrap();
+        std::fs::write(
+            runtime
+                .path()
+                .join("llama/models/Qwen3VL-2B-Instruct-Q4_K_M.gguf"),
+            [],
+        )
+        .unwrap();
+        std::fs::write(
+            runtime
+                .path()
+                .join("llama/models/mmproj-Qwen3VL-2B-Instruct-F16.gguf"),
+            [],
+        )
+        .unwrap();
+
+        let settings = crate::sidecar::SidecarSettings {
+            whisper_model: Some(
+                runtime
+                    .path()
+                    .join("models/ggml-small-q5_1.bin")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..Default::default()
+        };
+        let plans = settings.plans(runtime.path()).unwrap();
+        let whisper = plans
+            .iter()
+            .find(|plan| plan.kind == SidecarKind::Whisper)
+            .unwrap();
+        let llama = plans
+            .iter()
+            .find(|plan| plan.kind == SidecarKind::Llama)
+            .unwrap();
+        assert_eq!(whisper.model.file_name().unwrap(), "ggml-small-q5_1.bin");
+        assert_eq!(
+            llama.model.file_name().unwrap(),
+            "Qwen3VL-2B-Instruct-Q4_K_M.gguf"
+        );
+        let args: Vec<String> = super::whisper_auto_args(
+            whisper,
+            8080,
+            Some("pt"),
+            "/v1/audio/transcriptions",
+        )
+            .into_iter()
+            .map(|item| item.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|pair| pair == ["-m", "ggml-small-q5_1.bin"]));
+        assert!(args.windows(2).any(|pair| pair == ["--inference-path", "/v1/audio/transcriptions"]));
+        let llama_args: Vec<String> = super::llama_auto_args(llama, 8081, None)
+            .into_iter()
+            .map(|item| item.to_string_lossy().into_owned())
+            .collect();
+        assert!(llama_args.windows(2).any(|pair| pair == ["--mmproj", "mmproj-Qwen3VL-2B-Instruct-F16.gguf"]));
+        assert!(llama_args.windows(2).any(|pair| pair == ["-ngl", "99"]));
     }
 }
