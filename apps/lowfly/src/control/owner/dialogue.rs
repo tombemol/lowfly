@@ -140,6 +140,7 @@ pub(super) async fn next_work(
 
 pub(super) enum BrainStep {
     Cancelled,
+    TtsSettled,
     Event(BrainEvent, ProposalOrigin),
     // Reserve the rejected call's place in the ordered response stream.
     Reject(Envelope, ProposalOrigin),
@@ -473,12 +474,18 @@ impl Dialogue {
                         TtsOutputValue::Done => {
                             self.tts_inflight = self.tts_inflight.saturating_sub(1);
                             self.pump_tts();
+                            if self.finishing > 0 && self.idle() {
+                                return Ok(BrainStep::TtsSettled);
+                            }
                             continue;
                         }
                         TtsOutputValue::Failed(error) => {
                             self.tts_inflight = self.tts_inflight.saturating_sub(1);
                             tracing::warn!("TTS synthesis failed: {error}");
                             self.pump_tts();
+                            if self.finishing > 0 && self.idle() {
+                                return Ok(BrainStep::TtsSettled);
+                            }
                             continue;
                         }
                         TtsOutputValue::Frame(_) => continue,
@@ -851,6 +858,110 @@ mod tts_dialogue_tests {
             assert!(matches!(output.value, TtsOutputValue::Frame(ref pcm) if pcm == &[42]));
             break;
         }
+    }
+
+    #[tokio::test]
+    async fn tts_completion_after_brain_finished_wakes_idle_turn() {
+        use super::{BrainStep, ExecutionEpoch, TransmittedObservations, TurnAuthority};
+        use crate::control::ExecutionMode;
+        use crate::models::{BrainEvent, Ctx, ModelError, Pcm, tts::Tts};
+        use futures::{StreamExt, stream};
+        use std::sync::{Arc, atomic::AtomicUsize};
+
+        struct DelayedTts;
+        impl Tts for DelayedTts {
+            fn synthesize(
+                &self,
+                _: Ctx,
+                _: String,
+            ) -> futures::future::BoxFuture<'static, Result<Vec<Pcm>, ModelError>> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    Ok(vec![vec![1, 2]])
+                })
+            }
+        }
+
+        let root = CancellationToken::new();
+        let ctx = Ctx {
+            budget: None,
+            memory: Default::default(),
+            execution_mode: ExecutionMode::default(),
+            command_origin: None,
+            session_id: "tts-settle-test".into(),
+            generation_id: 1,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            cancellation_token: root.clone(),
+        };
+        let (tts_requests, tts_outputs) =
+            Dialogue::start_tts_worker(Arc::new(DelayedTts), root.clone());
+        let (input, _rx) = mpsc::channel(8);
+        // Simulate BrainEvent::Finished arriving while the Brain stream stays open
+        // for subsequent turns and TTS completes afterward.
+        let events = stream::iter([
+            Ok(BrainEvent::TextDelta("Hello world.".into())),
+            Ok(BrainEvent::Finished),
+        ])
+        .chain(stream::pending())
+        .boxed();
+        let mut dialogue = Dialogue {
+            playing: None,
+            epoch: None,
+            memory_reload: None,
+            frames: TransmittedObservations::default(),
+            input,
+            events: events.fuse().peekable(),
+            pending_feedback: VecDeque::new(),
+            unread_feedback: Arc::new(AtomicUsize::new(0)),
+            feedback_drained: Arc::new(tokio::sync::Notify::new()),
+            pending_audio: VecDeque::new(),
+            tts_ctx: ctx.clone(),
+            tts_cancel: root.child_token(),
+            tts_root: root.clone(),
+            tts_requests,
+            tts_outputs,
+            tts_buffer: String::new(),
+            tts_pending: VecDeque::new(),
+            tts_inflight: 0,
+            finishing: 0,
+            eof: false,
+            deferred: VecDeque::new(),
+            stream_generation: 1,
+            opening_generation: 1,
+            authority: TurnAuthority::first(&ctx),
+            execution_epoch: ExecutionEpoch(1),
+            deadline: None,
+            dormant: false,
+            _cancel: root.drop_guard(),
+        };
+
+        let delta = dialogue.next_event(false, false, false).await.unwrap();
+        assert!(matches!(delta, BrainStep::Event(BrainEvent::TextDelta(_), _)));
+        dialogue.queue_tts("Hello world.", 1);
+
+        let finished = dialogue.next_event(false, false, false).await.unwrap();
+        assert!(matches!(finished, BrainStep::Event(BrainEvent::Finished, _)));
+        dialogue.flush_tts(1);
+        dialogue.finishing += 1;
+
+        let audio = tokio::time::timeout(
+            Duration::from_secs(1),
+            dialogue.next_event(false, false, false),
+        )
+        .await
+        .expect("TTS audio chunk timed out")
+        .unwrap();
+        assert!(matches!(audio, BrainStep::Event(BrainEvent::Audio(_), _)));
+
+        let settled = tokio::time::timeout(
+            Duration::from_secs(1),
+            dialogue.next_event(false, false, false),
+        )
+        .await
+        .expect("Dialogue must yield once final TTS work completes")
+        .unwrap();
+        assert!(matches!(settled, BrainStep::TtsSettled));
+        assert!(dialogue.finishing > 0 && dialogue.idle());
     }
 }
 
@@ -1473,6 +1584,7 @@ impl Owner {
                 }
                 return;
             }
+            Ok(BrainStep::TtsSettled) => return,
             Ok(BrainStep::Event(event, origin)) => (event, origin),
             Ok(BrainStep::Reject(envelope, origin)) => {
                 self.respond(

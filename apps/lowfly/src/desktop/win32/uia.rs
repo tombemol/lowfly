@@ -24,10 +24,14 @@ use windows::{
                 CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
                 TreeScope, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
                 UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
-                UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_HelpTextPropertyId,
-                UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-                UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID,
-                UIA_ProcessIdPropertyId, UIA_WindowIsModalPropertyId,
+                UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId,
+                UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_HelpTextPropertyId,
+                UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_IsEnabledPropertyId,
+                UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
+                UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
+                UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId,
+                UIA_ScrollBarControlTypeId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
+                UIA_TextControlTypeId, UIA_ThumbControlTypeId, UIA_WindowIsModalPropertyId,
             },
             WindowsAndMessaging::{
                 EnumChildWindows, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
@@ -48,9 +52,16 @@ const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
 const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const MAX_ELEMENTS: usize = 400;
 const MAX_DEPTH: usize = 16;
-const INSPECTION_TIMEOUT: Duration = Duration::from_secs(6);
-const TREE_TIME_BUDGET: Duration = Duration::from_millis(1200);
+const INSPECTION_TIMEOUT: Duration = Duration::from_secs(12);
+const TREE_TIME_BUDGET: Duration = Duration::from_millis(900);
 static INSPECTION_BUSY: AtomicBool = AtomicBool::new(false);
+const PASSWORD_PROPERTIES: &[UIA_PROPERTY_ID] = &[
+    UIA_BoundingRectanglePropertyId,
+    UIA_ProcessIdPropertyId,
+    UIA_IsPasswordPropertyId,
+    UIA_IsOffscreenPropertyId,
+    UIA_NativeWindowHandlePropertyId,
+];
 const CACHED_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_BoundingRectanglePropertyId,
     UIA_ProcessIdPropertyId,
@@ -145,7 +156,12 @@ fn inspect_on_worker(
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(
             |error| DesktopError::Unavailable(format!("UI Automation initialization: {error}")),
         )?;
-    let cache = cache_request(&automation, CACHED_PROPERTIES)?;
+    let password_cache = cache_request(&automation, PASSWORD_PROPERTIES)?;
+    let tree_cache = if include_tree {
+        Some(cache_request(&automation, CACHED_PROPERTIES)?)
+    } else {
+        None
+    };
     let text_cache = if include_tree {
         Some(cache_request(&automation, TEXT_PROPERTIES)?)
     } else {
@@ -180,7 +196,9 @@ fn inspect_on_worker(
                 "visible window ownership changed during UI inspection".into(),
             ));
         }
-        let root = match unsafe { automation.ElementFromHandleBuildCache(window.root, &cache) } {
+        let root = match unsafe {
+            automation.ElementFromHandleBuildCache(window.root, &password_cache)
+        } {
             Ok(root) => root,
             Err(error) if error.code().0 == E_ACCESSDENIED => {
                 return Err(DesktopError::Unavailable(
@@ -200,7 +218,7 @@ fn inspect_on_worker(
 
         match find_password_regions(
             &password_condition,
-            &cache,
+            &password_cache,
             &root,
             bounds,
             window.process_id,
@@ -227,42 +245,64 @@ fn inspect_on_worker(
         let include_window_tree = include_tree
             && (target.is_some() || window.hwnd == foreground || window.root == foreground);
         if include_window_tree {
+            let tree_cache = tree_cache
+                .as_ref()
+                .expect("tree cache initialized when include_tree is set");
             let mut count = 0usize;
             let tree_deadline = Instant::now() + TREE_TIME_BUDGET;
-            match scan_element(
-                &control_condition,
-                &cache,
-                text_cache.as_ref(),
-                &root,
-                bounds,
-                window.process_id,
-                0,
-                &mut count,
-                true,
-                Some(tree_deadline),
-            ) {
-                Ok((element, mut found)) => {
-                    regions.append(&mut found);
-                    if let Some(element) = element {
-                        elements.push(element);
-                    }
-                }
+            let tree_root = match unsafe { automation.ElementFromHandleBuildCache(window.root, tree_cache) } {
+                Ok(tree_root) => Some(tree_root),
                 Err(error) if error.code().0 == E_ACCESSDENIED => {
                     return Err(DesktopError::Unavailable(
                         "an elevated visible window blocks UI Automation inspection".into(),
                     ));
                 }
-                Err(error) if error.code().0 == E_INVALIDARG => {
-                    return Err(DesktopError::Unavailable(
-                        "a visible password control has invalid bounds".into(),
+                Err(_) => {
+                    regions.push(redaction(
+                        window.bounds,
+                        RedactionReason::UiaPassword,
+                        Some(window.process_id),
+                        None,
                     ));
+                    None
                 }
-                Err(_) => regions.push(redaction(
-                    window.bounds,
-                    RedactionReason::UiaPassword,
-                    Some(window.process_id),
-                    None,
-                )),
+            };
+            if let Some(tree_root) = tree_root {
+                match scan_element(
+                    &control_condition,
+                    tree_cache,
+                    text_cache.as_ref(),
+                    &tree_root,
+                    bounds,
+                    window.process_id,
+                    0,
+                    &mut count,
+                    true,
+                    Some(tree_deadline),
+                ) {
+                    Ok((element, mut found)) => {
+                        regions.append(&mut found);
+                        if let Some(element) = element {
+                            elements.push(element);
+                        }
+                    }
+                    Err(error) if error.code().0 == E_ACCESSDENIED => {
+                        return Err(DesktopError::Unavailable(
+                            "an elevated visible window blocks UI Automation inspection".into(),
+                        ));
+                    }
+                    Err(error) if error.code().0 == E_INVALIDARG => {
+                        return Err(DesktopError::Unavailable(
+                            "a visible password control has invalid bounds".into(),
+                        ));
+                    }
+                    Err(_) => regions.push(redaction(
+                        window.bounds,
+                        RedactionReason::UiaPassword,
+                        Some(window.process_id),
+                        None,
+                    )),
+                }
             }
         }
         let (owner_after, root_after) = probe::owner_of(window.hwnd);
@@ -394,6 +434,11 @@ fn scan_element(
 
     let password = is_password.unwrap_or(true);
     let offscreen = is_offscreen == Some(true);
+    let control_type = if include_tree {
+        optional_property(unsafe { element.CachedControlType() })?.map(|value| value.0)
+    } else {
+        None
+    };
     let mut output = if include_tree {
         // Query textual properties only after confirming this is not a password.
         // In particular, ValueValuePropertyId is never requested or cached.
@@ -423,8 +468,7 @@ fn scan_element(
             automation_id,
             class_name,
             help_text,
-            control_type: optional_property(unsafe { element.CachedControlType() })?
-                .map(|value| value.0),
+            control_type,
             process_id,
             bounds,
             frame_bounds: None,
@@ -439,10 +483,11 @@ fn scan_element(
         None
     };
 
-    // Never enumerate or cache children below a password control or outside the time budget.
+    // Never enumerate or cache children below a password control, leaf widget, or outside the time budget.
     if include_tree
         && !password
         && !offscreen
+        && !is_leaf_control(control_type)
         && depth < MAX_DEPTH
         && !tree_deadline.is_some_and(|deadline| Instant::now() >= deadline)
     {
@@ -476,6 +521,25 @@ fn scan_element(
         }
     }
     Ok((output, regions))
+}
+
+fn is_leaf_control(control_type: Option<i32>) -> bool {
+    matches!(
+        control_type,
+        Some(id)
+            if id == UIA_ButtonControlTypeId.0
+                || id == UIA_CheckBoxControlTypeId.0
+                || id == UIA_EditControlTypeId.0
+                || id == UIA_HyperlinkControlTypeId.0
+                || id == UIA_ImageControlTypeId.0
+                || id == UIA_ProgressBarControlTypeId.0
+                || id == UIA_RadioButtonControlTypeId.0
+                || id == UIA_ScrollBarControlTypeId.0
+                || id == UIA_SeparatorControlTypeId.0
+                || id == UIA_SliderControlTypeId.0
+                || id == UIA_TextControlTypeId.0
+                || id == UIA_ThumbControlTypeId.0
+    )
 }
 
 fn optional_property<T>(
