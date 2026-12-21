@@ -25,6 +25,7 @@ type DashboardState = {
   lowflyAvailable: boolean;
   configExists: boolean;
   daemonRunning: boolean;
+  daemonStarting: boolean;
   sessionState: string;
   executionMode: string;
   muted: boolean;
@@ -38,6 +39,8 @@ type DashboardState = {
   history: { role: string; text: string; timestamp: string | null }[];
   notices: { level: string; text: string }[];
   runtimeDir: string;
+  availableWhisperModels: string[];
+  selectedWhisperModel: string | null;
   whisperBinaryExists: boolean;
   whisperModelExists: boolean;
   llamaBinaryExists: boolean;
@@ -73,6 +76,9 @@ function errorText(error: unknown) {
 }
 
 function displayState(state: DashboardState | null) {
+  if (!state?.daemonRunning && state?.daemonStarting) {
+    return { title: "Carregando Whisper + modelos locais...", pill: "Iniciando", className: "starting" };
+  }
   if (!state?.daemonRunning) return { title: "Serviço desligado", pill: "Desligado", className: "offline" };
   const session = state.sessionState.toLowerCase();
   if (session === "paused") return { title: "Pausado — você está no controle", pill: "Pausado", className: "paused" };
@@ -143,7 +149,7 @@ function App() {
   const [apiKey, setApiKey] = useState("");
   const [customEndpoint, setCustomEndpoint] = useState("");
   const [keepLocalWhisper, setKeepLocalWhisper] = useState(true);
-  const [whisperModel, setWhisperModel] = useState("ggml-small.bin");
+  const [whisperModel, setWhisperModel] = useState("ggml-large-v3-turbo-q5_0.bin");
   const [ttsLanguage, setTtsLanguage] = useState("pt-BR");
   const [ollamaModels, setOllamaModels] = useState<OllamaModel[]>([]);
   const [ollamaMessage, setOllamaMessage] = useState("");
@@ -168,6 +174,9 @@ function App() {
       setHudAnchor(next.hudAnchor);
       setHudStyle(next.hudStyle);
       setLocale(next.locale);
+      if (next.selectedWhisperModel) {
+        setWhisperModel(next.selectedWhisperModel);
+      }
       return next;
     } catch (reason) {
       setError(errorText(reason));
@@ -177,9 +186,10 @@ function App() {
 
   useEffect(() => {
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 5000);
+    const intervalMs = dashboard?.daemonStarting ? 1500 : 4000;
+    const timer = window.setInterval(() => void refresh(), intervalMs);
     return () => window.clearInterval(timer);
-  }, [refresh]);
+  }, [refresh, dashboard?.daemonStarting]);
 
   useEffect(() => {
     return () => {
@@ -444,7 +454,7 @@ function App() {
                 </div>
                 <div className="hero-actions">
                   {!dashboard?.daemonRunning ? (
-                    <button type="button" className="primary-button" disabled={busy || !dashboard?.lowflyAvailable} onClick={() => void act("start_daemon", "Iniciando serviço de voz e modelos...")}><Icon name="play" size={16} />Iniciar LowFly</button>
+                    <button type="button" className="primary-button" disabled={busy || dashboard?.daemonStarting || !dashboard?.lowflyAvailable} onClick={() => void act("start_daemon", "Iniciando serviço de voz e modelos...")}><Icon name="play" size={16} />{dashboard?.daemonStarting ? "Iniciando..." : "Iniciar LowFly"}</button>
                   ) : dashboard.sessionState.toLowerCase() === "paused" ? (
                     <button type="button" className="primary-button" disabled={busy} onClick={() => void act("resume_session", "Sessão retomada.")}><Icon name="play" size={16} />Retomar</button>
                   ) : (
@@ -500,7 +510,7 @@ function App() {
                     <form onSubmit={(event) => void saveModelConfiguration(event)}>
                       <div className="panel-heading"><div><h3>RX 580 Local + Whisper</h3><p>llama.cpp Vulkan, transcrição local e voz do Windows.</p></div><span className="local-label"><Icon name="lock" size={14} />Local</span></div>
                       <div className="field-grid">
-                        <label>Modelo Whisper<input value={whisperModel} onChange={(event) => setWhisperModel(event.target.value)} placeholder="ggml-small.bin" /></label>
+                        <label>Modelo Whisper<select value={whisperModel} onChange={(event) => setWhisperModel(event.target.value)}>{Array.from(new Set([...(dashboard?.availableWhisperModels ?? []), whisperModel, "ggml-large-v3-turbo-q5_0.bin", "ggml-small-q5_1.bin", "ggml-base-q5_1.bin"])).filter(Boolean).map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
                         <label>Idioma da voz<select value={ttsLanguage} onChange={(event) => setTtsLanguage(event.target.value)}><option value="pt-BR">Português · pt-BR</option><option value="en-US">English · en-US</option><option value="es-ES">Español · es-ES</option></select></label>
                       </div>
                       <div className="worker-list">{dashboard?.workers.filter((worker) => worker.name !== "Ollama").map((worker) => <WorkerCard key={worker.name} worker={worker} />)}</div>

@@ -77,7 +77,7 @@ button:disabled { opacity: 0.52; cursor: not-allowed; }
 .content-scroll { position: relative; min-height: 0; flex: 1; overflow: auto; padding: 1.75rem 2.25rem 2rem; }
 .view-content { width: 100%; max-width: 76rem; margin: 0 auto; }
 .page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 1.25rem; margin-bottom: 1.25rem; }
-.page-heading h1 { margin: 0; color: var(--text); font-size: 1.75rem; font-weight: 650; letter-spacing: -0.045em; line-height: 1.2; }
+.page-heading h1 { margin: 0; color: var(--text); font-size: 1.5rem; font-weight: 650; letter-spacing: -0.03em; line-height: 1.25; }
 .page-heading p { margin: 0.45rem 0 0; color: var(--muted); font-size: 0.875rem; line-height: 1.45; }
 .heading-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; }
 .panel { min-width: 0; padding: 1.125rem; border: 1px solid var(--line); border-radius: 0.75rem; background: var(--surface); }
@@ -107,7 +107,7 @@ button:disabled { opacity: 0.52; cursor: not-allowed; }
 .state-listening .service-state .status-dot { background: var(--green); }
 .state-paused .service-state .status-dot, .state-starting .service-state .status-dot { background: var(--amber); }
 .state-offline .service-state .status-dot { background: var(--rose); }
-.hero-copy h2 { max-width: 46rem; margin: 0.6rem 0 1.25rem; color: var(--text); font-size: clamp(1.5rem, 2.7vw, 2.15rem); font-weight: 620; letter-spacing: -0.045em; line-height: 1.15; }
+.hero-copy h2 { max-width: 46rem; margin: 0.6rem 0 1.25rem; color: var(--text); font-size: 1.625rem; font-weight: 620; letter-spacing: -0.03em; line-height: 1.2; }
 .route-line { display: flex; align-items: center; gap: 1.125rem; }
 .route-line > span:not(.route-divider) { min-width: 0; display: grid; gap: 0.28rem; }
 .route-line small { color: var(--muted); font-size: 0.75rem; }

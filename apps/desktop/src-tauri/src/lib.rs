@@ -7,6 +7,7 @@ use std::{
     net::{TcpListener, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -14,6 +15,7 @@ use tauri::{Manager, RunEvent};
 
 const PROCESS_POLL: Duration = Duration::from_millis(25);
 const WORKER_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
+static DAEMON_STARTING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +61,7 @@ struct DashboardState {
     lowfly_available: bool,
     config_exists: bool,
     daemon_running: bool,
+    daemon_starting: bool,
     session_state: String,
     execution_mode: String,
     muted: bool,
@@ -72,6 +75,8 @@ struct DashboardState {
     history: Vec<RecentTurn>,
     notices: Vec<LogNotice>,
     runtime_dir: String,
+    available_whisper_models: Vec<String>,
+    selected_whisper_model: Option<String>,
     whisper_binary_exists: bool,
     whisper_model_exists: bool,
     llama_binary_exists: bool,
@@ -567,31 +572,95 @@ fn configured_runtime_path(
     sections: &BTreeMap<String, BTreeMap<String, String>>,
     section: &str,
     key: &str,
-    fallback: &str,
+    fallbacks: &[&str],
 ) -> PathBuf {
     let configured = config_value(sections, section, key).map(PathBuf::from);
     match configured {
         Some(path) if path.is_absolute() => path,
         Some(path) => runtime.join(path),
-        None => runtime.join(fallback),
+        None => fallbacks
+            .iter()
+            .map(|relative| runtime.join(relative))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| runtime.join(fallbacks[0])),
     }
 }
 
-fn find_runtime_model(runtime: &Path, extension: &str) -> Option<PathBuf> {
-    let mut paths = fs::read_dir(runtime)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|value| value.eq_ignore_ascii_case(extension))
-        })
-        .collect::<Vec<_>>();
+fn find_runtime_models(runtime: &Path, extension: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for dir in [
+        runtime.to_path_buf(),
+        runtime.join("models"),
+        runtime.join("whisper"),
+        runtime.join("llama").join("models"),
+    ] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if extension.eq_ignore_ascii_case("gguf")
+                && name.to_ascii_lowercase().starts_with("mmproj")
+            {
+                continue;
+            }
+            if path
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+            {
+                paths.push(path);
+            }
+        }
+    }
     paths.sort();
-    paths.into_iter().next()
+    paths.dedup();
+    if extension.eq_ignore_ascii_case("bin") {
+        let preferred = [
+            "ggml-large-v3-turbo-q5_0.bin",
+            "ggml-small-q5_1.bin",
+            "ggml-base-q5_1.bin",
+        ];
+        paths.sort_by_key(|path| {
+            let name = path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or_default();
+            preferred
+                .iter()
+                .position(|p| p.eq_ignore_ascii_case(name))
+                .unwrap_or(preferred.len())
+        });
+    }
+    paths
+}
+
+fn find_runtime_model(runtime: &Path, extension: &str) -> Option<PathBuf> {
+    find_runtime_models(runtime, extension).into_iter().next()
+}
+
+fn resolve_whisper_model_path(runtime: &Path, name: &str) -> Option<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = PathBuf::from(trimmed);
+    if direct.is_absolute() && direct.is_file() {
+        return Some(direct);
+    }
+    for base in [runtime.join("models"), runtime.to_path_buf(), runtime.join("whisper")] {
+        let candidate = base.join(trimmed);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn probe_endpoint(url: &str) -> Option<u64> {
@@ -738,6 +807,40 @@ fn recent_notices(path: &Path) -> Vec<LogNotice> {
         .collect()
 }
 
+fn unwrap_status_payload(value: &Value) -> &Value {
+    value.get("status").unwrap_or(value)
+}
+
+fn status_parts<'a>(
+    session_json: Option<&'a Value>,
+    daemon_json: Option<&'a Value>,
+) -> (&'a Value, Option<&'a Value>, Option<String>) {
+    let session_root = session_json.map(unwrap_status_payload);
+    let daemon_root = daemon_json.map(unwrap_status_payload);
+    let session_obj = session_root
+        .and_then(|value| value.get("session"))
+        .unwrap_or_else(|| session_root.unwrap_or(&Value::Null));
+    let settings = session_root
+        .and_then(|value| value.get("settings"))
+        .or_else(|| daemon_root.and_then(|value| value.get("settings")));
+    let route = session_root
+        .and_then(|value| {
+            value
+                .get("activeRoute")
+                .or_else(|| value.get("active_route"))
+        })
+        .or_else(|| {
+            daemon_root.and_then(|value| {
+                value
+                    .get("activeRoute")
+                    .or_else(|| value.get("active_route"))
+            })
+        })
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    (session_obj, settings, route)
+}
+
 fn dashboard_state() -> DashboardState {
     let binary = lowfly_binary();
     let config = config_path();
@@ -755,78 +858,97 @@ fn dashboard_state() -> DashboardState {
     let running = daemon_result
         .as_ref()
         .is_some_and(|result| result.status.success());
-    let session = session_json.as_ref();
-    let session_obj = session
-        .and_then(|value| value.get("session"))
-        .unwrap_or_else(|| session.unwrap_or(&Value::Null));
-    let settings = session
-        .and_then(|value| value.get("settings"))
-        .or_else(|| daemon_json.as_ref().and_then(|value| value.get("settings")));
-    let route = session
-        .and_then(|value| {
-            value
-                .get("activeRoute")
-                .or_else(|| value.get("active_route"))
-        })
-        .or_else(|| {
-            daemon_json.as_ref().and_then(|value| {
-                value
-                    .get("activeRoute")
-                    .or_else(|| value.get("active_route"))
-            })
-        })
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| config_value(&sections, "routing", "brain").map(str::to_owned));
+    let (session_obj, settings, route) =
+        status_parts(session_json.as_ref(), daemon_json.as_ref());
+    let route = route.or_else(|| config_value(&sections, "routing", "brain").map(str::to_owned));
     let providers = providers_from_config(&sections, &credentials);
     let whisper_binary = configured_runtime_path(
         &runtime,
         &sections,
         "sidecars",
         "whisper_server",
-        "whisper-server.exe",
+        &["whisper/whisper-server.exe", "whisper-server.exe"],
     );
+    let whisper_candidates = find_runtime_models(&runtime, "bin");
+    let available_whisper_models = whisper_candidates
+        .iter()
+        .filter_map(|path| path.file_name().and_then(|v| v.to_str()).map(str::to_owned))
+        .collect::<Vec<_>>();
     let whisper_model = configured_runtime_path(
         &runtime,
         &sections,
         "sidecars",
         "whisper_model",
-        "ggml-small.bin",
+        &[
+            "models/ggml-large-v3-turbo-q5_0.bin",
+            "models/ggml-small-q5_1.bin",
+            "models/ggml-base-q5_1.bin",
+            "ggml-small-q5_1.bin",
+        ],
     );
     let whisper_model = if whisper_model.is_file() {
         whisper_model
     } else {
-        find_runtime_model(&runtime, "bin").unwrap_or(whisper_model)
+        whisper_candidates.into_iter().next().unwrap_or(whisper_model)
     };
+    let selected_whisper_model = whisper_model
+        .is_file()
+        .then(|| {
+            whisper_model
+                .file_name()
+                .and_then(|v| v.to_str())
+                .map(str::to_owned)
+        })
+        .flatten();
     let llama_binary = configured_runtime_path(
         &runtime,
         &sections,
         "sidecars",
         "llama_server",
-        "llama-server.exe",
+        &["llama/llama-server.exe", "llama-server.exe"],
     );
     let llama_model = configured_runtime_path(
         &runtime,
         &sections,
         "sidecars",
         "llama_model",
-        "Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+        &[
+            "llama/models/Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+            "models/Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+            "Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+        ],
     );
     let llama_model = if llama_model.is_file() {
         llama_model
     } else {
         find_runtime_model(&runtime, "gguf").unwrap_or(llama_model)
     };
+    let whisper_endpoint = config_value(&sections, "providers.whisper", "endpoint")
+        .map(clean_endpoint)
+        .map(|ep| {
+            let trimmed = ep.trim_end_matches('/');
+            let base = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+            format!("{base}/health")
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:8080/health".into());
+    let llama_endpoint = config_value(&sections, "providers.local_vlm", "endpoint")
+        .map(clean_endpoint)
+        .map(|ep| {
+            let trimmed = ep.trim_end_matches('/');
+            let base = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+            format!("{base}/health")
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:8081/health".into());
     let workers = vec![
         worker_status(
             "Whisper",
-            "http://127.0.0.1:8080/health",
+            &whisper_endpoint,
             &whisper_binary,
             &whisper_model,
         ),
         worker_status(
             "llama.cpp",
-            "http://127.0.0.1:8081/health",
+            &llama_endpoint,
             &llama_binary,
             &llama_model,
         ),
@@ -839,10 +961,14 @@ fn dashboard_state() -> DashboardState {
     ];
     let history = recent_history(&config_dir().join("telemetry"));
     let notices = recent_notices(&config_dir().join("run").join("daemon.log"));
+    if running {
+        DAEMON_STARTING.store(false, Ordering::Release);
+    }
     DashboardState {
         lowfly_available: binary.is_some(),
         config_exists: config.is_file(),
         daemon_running: running,
+        daemon_starting: !running && DAEMON_STARTING.load(Ordering::Acquire),
         session_state: value_string(
             session_obj.get("state"),
             if running { "ready" } else { "terminated" },
@@ -874,6 +1000,8 @@ fn dashboard_state() -> DashboardState {
         history,
         notices,
         runtime_dir: runtime.display().to_string(),
+        available_whisper_models,
+        selected_whisper_model,
         whisper_binary_exists: whisper_binary.is_file(),
         whisper_model_exists: whisper_model.is_file(),
         llama_binary_exists: llama_binary.is_file(),
@@ -896,8 +1024,10 @@ fn start_daemon_background() -> Result<(), String> {
     if !config_path().is_file() {
         return Err("Crie ou selecione um arquivo lowfly.toml antes de iniciar o serviço.".into());
     }
+    DAEMON_STARTING.store(true, Ordering::Release);
     thread::spawn(|| {
-        let _ = run_cli(&["daemon", "start"], Duration::from_secs(12), None);
+        let _ = run_cli(&["daemon", "start"], Duration::from_secs(190), None);
+        DAEMON_STARTING.store(false, Ordering::Release);
     });
     Ok(())
 }
@@ -950,9 +1080,9 @@ fn powershell(command: &str, timeout: Duration) -> Result<ProcessResult, String>
 }
 
 fn update_daemon_mute(muted: bool) -> Result<(), String> {
-    let value = if muted { "$true" } else { "$false" };
+    let value = if muted { "0xc3" } else { "0xc2" };
     let script = format!(
-        "$ErrorActionPreference='Stop'; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $pipe='deskdive-ipc-'+$sid; $b=New-Object 'System.Collections.Generic.List[byte]'; $put={{ param([string]$s) $x=[System.Text.Encoding]::UTF8.GetBytes($s); $b.Add([byte](0xa0 -bor $x.Length)); $b.AddRange($x) }}; $b.Add(0x82); & $put 'protocol_version'; $b.Add(2); & $put 'request'; $b.Add(0x81); & $put 'update_settings'; $b.Add(0x81); & $put 'muted'; $b.Add({value}); $data=$b.ToArray(); $client=New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipe, [System.IO.Pipes.PipeDirection]::InOut); $client.Connect(800); $n=$data.Length; $head=[byte[]]@(($n -shr 24) -band 255, ($n -shr 16) -band 255, ($n -shr 8) -band 255, $n -band 255); $client.Write($head,0,4); $client.Write($data,0,$n); $client.Flush(); $replyHead=New-Object byte[] 4; $got=0; while($got -lt 4){{ $part=$client.Read($replyHead,$got,4-$got); if($part -le 0){{throw 'IPC sem resposta'}}; $got+=$part }}; $length=([int]$replyHead[0] -shl 24) -bor ([int]$replyHead[1] -shl 16) -bor ([int]$replyHead[2] -shl 8) -bor [int]$replyHead[3]; if($length -gt 65536){{throw 'Resposta IPC inválida'}}; $reply=New-Object byte[] $length; $got=0; while($got -lt $length){{ $part=$client.Read($reply,$got,$length-$got); if($part -le 0){{throw 'IPC incompleto'}}; $got+=$part }}; $client.Dispose(); [Console]::Out.Write([Convert]::ToBase64String($reply))"
+        "$ErrorActionPreference='Stop'; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $pipe='deskdive-ipc-'+$sid; $b=New-Object 'System.Collections.Generic.List[byte]'; $put={{ param([string]$s) $x=[System.Text.Encoding]::UTF8.GetBytes($s); $b.Add([byte](0xa0 -bor $x.Length)); $b.AddRange($x) }}; $b.Add([byte]0x82); & $put 'protocol_version'; $b.Add([byte]2); & $put 'request'; $b.Add([byte]0x81); & $put 'update_settings'; $b.Add([byte]0x81); & $put 'muted'; $b.Add([byte]{value}); $data=$b.ToArray(); $client=New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipe, [System.IO.Pipes.PipeDirection]::InOut); $client.Connect(800); $n=$data.Length; $head=[byte[]]@(($n -shr 24) -band 255, ($n -shr 16) -band 255, ($n -shr 8) -band 255, $n -band 255); $client.Write($head,0,4); $client.Write($data,0,$n); $client.Flush(); $replyHead=New-Object byte[] 4; $got=0; while($got -lt 4){{ $part=$client.Read($replyHead,$got,4-$got); if($part -le 0){{throw 'IPC sem resposta'}}; $got+=$part }}; $length=([int]$replyHead[0] -shl 24) -bor ([int]$replyHead[1] -shl 16) -bor ([int]$replyHead[2] -shl 8) -bor [int]$replyHead[3]; if($length -gt 65536){{throw 'Resposta IPC inválida'}}; $reply=New-Object byte[] $length; $got=0; while($got -lt $length){{ $part=$client.Read($reply,$got,$length-$got); if($part -le 0){{throw 'IPC incompleto'}}; $got+=$part }}; $client.Dispose(); [Console]::Out.Write([Convert]::ToBase64String($reply))"
     );
     let result = powershell(&script, Duration::from_secs(3))?;
     if !result.status.success() {
@@ -1172,10 +1302,8 @@ fn restart_if_running(was_running: bool) -> Result<(), String> {
     if !was_running {
         return Ok(());
     }
-    let _ = run_cli_success(&["daemon", "stop"], Duration::from_secs(4));
-    let result = run_cli_success(&["daemon", "start"], Duration::from_secs(12))?;
-    let _ = result;
-    Ok(())
+    let _ = run_cli_success(&["daemon", "stop"], Duration::from_secs(6));
+    start_daemon_background()
 }
 
 #[tauri::command]
@@ -1194,16 +1322,25 @@ async fn save_local_rx580_config(
     if !matches!(tts_language.as_str(), "pt-BR" | "en-US" | "es-ES") {
         return Err("Selecione um idioma de voz válido.".into());
     }
+    let whisper_lang = tts_language
+        .split('-')
+        .next()
+        .unwrap_or("pt")
+        .to_owned();
     tauri::async_runtime::spawn_blocking(move || {
         let running = daemon_is_running();
         let runtime = runtime_dir();
+        let sidecars_block = if let Some(resolved_model) = resolve_whisper_model_path(&runtime, &whisper_model) {
+            format!(
+                "[sidecars]\nwhisper_model = {}\n\n",
+                toml_quote(&resolved_model.display().to_string()),
+            )
+        } else {
+            String::new()
+        };
         let local = format!(
-            "[sidecars]\nwhisper_server = {}\nwhisper_model = {}\nllama_server = {}\nllama_model = {}\n\n[providers.local_vlm]\nkind = \"llama.cpp\"\nprotocol = \"openai-chat\"\nendpoint = \"http://127.0.0.1:8081/v1\"\nmodel = \"Qwen3VL-2B-Instruct-Q4_K_M.gguf\"\n\n[providers.whisper]\nkind = \"openai-transcribe\"\nendpoint = \"http://127.0.0.1:8080/v1\"\nmodel = {}\nlanguage = \"pt\"\nstream_sse = false\n\n[providers.win_tts]\nkind = \"windows-tts\"\nlanguage = {}\n\n[routing]\nspeech = \"whisper\"\ntts = \"win_tts\"\nbrain = \"local_vlm\"\ndecide = \"local\"\nmotor = \"direct\"\nverify = \"os\"\n",
-            toml_quote(&runtime.join("whisper-server.exe").display().to_string()),
-            toml_quote(&runtime.join(&whisper_model).display().to_string()),
-            toml_quote(&runtime.join("llama-server.exe").display().to_string()),
-            toml_quote(&runtime.join("Qwen3VL-2B-Instruct-Q4_K_M.gguf").display().to_string()),
-            toml_quote(&whisper_model),
+            "{sidecars_block}[providers.local_vlm]\nkind = \"llama.cpp\"\nprotocol = \"openai-chat\"\nendpoint = \"http://127.0.0.1:8081/v1\"\nmodel = \"Qwen3VL-2B-Instruct-Q4_K_M.gguf\"\n\n[providers.whisper]\nkind = \"openai-transcribe\"\nendpoint = \"http://127.0.0.1:8080/v1\"\nmodel = \"whisper-1\"\nlanguage = {}\nstream_sse = false\n\n[providers.win_tts]\nkind = \"windows-tts\"\nlanguage = {}\n\n[routing]\nspeech = \"whisper\"\ntts = \"win_tts\"\nbrain = \"local_vlm\"\ndecide = \"local\"\nmotor = \"direct\"\nverify = \"os\"\n",
+            toml_quote(&whisper_lang),
             toml_quote(&tts_language)
         );
         write_config(&generated_config(&local, &config_text()))?;
@@ -1330,14 +1467,7 @@ async fn save_api_provider_config(
         }
         let raw = config_text();
         let local_routes = if keep_local_whisper {
-            let runtime = runtime_dir();
-            let whisper_weights =
-                find_runtime_model(&runtime, "bin").unwrap_or_else(|| runtime.join("ggml-small.bin"));
-            format!(
-                "[sidecars]\nwhisper_server = {}\nwhisper_model = {}\n\n[providers.whisper]\nkind = \"openai-transcribe\"\nendpoint = \"http://127.0.0.1:8080/v1\"\nmodel = \"whisper-1\"\nlanguage = \"pt\"\nstream_sse = false\n\n[providers.win_tts]\nkind = \"windows-tts\"\nlanguage = \"pt-BR\"\n\n",
-                toml_quote(&runtime.join("whisper-server.exe").display().to_string()),
-                toml_quote(&whisper_weights.display().to_string())
-            )
+            "[providers.whisper]\nkind = \"openai-transcribe\"\nendpoint = \"http://127.0.0.1:8080/v1\"\nmodel = \"whisper-1\"\nlanguage = \"pt\"\nstream_sse = false\n\n[providers.win_tts]\nkind = \"windows-tts\"\nlanguage = \"pt-BR\"\n\n".to_owned()
         } else { String::new() };
         let routes = if keep_local_whisper {
             format!("speech = \"whisper\"\ntts = \"win_tts\"\nbrain = {}", toml_quote(&name))
@@ -1497,10 +1627,10 @@ async fn create_desktop_shortcut() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        generated_config, parse_toml_sections, strip_toml_comment, toml_value, turn_from_value,
-        update_section,
+        generated_config, parse_toml_sections, status_parts, strip_toml_comment, toml_value,
+        turn_from_value, update_section,
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[test]
     fn parses_provider_fields_without_exposing_secret_values() {
@@ -1555,5 +1685,27 @@ mod tests {
         );
         assert!(output.contains("pacing = \"calm\""));
         assert!(output.contains("locale = \"en-US\""));
+    }
+
+    #[test]
+    fn unwraps_ipc_status_envelope_from_lowfly_cli() {
+        let payload = json!({
+            "status": {
+                "session": { "state": "listening", "session_id": "abc" },
+                "settings": {
+                    "muted": true,
+                    "mode": "step_confirm",
+                    "hud_anchor": "bottom-left",
+                    "hud_style": "companion",
+                    "locale": "pt-BR"
+                },
+                "active_route": "local_vlm"
+            }
+        });
+        let (session_obj, settings, route) = status_parts(Some(&payload), Some(&payload));
+        assert_eq!(session_obj.get("state").and_then(Value::as_str), Some("listening"));
+        assert_eq!(settings.and_then(|v| v.get("muted")).and_then(Value::as_bool), Some(true));
+        assert_eq!(settings.and_then(|v| v.get("hud_style")).and_then(Value::as_str), Some("companion"));
+        assert_eq!(route.as_deref(), Some("local_vlm"));
     }
 }
