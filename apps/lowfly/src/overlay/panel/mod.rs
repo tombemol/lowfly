@@ -14,6 +14,7 @@ pub use render::render;
 pub enum PanelAction {
     TogglePanel,
     OpenConsole,
+    OpenSettings,
     Pause,
     Resume,
     Stop,

@@ -1354,7 +1354,10 @@ impl<S: Surfaces> Hud<S> {
         if self.chrome.open
             && matches!(
                 event,
-                OverlayEvent::StopClicked | OverlayEvent::BeginEdit | OverlayEvent::ResumeClicked
+                OverlayEvent::StopClicked
+                    | OverlayEvent::BeginEdit
+                    | OverlayEvent::ResumeClicked
+                    | OverlayEvent::OpenSettings
             )
         {
             self.chrome.close();
@@ -1554,7 +1557,9 @@ impl<S: Surfaces> Hud<S> {
                     if layout.contains(x, y) {
                         match layout.hit_test(&state, x, y, now, InputSource::Synthetic) {
                             Some(
-                                event @ (OverlayEvent::StopClicked | OverlayEvent::ResumeClicked),
+                                event @ (OverlayEvent::StopClicked
+                                | OverlayEvent::ResumeClicked
+                                | OverlayEvent::OpenSettings),
                             ) => self.emit(event)?,
                             None => self.chrome.toggle(&self.options.skin),
                             _ => {}

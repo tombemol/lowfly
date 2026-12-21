@@ -795,6 +795,7 @@ pub struct ReviewActivation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayEvent {
     StopClicked,
+    OpenSettings,
     ConfirmClicked(ReviewActivation),
     AgentPermissionDecided {
         presentation_id: u64,

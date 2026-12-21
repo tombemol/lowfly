@@ -276,7 +276,7 @@ async fn launch(
     let store = EnvFileStore::new(root.join("env"));
     let mcp = matches!(command, Command::Mcp { .. });
     let sidecars = local
-        .then(|| SidecarSupervisor::start_configured(&app.sidecars).map(Arc::new))
+        .then(|| SidecarSupervisor::start_for_app(&app.sidecars, &app).map(Arc::new))
         .transpose()?;
     if let Some(sidecars) = &sidecars {
         sidecars.apply_endpoints(&mut app);
@@ -569,7 +569,7 @@ impl DaemonProcess for LocalDaemonProcess {
         }
         let mut child = cmd.spawn()?;
         let pid = child.id();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         let probe = std::thread::spawn(move || -> io::Result<()> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1338,8 +1338,7 @@ mod track_b_runtime_tests {
         .unwrap();
         app.sidecars.whisper_server = Some(executable.to_string_lossy().into_owned());
         app.sidecars.whisper_model = Some(model.to_string_lossy().into_owned());
-        app.providers.get_mut("local").unwrap().endpoint =
-            Some("http://127.0.0.1:43125".into());
+        app.providers.get_mut("local").unwrap().endpoint = Some("http://127.0.0.1:43125".into());
         let store = EnvFileStore::new(dir.path().join("env"));
         configure_host_roles(&mut app, &store, false).unwrap();
         assert_eq!(app.routing.speech.provider(), "local");
