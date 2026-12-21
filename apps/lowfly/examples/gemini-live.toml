@@ -1,5 +1,5 @@
 # Gemini Live: voice and screen in real time. Put GEMINI_API_KEY in
-# $HOME/.config/deskdive/env or the process environment.
+# $HOME/.config/lowfly/env or the process environment.
 version = 1
 
 [providers.live]

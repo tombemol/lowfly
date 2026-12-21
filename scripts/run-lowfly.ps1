@@ -1,20 +1,34 @@
 [CmdletBinding()]
 param(
   [switch]$TextOnly,
+  [switch]$Release,
   [string]$ConfigPath
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$defaultRuntimeDir = Join-Path $HOME '.config\deskdive\runtime'
+$defaultRuntimeDir = Join-Path $HOME '.config\lowfly\runtime'
+$legacyRuntimeDir = Join-Path $HOME '.config\deskdive\runtime'
 if (-not [string]::IsNullOrWhiteSpace($env:LOWFLY_RUNTIME_DIR)) {
   $runtimeDir = [IO.Path]::GetFullPath($env:LOWFLY_RUNTIME_DIR)
 } elseif (Test-Path -LiteralPath 'E:\lowfly-runtime' -PathType Container) {
   $runtimeDir = 'E:\lowfly-runtime'
+} elseif (-not (Test-Path -LiteralPath $defaultRuntimeDir -PathType Container) -and (Test-Path -LiteralPath $legacyRuntimeDir -PathType Container)) {
+  $runtimeDir = $legacyRuntimeDir
 } else {
   $runtimeDir = $defaultRuntimeDir
 }
-if (-not $ConfigPath) { $ConfigPath = Join-Path $HOME '.config\deskdive\deskdive.toml' }
+$defaultConfigPath = Join-Path $HOME '.config\lowfly\lowfly.toml'
+$legacyConfigPath = Join-Path $HOME '.config\deskdive\deskdive.toml'
+if (-not $ConfigPath) {
+  if (Test-Path -LiteralPath $defaultConfigPath -PathType Leaf) {
+    $ConfigPath = $defaultConfigPath
+  } elseif (Test-Path -LiteralPath $legacyConfigPath -PathType Leaf) {
+    $ConfigPath = $legacyConfigPath
+  } else {
+    $ConfigPath = $defaultConfigPath
+  }
+}
 if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
   throw "Configuracao nao encontrada: $ConfigPath. Execute scripts\configure-lowfly.ps1 primeiro."
 }
@@ -89,13 +103,25 @@ function Test-TcpListening([string]$HostName, [int]$Port) {
   finally { $client.Close() }
 }
 
-function Find-DeskDiveBinary([string[]]$TargetDirs) {
-  foreach ($targetDir in $TargetDirs) {
-    if ([string]::IsNullOrWhiteSpace($targetDir)) { continue }
-    foreach ($name in @('deskdive.exe', 'lowfly.exe')) {
-      $candidate = Join-Path (Join-Path $targetDir 'debug') $name
-      if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+function Find-LowFlyBinary([string[]]$TargetDirs, [switch]$Release) {
+  foreach ($name in @('lowfly.exe', 'deskdive.exe')) {
+    $candidates = @()
+    foreach ($targetDir in $TargetDirs) {
+      if ([string]::IsNullOrWhiteSpace($targetDir)) { continue }
+      foreach ($configuration in @('release', 'debug')) {
+        $candidate = Join-Path (Join-Path $targetDir $configuration) $name
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+          $item = Get-Item -LiteralPath $candidate
+          $candidates += [pscustomobject]@{ Path = $candidate; Configuration = $configuration; LastWriteTimeUtc = $item.LastWriteTimeUtc }
+        }
+      }
     }
+    if ($candidates.Count -eq 0) { continue }
+    if ($Release) {
+      $releaseCandidate = @($candidates | Where-Object Configuration -eq 'release' | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1)
+      if ($releaseCandidate.Count -gt 0) { return $releaseCandidate[0].Path }
+    }
+    return (@($candidates | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1)[0]).Path
   }
   return $null
 }
@@ -187,19 +213,14 @@ try {
   if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
     $existingTargetDirs += [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
   }
-  if (Test-Path -LiteralPath 'E:\' -PathType Container) {
-    $existingTargetDirs += 'E:\lowfly-cargo\main'
-  }
   $existingTargetDirs += $packageTargetDir
-  $binaryPath = Find-DeskDiveBinary $existingTargetDirs
+  $binaryPath = Find-LowFlyBinary $existingTargetDirs -Release:$Release
   if (-not $binaryPath -or -not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) {
     $cargo = Get-Command 'cargo.exe' -ErrorAction SilentlyContinue
     if (-not $cargo) { throw 'cargo.exe nao encontrado no PATH; instale Rust e tente novamente.' }
     $oldBuildJobs = $env:CARGO_BUILD_JOBS
     $oldTargetDir = $env:CARGO_TARGET_DIR
-    if (Test-Path -LiteralPath 'E:\' -PathType Container) {
-      $buildTargetDir = 'E:\lowfly-cargo\main'
-    } elseif (-not [string]::IsNullOrWhiteSpace($oldTargetDir)) {
+    if (-not [string]::IsNullOrWhiteSpace($oldTargetDir)) {
       $buildTargetDir = [IO.Path]::GetFullPath($oldTargetDir)
     } else {
       $buildTargetDir = $packageTargetDir
@@ -207,7 +228,9 @@ try {
     try {
       $env:CARGO_BUILD_JOBS = '1'
       $env:CARGO_TARGET_DIR = $buildTargetDir
-      & $cargo.Source 'build' '--locked' '--manifest-path' $manifestPath
+      $cargoArgs = @('build', '--locked', '--manifest-path', $manifestPath, '--bin', 'lowfly')
+      if ($Release) { $cargoArgs += '--release' }
+      & $cargo.Source @cargoArgs
       if ($LASTEXITCODE -ne 0) { throw "cargo build terminou com codigo $LASTEXITCODE." }
     } finally {
       if ($null -eq $oldBuildJobs) { Remove-Item Env:CARGO_BUILD_JOBS -ErrorAction SilentlyContinue }
@@ -215,9 +238,9 @@ try {
       if ($null -eq $oldTargetDir) { Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue }
       else { $env:CARGO_TARGET_DIR = $oldTargetDir }
     }
-    $binaryPath = Find-DeskDiveBinary @($buildTargetDir, $packageTargetDir)
+    $binaryPath = Find-LowFlyBinary @($buildTargetDir, $packageTargetDir) -Release:$Release
   }
-  if (-not $binaryPath -or -not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) { throw "Binario DeskDive nao encontrado em $($existingTargetDirs -join ', ')." }
+  if (-not $binaryPath -or -not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) { throw "Binario LowFly nao encontrado em $($existingTargetDirs -join ', ')." }
 
   Write-Output 'Verificando configuracao e dependencias com doctor --json:'
   & $binaryPath '--config' $ConfigPath 'doctor' '--json'
@@ -225,9 +248,9 @@ try {
 
   $runArgs = @('--config', $ConfigPath, 'run')
   if ($TextOnly) { $runArgs += '--text-only' }
-  Write-Output ("Iniciando DeskDive: deskdive {0}" -f ($runArgs -join ' '))
+  Write-Output ("Iniciando LowFly: lowfly {0}" -f ($runArgs -join ' '))
   & $binaryPath @runArgs
-  if ($LASTEXITCODE -ne 0) { throw "deskdive run terminou com codigo $LASTEXITCODE." }
+  if ($LASTEXITCODE -ne 0) { throw "lowfly run terminou com codigo $LASTEXITCODE." }
 } finally {
   for ($index = $ownedProcesses.Count - 1; $index -ge 0; $index--) {
     $process = $ownedProcesses[$index]

@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 if ([string]::IsNullOrWhiteSpace($RuntimeDir)) {
-  $runtimeDir = Join-Path $HOME '.config\deskdive\runtime'
+  $runtimeDir = Join-Path $HOME '.config\lowfly\runtime'
 } else {
   $runtimeDir = [IO.Path]::GetFullPath($RuntimeDir)
 }

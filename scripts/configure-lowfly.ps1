@@ -13,8 +13,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$configDir = Join-Path $HOME '.config\deskdive'
-if (-not $ConfigPath) { $ConfigPath = Join-Path $configDir 'deskdive.toml' }
+$configDir = Join-Path $HOME '.config\lowfly'
+if (-not $ConfigPath) { $ConfigPath = Join-Path $configDir 'lowfly.toml' }
 
 function Get-ApiPreset([string]$Name) {
   switch ($Name) {
@@ -174,7 +174,7 @@ locale = "pt-BR"
 }
 
 if (-not $Preset) {
-  Write-Output 'Assistente de configuração DeskDive (PT-BR)'
+  Write-Output 'Assistente de configuração LowFly (PT-BR)'
   Write-Output '1) Gemini Live (voz + tela em tempo real)'
   Write-Output '2) OpenAI Realtime (voz + tela em tempo real)'
   Write-Output '3) API + Whisper local'
