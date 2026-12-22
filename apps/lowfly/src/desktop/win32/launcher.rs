@@ -19,7 +19,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use super::{
     DesktopError, backend,
-    win32_plan::{AppTarget, StartApp, app_target, executable, start_app, start_path},
+    win32_plan::{
+        AppAlias, AppTarget, StartApp, app_alias, app_target, executable, start_app, start_path,
+    },
 };
 
 pub(super) struct Launcher {
@@ -65,10 +67,37 @@ impl Launcher {
                 if let Some(path) = executable(name, &self.search, app_path) {
                     Destination::File(path)
                 } else {
-                    let helper = self.powershell.as_deref().ok_or_else(missing)?;
-                    let apps = self.apps.get_or_try_init(|| start_apps(helper)).await?;
-                    let id = start_app(name, apps).ok_or_else(missing)?;
-                    Destination::Start(start_path(id))
+                    let alias = app_alias(name);
+                    let (apps, lookup_error) = match self.powershell.as_deref() {
+                        Some(helper) => {
+                            match self.apps.get_or_try_init(|| start_apps(helper)).await {
+                                Ok(apps) => (Some(apps), None),
+                                Err(error) => (None, Some(error)),
+                            }
+                        }
+                        None => (None, None),
+                    };
+
+                    if let Some(apps) = apps
+                        && let Some(id) = start_app(name, apps)
+                    {
+                        Destination::Start(start_path(id))
+                    } else if let Some(id) = alias.and_then(|alias| {
+                        alias
+                            .start_apps
+                            .iter()
+                            .find_map(|candidate| start_app(candidate, apps?))
+                    }) {
+                        Destination::Start(start_path(id))
+                    } else if let Some(path) =
+                        alias.and_then(|alias| alias_executable(alias, &self.search))
+                    {
+                        Destination::File(path)
+                    } else if let Some(error) = lookup_error {
+                        return Err(error);
+                    } else {
+                        return Err(missing());
+                    }
                 }
             }
         };
@@ -92,6 +121,25 @@ impl Launcher {
             .map_err(|error| DesktopError::Backend(error.to_string()))?
             .map_err(backend)
     }
+}
+
+fn local_program(alias: &AppAlias, local_app_data: &Path) -> Option<PathBuf> {
+    alias.local_programs.iter().find_map(|relative| {
+        let path = local_app_data.join("Programs").join(relative);
+        path.is_file().then_some(path)
+    })
+}
+
+fn alias_executable(alias: &AppAlias, search: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(local_app_data) = env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        && let Some(path) = local_program(alias, &local_app_data)
+    {
+        return Some(path);
+    }
+    alias
+        .executables
+        .iter()
+        .find_map(|name| executable(name, search, app_path))
 }
 
 async fn start_apps(powershell: &Path) -> Result<Vec<StartApp>, DesktopError> {
@@ -271,6 +319,7 @@ unsafe extern "system" {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::win32_plan::app_alias;
 
     #[test]
     fn shell_reports_failed_activation_for_a_missing_executable() {
@@ -278,5 +327,19 @@ mod tests {
         let missing = dir.path().join("Missing Application.exe");
         let error = shell_execute(Destination::File(missing), &AtomicBool::new(false)).unwrap_err();
         assert!(error.raw_os_error().is_some(), "{error}");
+    }
+
+    #[test]
+    fn opera_alias_checks_local_programs_install_paths() {
+        let local_app_data = tempfile::tempdir().unwrap();
+        let alias = app_alias("Opera GX").unwrap();
+        let installed = local_app_data
+            .path()
+            .join("Programs")
+            .join(r"Opera GX\opera.exe");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, []).unwrap();
+
+        assert_eq!(local_program(alias, local_app_data.path()), Some(installed));
     }
 }

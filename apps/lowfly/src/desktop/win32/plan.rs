@@ -217,6 +217,7 @@ pub fn app_target(input: &str) -> Result<AppTarget<'_>, DesktopError> {
         .unwrap_or(text);
     if value.trim().is_empty()
         || value.trim_start().starts_with('-')
+        || value.contains("--")
         || input.contains(char::is_control)
         || value.contains(['"', '*', '?', '|', '<', '>'])
     {
@@ -286,13 +287,166 @@ pub fn start_path(id: &str) -> String {
     format!(r"shell:AppsFolder\{id}")
 }
 
+/// Fold common Latin diacritics to stable lowercase search keys.
+///
+/// This intentionally avoids locale-dependent rules and external Unicode
+/// normalization dependencies. Combining marks are discarded so decomposed
+/// spellings compare the same way as precomposed Portuguese names.
+pub fn fold_ascii_ptbr(value: &str) -> String {
+    let mut folded = String::with_capacity(value.len());
+    for ch in value.chars() {
+        for lower in ch.to_lowercase() {
+            if matches!(
+                lower as u32,
+                0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f
+            ) {
+                continue;
+            }
+            match lower {
+                'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ǟ' | 'ǡ' | 'ǻ'
+                | 'ȁ' | 'ȃ' | 'ȧ' | 'ạ' | 'ả' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ'
+                | 'ẵ' | 'ặ' => folded.push('a'),
+                'æ' => folded.push_str("ae"),
+                'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => folded.push('c'),
+                'ď' | 'đ' | 'ð' => folded.push('d'),
+                'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȇ' | 'ẹ' | 'ẻ'
+                | 'ẽ' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => folded.push('e'),
+                'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'ǧ' | 'ǵ' => folded.push('g'),
+                'ĥ' | 'ħ' => folded.push('h'),
+                'í' | 'ì' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ȉ' | 'ȋ' | 'ị'
+                | 'ỉ' => folded.push('i'),
+                'ĵ' => folded.push('j'),
+                'ķ' => folded.push('k'),
+                'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => folded.push('l'),
+                'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' => folded.push('n'),
+                'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ǒ' | 'ǫ' | 'ǭ' | 'ǿ'
+                | 'ȍ' | 'ȏ' | 'ọ' | 'ỏ' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ'
+                | 'ợ' => folded.push('o'),
+                'ŕ' | 'ŗ' | 'ř' => folded.push('r'),
+                'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => folded.push('s'),
+                'ß' => folded.push_str("ss"),
+                'ţ' | 'ť' | 'ŧ' | 'ț' | 'þ' => folded.push('t'),
+                'ú' | 'ù' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ǔ' | 'ǖ' | 'ǘ'
+                | 'ǚ' | 'ǜ' | 'ȕ' | 'ȗ' | 'ụ' | 'ủ' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => {
+                    folded.push('u')
+                }
+                'ŵ' => folded.push('w'),
+                'ý' | 'ÿ' | 'ŷ' => folded.push('y'),
+                'ź' | 'ż' | 'ž' => folded.push('z'),
+                'œ' => folded.push_str("oe"),
+                other => folded.push(other),
+            }
+        }
+    }
+    folded
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppAlias {
+    /// Executable basenames, without `.exe`; candidates remain literal names.
+    pub executables: &'static [&'static str],
+    /// Registered Start Menu display names to try in order.
+    pub start_apps: &'static [&'static str],
+    /// Relative paths below `%LOCALAPPDATA%\Programs` to try in order.
+    pub local_programs: &'static [&'static str],
+}
+
+const OPERA: AppAlias = AppAlias {
+    executables: &["opera"],
+    start_apps: &["Opera Browser", "Opera GX"],
+    local_programs: &[r"Opera\opera.exe", r"Opera GX\opera.exe"],
+};
+const OPERA_BROWSER: AppAlias = AppAlias {
+    executables: &["opera"],
+    start_apps: &["Opera Browser", "Opera"],
+    local_programs: &[r"Opera\opera.exe"],
+};
+const OPERA_GX: AppAlias = AppAlias {
+    executables: &["opera gx"],
+    start_apps: &["Opera GX"],
+    local_programs: &[r"Opera GX\opera.exe"],
+};
+const CHROME: AppAlias = AppAlias {
+    executables: &["chrome"],
+    start_apps: &["Google Chrome"],
+    local_programs: &[],
+};
+const EDGE: AppAlias = AppAlias {
+    executables: &["msedge"],
+    start_apps: &["Microsoft Edge"],
+    local_programs: &[],
+};
+const EXPLORER: AppAlias = AppAlias {
+    executables: &["explorer"],
+    start_apps: &["File Explorer", "Explorador de Arquivos"],
+    local_programs: &[],
+};
+const NOTEPAD: AppAlias = AppAlias {
+    executables: &["notepad"],
+    start_apps: &["Notepad", "Bloco de Notas"],
+    local_programs: &[],
+};
+const CALCULATOR: AppAlias = AppAlias {
+    executables: &["calc"],
+    start_apps: &["Calculator", "Calculadora"],
+    local_programs: &[],
+};
+const TASK_MANAGER: AppAlias = AppAlias {
+    executables: &["taskmgr"],
+    start_apps: &["Task Manager", "Gerenciador de Tarefas"],
+    local_programs: &[],
+};
+const CONTROL_PANEL: AppAlias = AppAlias {
+    executables: &["control"],
+    start_apps: &["Control Panel", "Painel de Controle"],
+    local_programs: &[],
+};
+const COMMAND_PROMPT: AppAlias = AppAlias {
+    executables: &["cmd"],
+    start_apps: &["Command Prompt", "Prompt de Comando"],
+    local_programs: &[],
+};
+const POWERSHELL: AppAlias = AppAlias {
+    executables: &["powershell"],
+    start_apps: &["Windows PowerShell", "PowerShell"],
+    local_programs: &[],
+};
+const TERMINAL: AppAlias = AppAlias {
+    executables: &["wt"],
+    start_apps: &["Windows Terminal", "Terminal"],
+    local_programs: &[],
+};
+
+/// Return only fixed, trusted candidates for a recognized application alias.
+pub fn app_alias(target: &str) -> Option<&'static AppAlias> {
+    let folded = fold_ascii_ptbr(target);
+    let key = folded.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(match key.as_str() {
+        "opera" => &OPERA,
+        "opera browser" => &OPERA_BROWSER,
+        "opera gx" => &OPERA_GX,
+        "chrome" | "google chrome" => &CHROME,
+        "edge" | "microsoft edge" => &EDGE,
+        "explorer" | "explorador" | "explorador de arquivos" | "file explorer" => &EXPLORER,
+        "bloco de notas" | "notepad" => &NOTEPAD,
+        "calculadora" | "calculator" => &CALCULATOR,
+        "gerenciador de tarefas" | "task manager" => &TASK_MANAGER,
+        "painel de controle" | "control panel" => &CONTROL_PANEL,
+        "prompt de comando" | "command prompt" | "cmd" => &COMMAND_PROMPT,
+        "powershell" | "windows powershell" => &POWERSHELL,
+        "terminal" | "windows terminal" => &TERMINAL,
+        _ => return None,
+    })
+}
+
 /// Prefer an exact registered ID, then an exact display name. Ambiguous
-/// substring matches must not start an arbitrary application.
+/// and accent-folded substring matches must not start an arbitrary application.
 pub fn start_app<'a>(target: &str, apps: &'a [StartApp]) -> Option<&'a str> {
     let needle = target.trim().to_lowercase();
     if needle.is_empty() {
         return None;
     }
+    let folded_needle = fold_ascii_ptbr(&needle);
     let mut best = None;
     let mut rank = 0;
     for app in apps {
@@ -306,9 +460,14 @@ pub fn start_app<'a>(target: &str, apps: &'a [StartApp]) -> Option<&'a str> {
             continue;
         }
         let name = app.name.to_lowercase();
+        let folded_name = fold_ascii_ptbr(&name);
         let score = if name == needle {
-            2
+            4
         } else if name.contains(&needle) {
+            3
+        } else if folded_name == folded_needle {
+            2
+        } else if folded_name.contains(&folded_needle) {
             1
         } else {
             continue;
@@ -485,6 +644,8 @@ mod tests {
         for invalid in [
             "",
             "-h",
+            "notepad --help",
+            "foo--bar",
             "notepad\0.exe",
             r#""calc.exe" -arg"#,
             "https://example.org",
@@ -529,5 +690,77 @@ mod tests {
         assert_eq!(start_app("EDITOR", &apps), Some("One!App"));
         assert_eq!(start_app("pho", &apps), None);
         assert_eq!(start_app("missing", &apps), None);
+    }
+
+    #[test]
+    fn start_apps_fold_portuguese_accents_only_after_literal_matches() {
+        let apps: Vec<StartApp> = serde_json::from_str(
+            r#"[
+                {"Name":"Configurações","AppID":"settings-accent!App"},
+                {"Name":"Configuracoes","AppID":"settings-literal!App"},
+                {"Name":"Relógio","AppID":"clock!App"}
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            start_app("Configuracoes", &apps),
+            Some("settings-literal!App")
+        );
+        assert_eq!(
+            start_app("configuracoes", &apps),
+            Some("settings-literal!App")
+        );
+        assert_eq!(start_app("Relogio", &apps), Some("clock!App"));
+        assert_eq!(start_app("Relógio", &apps), Some("clock!App"));
+    }
+
+    #[test]
+    fn unaccented_queries_find_accented_start_menu_names() {
+        let apps: Vec<StartApp> = serde_json::from_str(
+            r#"[
+                {"Name":"Configura\u00e7\u00f5es","AppID":"settings!App"},
+                {"Name":"Rel\u00f3gio","AppID":"clock!App"}
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(start_app("Configuracoes", &apps), Some("settings!App"));
+        assert_eq!(start_app("Relogio", &apps), Some("clock!App"));
+    }
+
+    #[test]
+    fn accent_folding_handles_precomposed_and_decomposed_portuguese_text() {
+        assert_eq!(fold_ascii_ptbr("Configurações"), "configuracoes");
+        assert_eq!(fold_ascii_ptbr("Relógio"), "relogio");
+        assert_eq!(fold_ascii_ptbr("AÇÃO, maçã, inglês"), "acao, maca, ingles");
+        assert_eq!(fold_ascii_ptbr("Cafe\u{301}"), "cafe");
+    }
+
+    #[test]
+    fn known_application_aliases_are_fixed_safe_candidates() {
+        let explorer = app_alias("Explorador de Arquivos").unwrap();
+        assert_eq!(explorer.executables, ["explorer"]);
+        assert!(explorer.start_apps.contains(&"File Explorer"));
+
+        let task_manager = app_alias("Gerenciador de Tarefas").unwrap();
+        assert_eq!(task_manager.executables, ["taskmgr"]);
+
+        let opera = app_alias("Opera").unwrap();
+        assert_eq!(opera.executables, ["opera"]);
+        assert_eq!(
+            opera.local_programs,
+            [r"Opera\opera.exe", r"Opera GX\opera.exe"]
+        );
+        assert!(opera.start_apps.contains(&"Opera Browser"));
+        assert!(opera.start_apps.contains(&"Opera GX"));
+
+        assert_eq!(
+            app_alias("Bloco de Notas").unwrap().executables,
+            ["notepad"]
+        );
+        assert_eq!(app_alias("Terminal").unwrap().executables, ["wt"]);
+        assert!(app_alias("navegador").is_none());
+        assert!(app_alias("cmd --help").is_none());
     }
 }
