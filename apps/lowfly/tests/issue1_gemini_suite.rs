@@ -43,6 +43,20 @@ async fn receive(socket: &mut Socket) -> Value {
     }
 }
 
+async fn receive_tool_response(socket: &mut Socket) -> Value {
+    loop {
+        let message = receive(socket).await;
+        if message["toolResponse"].is_object() {
+            return message;
+        }
+        assert!(
+            message["realtimeInput"]["text"].is_string()
+                || message["realtimeInput"]["video"].is_object(),
+            "unexpected message before tool response: {message}"
+        );
+    }
+}
+
 async fn send(socket: &mut Socket, value: Value) {
     socket.send(Message::text(value.to_string())).await.unwrap();
 }
@@ -629,6 +643,12 @@ async fn duplex() -> (Arc<support::Harness>, ControlHandle, Socket) {
     mic.unbounded_send(vec![2_048; 4_800]).unwrap();
     let (mut socket, _) = handshake(&listener).await;
     assert!(receive(&mut socket).await["realtimeInput"]["audio"].is_object());
+    let context = receive(&mut socket).await["realtimeInput"]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(context.contains("active foreground window"));
+    assert!(context.contains("app=\"Editor\""));
     assert!(receive(&mut socket).await["realtimeInput"]["video"].is_object());
     (io, control, socket)
 }
@@ -678,7 +698,7 @@ async fn duplex_correction_requires_local_confirm_then_barge_in_keeps_the_same_s
     assert!(click_confirm(&io, &control, review + 1).await.is_err());
     assert!(io.applied.lock().unwrap().is_empty());
     click_confirm(&io, &control, review).await.unwrap();
-    let answer = receive(&mut socket).await;
+    let answer = receive_tool_response(&mut socket).await;
     let response = &answer["toolResponse"]["functionResponses"][0];
     assert_eq!(response["id"], "corrected");
     assert_eq!(response["response"]["result"]["status"], "verified");
@@ -713,7 +733,7 @@ async fn duplex_correction_requires_local_confirm_then_barge_in_keeps_the_same_s
         json!({"toolCall":{"functionCalls":[{"id":"next","name":"inspect"}]}}),
     )
     .await;
-    let response = receive(&mut socket).await;
+    let response = receive_tool_response(&mut socket).await;
     let call = &response["toolResponse"]["functionResponses"][0];
     assert_eq!(call["id"], "next");
     assert_eq!(call["response"]["result"]["status"], "executed");
@@ -850,7 +870,7 @@ async fn withdrawing_an_active_tool_keeps_its_queued_sibling_and_allows_rotation
     .await
     .unwrap();
     send(&mut ws, json!({"toolCallCancellation":{"ids":["a"]}})).await;
-    let reply = receive(&mut ws).await;
+    let reply = receive_tool_response(&mut ws).await;
     let result = &reply["toolResponse"]["functionResponses"][0];
     assert_eq!(result["id"], "b", "{reply}");
     assert_eq!(result["response"]["result"]["status"], "executed");
@@ -878,7 +898,7 @@ async fn live_tool_cancellation_preempts_a_blocked_job_without_answering_the_can
         json!({"toolCall":{"functionCalls":[{"id":"next","name":"inspect"}]}}),
     )
     .await;
-    let response = receive(&mut socket).await;
+    let response = receive_tool_response(&mut socket).await;
     let call = &response["toolResponse"]["functionResponses"][0];
     assert_eq!(call["id"], "next");
     assert_eq!(call["response"]["result"]["status"], "executed");
@@ -1640,6 +1660,7 @@ async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
     mic.unbounded_send(vec![2048; 4800]).unwrap();
     let (mut ws, _) = handshake(&listener).await;
     assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+    assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
     assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
     let first = handle.status().await.unwrap();
     send(&mut ws, json!({"serverContent":{"inputTranscription":{"text":"first question"},"outputTranscription":{"text":"first answer"},"turnComplete":true}})).await;
@@ -1657,6 +1678,7 @@ async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
         .decode(onset["realtimeInput"]["audio"]["data"].as_str().unwrap())
         .unwrap();
     assert!(data.ends_with(&3000_i16.to_le_bytes().repeat(4800)));
+    assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
     assert_eq!(handle.status().await.unwrap().state, SessionState::Running);
     send(&mut ws, json!({"serverContent":{"inputTranscription":{"text":"second question"},"outputTranscription":{"text":"second answer"},"turnComplete":true},"usageMetadata":{"promptTokenCount":96000}})).await;
     wait_listening(&handle).await;
@@ -1672,13 +1694,14 @@ async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
     ] {
         assert!(instructions.contains(line), "{instructions}");
     }
+    let closing = timeout(Duration::from_secs(3), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(
-        timeout(Duration::from_secs(3), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .is_close()
+        closing.is_close(),
+        "unexpected message before close: {closing:?}"
     );
     handle.command("Describe my display".into()).await.unwrap();
     assert_eq!(
@@ -1691,7 +1714,7 @@ async fn ordinary_utterances_share_one_socket_then_rotate_while_listening() {
         json!({"toolCall":{"functionCalls":[{"id":"inspect","name":"inspect","args":{}}]}}),
     )
     .await;
-    let answer = receive(&mut next).await;
+    let answer = receive_tool_response(&mut next).await;
     assert_eq!(
         answer["toolResponse"]["functionResponses"][0]["response"]["result"]["status"], "executed",
         "{answer}"

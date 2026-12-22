@@ -280,7 +280,7 @@ impl Live {
                 .route()
                 .and_then(|r| r.vision_max_edge)
                 .or(self.vision_max_edge)
-                .unwrap_or(1024),
+                .unwrap_or(1536),
         })
     }
 
@@ -360,6 +360,28 @@ impl Live {
             // tool response consumes its pending ID. Service one incoming item,
             // forward non-tool input so Audio/EOF cannot starve, and yield.
             while ready_frame.is_some() || !session.deferred_tools.is_empty() {
+                if session
+                    .deferred_tools
+                    .front()
+                    .is_some_and(|tool| tool.requires_observation)
+                    && session.latest.is_some()
+                {
+                    // A tool result is paired with an observation captured after
+                    // its call. Replace a throttled or already encoded ambient
+                    // frame with that post-action observation before answering.
+                    ready_frame = None;
+                    session.encoding.clear();
+                    session.admit_latest(connection.vision_max_edge, true);
+                } else if session
+                    .deferred_tools
+                    .front()
+                    .is_some_and(|tool| tool.requires_observation)
+                    && !session.encoding.is_empty()
+                {
+                    // An image captured after the call may already be in the
+                    // encoder. Do not dispatch an older ready frame first.
+                    ready_frame = None;
+                }
                 if let Some(incoming) =
                     tokio::task::unconstrained(receive(&mut connection.socket)).now_or_never()
                 {
@@ -390,15 +412,6 @@ impl Live {
                     tokio::task::consume_budget().await;
                     continue;
                 }
-                while let Some((command_id, result)) = session.deferred_tools.pop_front() {
-                    session
-                        .send_input(
-                            &ctx,
-                            &mut connection,
-                            BrainInput::ToolResult { command_id, result },
-                        )
-                        .await?;
-                }
                 if let Some((id, revision, result)) = ready_frame.take() {
                     let Some(data) = result? else {
                         session
@@ -414,10 +427,12 @@ impl Live {
                             )
                             .await?;
                         self.usage.record_skipped_frame();
+                        session.admitted_capture = None;
                         break;
                     };
                     connection.dispatch(&ctx, Outbound::Image(data)).await?;
                     session.gate.mark_sent(id);
+                    session.admitted_capture = None;
                     session
                         .delivered(&destination, FrameDelivery::Sent(id))
                         .await?;
@@ -433,6 +448,28 @@ impl Live {
                     if session.epoch.is_none() {
                         session.awaiting_turn = true;
                     }
+                }
+                if session
+                    .deferred_tools
+                    .front()
+                    .is_some_and(|tool| tool.requires_observation)
+                    && !session.encoding.is_empty()
+                {
+                    // Let the fresh image encoder complete. The outer select
+                    // continues servicing cancellation and incoming audio.
+                    break;
+                }
+                if let Some(tool) = session.deferred_tools.pop_front() {
+                    session
+                        .send_input(
+                            &ctx,
+                            &mut connection,
+                            BrainInput::ToolResult {
+                                command_id: tool.command_id,
+                                result: tool.result,
+                            },
+                        )
+                        .await?;
                 }
                 break;
             }
@@ -692,10 +729,11 @@ struct Session {
     awaiting_turn: bool,
     done_while_pending: bool,
     latest: Option<(crate::desktop::Observation, u64)>,
-    deferred_tools: VecDeque<(String, ResultMsg)>,
+    admitted_capture: Option<Instant>,
+    deferred_tools: VecDeque<DeferredTool>,
     scene: tools::Scene,
     seq: u64,
-    pending: HashMap<String, (String, TurnAuthority)>,
+    pending: HashMap<String, PendingTool>,
     seen_calls: VecDeque<String>,
     motor: MotorMode,
     turns_ended: u64,
@@ -712,6 +750,18 @@ struct Session {
     prefixes: Prefixes,
     folded: SessionMemory,
     staged: StagedTurn,
+}
+
+struct DeferredTool {
+    command_id: String,
+    result: ResultMsg,
+    requires_observation: bool,
+}
+
+struct PendingTool {
+    name: String,
+    authority: TurnAuthority,
+    called_at: Instant,
 }
 
 impl Session {
@@ -782,10 +832,12 @@ impl Session {
         self.granted = false;
     }
 
-    fn admit_latest(&mut self, edge: u32) {
+    fn admit_latest(&mut self, edge: u32, force: bool) {
         if let Some((observation, revision)) = self.latest.take() {
+            self.admitted_capture = Some(observation.captured_at);
             let decision = self.gate.observe(&observation);
-            let skip = !decision.send_frame
+            let skip = !force
+                && !decision.send_frame
                 && decision.reason == FrameReason::Unchanged
                 && self.gate.last_sent_observation_id().is_some()
                 && self.scene.revision == revision;
@@ -806,6 +858,22 @@ impl Session {
                 .boxed(),
             );
         }
+    }
+
+    fn defer_tool_result(&mut self, command_id: String, result: ResultMsg) {
+        let requires_observation = self.pending.get(&command_id).is_some_and(|pending| {
+            self.latest
+                .as_ref()
+                .is_some_and(|(observation, _)| observation.captured_at >= pending.called_at)
+                || self
+                    .admitted_capture
+                    .is_some_and(|captured_at| captured_at >= pending.called_at)
+        });
+        self.deferred_tools.push_back(DeferredTool {
+            command_id,
+            result,
+            requires_observation,
+        });
     }
 
     async fn drain_and_admit(
@@ -845,13 +913,14 @@ impl Session {
                         self.latest = Some((observation, scene_revision));
                     }
                     Some(Some(BrainInput::ToolResult { command_id, result })) => {
-                        self.deferred_tools.push_back((command_id, result));
+                        self.defer_tool_result(command_id, result);
                     }
                     Some(Some(other)) => self.send_input(ctx, connection, other).await?,
                 }
             }
             if drained {
-                self.admit_latest(connection.vision_max_edge);
+                let force = self.latest_is_post_tool();
+                self.admit_latest(connection.vision_max_edge, force);
                 return Ok(());
             }
             tokio::task::consume_budget().await;
@@ -898,12 +967,13 @@ impl Session {
                         )
                         .await?;
                     } else {
-                        self.admit_latest(connection.vision_max_edge);
+                        let force = self.latest_is_post_tool();
+                        self.admit_latest(connection.vision_max_edge, force);
                     }
                 }
             }
             Some(BrainInput::ToolResult { command_id, result }) => {
-                self.deferred_tools.push_back((command_id, result));
+                self.defer_tool_result(command_id, result);
             }
             Some(other) => self.send_input(ctx, connection, other).await?,
             None => {
@@ -912,6 +982,14 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    fn latest_is_post_tool(&self) -> bool {
+        self.latest.as_ref().is_some_and(|(observation, _)| {
+            self.pending
+                .values()
+                .any(|pending| observation.captured_at >= pending.called_at)
+        })
     }
 
     fn stage_transcripts(&mut self) {
@@ -999,9 +1077,10 @@ impl Session {
                 ref result,
             } => {
                 // Withdrawal can cross an already queued local result.
-                let Some((name, _)) = self.pending.remove(command_id) else {
+                let Some(pending) = self.pending.remove(command_id) else {
                     return Ok(());
                 };
+                let name = pending.name;
                 self.stage_transcripts();
                 self.staged.stage(&item);
                 connection
@@ -1251,18 +1330,18 @@ impl Session {
                     if let Destination::Brain(events) = destination {
                         for id in ids {
                             let queued = self.deferred_tools.len();
-                            self.deferred_tools.retain(|(cid, _)| cid != &id);
+                            self.deferred_tools.retain(|tool| tool.command_id != id);
                             let pending = self.pending.remove(&id);
                             if pending.is_some() || self.deferred_tools.len() != queued {
                                 self.turn_withdrawn = true;
                                 self.staged.abort();
                             }
-                            if let Some((_, authority)) = pending {
-                                invalidated |= authority.turn_id == self.turns_ended + 1;
+                            if let Some(pending) = pending {
+                                invalidated |= pending.authority.turn_id == self.turns_ended + 1;
                                 events
                                     .emit(BrainEvent::ToolWithdrawn {
                                         command_id: id,
-                                        turn_id: authority.turn_id,
+                                        turn_id: pending.authority.turn_id,
                                     })
                                     .await?;
                             }
@@ -1340,6 +1419,7 @@ impl Session {
     fn invalidate(&mut self) {
         self.encoding.clear();
         self.latest = None;
+        self.admitted_capture = None;
         self.scene = tools::Scene::default();
         self.gate = FrameGate::default();
     }
@@ -1435,7 +1515,14 @@ impl Session {
                 turn_id: self.turns_ended + 1,
                 ..TurnAuthority::first(ctx)
             };
-            self.pending.insert(id.clone(), (name, authority));
+            self.pending.insert(
+                id.clone(),
+                PendingTool {
+                    name,
+                    authority,
+                    called_at: Instant::now(),
+                },
+            );
             if self.audio_policy != AudioPolicy::Continuous {
                 Self::remember_id(&mut self.seen_calls, id.clone());
             }

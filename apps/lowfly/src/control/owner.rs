@@ -1199,7 +1199,8 @@ impl Owner {
         self.require_monitor().err()
     }
 
-    async fn submit(&mut self, envelope: Envelope, update: Update, reply: Destination) {
+    async fn submit(&mut self, envelope: Envelope, update: Update, mut reply: Destination) {
+        reply.source_observation_id = envelope.observation_id;
         let from_brain = reply.caller.is_none() && !self.instant_turn && self.dialogue.is_some();
         if let Some(rejected) = self.reject(&envelope, &update, from_brain) {
             self.respond(reply, rejected);
