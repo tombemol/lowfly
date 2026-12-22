@@ -380,7 +380,7 @@ impl Driver for Win32Desktop {
                 editable: focused_editable(hwnd),
                 id: format!("{hwnd:p}"),
                 title: String::from_utf16_lossy(&title[..length as usize]),
-                app: window_class(hwnd),
+                app: focus::window_process_name(hwnd).or_else(|| window_class(hwnd)),
                 bounds: (GetWindowRect(hwnd, &mut bounds) != 0).then(|| rect(bounds)),
                 process_id: {
                     let (pid, _) = probe::owner_of(probe::hwnd_from_raw(hwnd as isize));
@@ -455,6 +455,20 @@ impl Driver for Win32Desktop {
 
     async fn focus_window_by_id(&self, id: &str) -> Result<bool, DesktopError> {
         focus::focus_window_by_id(id).await
+    }
+
+    async fn close_window_by_id(&self, id: &str) -> Result<bool, DesktopError> {
+        focus::close_window_by_id(id).await
+    }
+
+    async fn list_browser_tabs(
+        &self,
+        window_id: &str,
+    ) -> Result<Option<Vec<BrowserTabInfo>>, DesktopError> {
+        let Some(raw) = focus::parse_hwnd_id(window_id) else {
+            return Ok(None);
+        };
+        uia::list_browser_tabs(raw).await
     }
 }
 

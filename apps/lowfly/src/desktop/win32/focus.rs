@@ -9,12 +9,12 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, LPARAM},
+    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT},
     Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
     UI::WindowsAndMessaging::{
-        EnumWindows, GetForegroundWindow, GetPropW, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
-        SetForegroundWindow, ShowWindowAsync,
+        BringWindowToTop, EnumWindows, GetForegroundWindow, GetPropW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, PostMessageW, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WM_CLOSE,
     },
 };
 
@@ -46,7 +46,7 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
     hr == 0 && cloaked != 0
 }
 
-fn window_process_name(hwnd: HWND) -> Option<String> {
+pub(super) fn window_process_name(hwnd: HWND) -> Option<String> {
     let mut pid: u32 = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
@@ -78,6 +78,13 @@ fn enumerate_visible_windows() -> Result<Vec<FocusCandidate>, DesktopError> {
                 return 1;
             }
             if !GetPropW(hwnd, PILL_PROPERTY).is_null() {
+                return 1;
+            }
+            let mut bounds = RECT::default();
+            if GetWindowRect(hwnd, &mut bounds) == 0
+                || bounds.right <= bounds.left
+                || bounds.bottom <= bounds.top
+            {
                 return 1;
             }
             let len = GetWindowTextLengthW(hwnd);
@@ -114,7 +121,7 @@ fn enumerate_visible_windows() -> Result<Vec<FocusCandidate>, DesktopError> {
     Ok(out)
 }
 
-fn parse_hwnd_id(id: &str) -> Option<usize> {
+pub(super) fn parse_hwnd_id(id: &str) -> Option<usize> {
     let trimmed = id.trim();
     let value = if let Some(hex) = trimmed
         .strip_prefix("0x")
@@ -153,6 +160,18 @@ fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, D
     unsafe {
         SetForegroundWindow(hwnd);
     }
+    if unsafe { GetForegroundWindow() } != hwnd {
+        let foreground = unsafe { GetForegroundWindow() };
+        let foreground_thread =
+            unsafe { GetWindowThreadProcessId(foreground, std::ptr::null_mut()) };
+        let current_thread = unsafe { GetCurrentThreadId() };
+        let attached = ThreadInputAttachment::attach(foreground_thread, current_thread);
+        unsafe {
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+        drop(attached);
+    }
     // SetForegroundWindow can settle asynchronously (and occasionally reports
     // a refusal for a window that still comes to the front), so wait briefly
     // for the foreground handle to reflect the target before deciding.
@@ -164,6 +183,35 @@ fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, D
         std::thread::sleep(FOREGROUND_SETTLE_POLL);
     }
     Ok(unsafe { GetForegroundWindow() } == hwnd)
+}
+
+struct ThreadInputAttachment {
+    foreground_thread: u32,
+    current_thread: u32,
+}
+
+impl ThreadInputAttachment {
+    fn attach(foreground_thread: u32, current_thread: u32) -> Option<Self> {
+        if foreground_thread == 0
+            || current_thread == 0
+            || foreground_thread == current_thread
+            || unsafe { AttachThreadInput(foreground_thread, current_thread, 1) } == 0
+        {
+            return None;
+        }
+        Some(Self {
+            foreground_thread,
+            current_thread,
+        })
+    }
+}
+
+impl Drop for ThreadInputAttachment {
+    fn drop(&mut self) {
+        unsafe {
+            AttachThreadInput(self.foreground_thread, self.current_thread, 0);
+        }
+    }
 }
 
 pub(super) async fn list_windows() -> Result<Option<Vec<FocusCandidate>>, DesktopError> {
@@ -197,8 +245,49 @@ pub(super) async fn focus_window_by_id(id: &str) -> Result<bool, DesktopError> {
         .map_err(|error| DesktopError::Backend(error.to_string()))?
 }
 
+fn close_hwnd(raw: usize, id: &str) -> Result<bool, DesktopError> {
+    let hwnd = raw as HWND;
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return Err(DesktopError::Backend(format!(
+                "close_window failed: window {id} does not exist"
+            )));
+        }
+        if !GetPropW(hwnd, PILL_PROPERTY).is_null() {
+            return Err(DesktopError::InvalidInput(format!(
+                "refusing to close LowFly HUD window {id}"
+            )));
+        }
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 } || is_window_cloaked(hwnd) {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub(super) async fn close_window_by_id(id: &str) -> Result<bool, DesktopError> {
+    let raw = parse_hwnd_id(id)
+        .ok_or_else(|| DesktopError::InvalidInput(format!("Invalid Windows window ID: {id}")))?;
+    let id_owned = id.to_owned();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = tx.send(close_hwnd(raw, &id_owned));
+    });
+    rx.await
+        .map_err(|error| DesktopError::Backend(error.to_string()))?
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
     fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> HANDLE;
     fn QueryFullProcessImageNameW(
         process: HANDLE,
@@ -206,6 +295,11 @@ unsafe extern "system" {
         exe_name: *mut u16,
         size: *mut u32,
     ) -> i32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
 }
 
 #[cfg(test)]
@@ -219,6 +313,52 @@ mod tests {
         assert_eq!(parse_hwnd_id("42"), Some(42));
         assert_eq!(parse_hwnd_id("0x0"), None);
         assert_eq!(parse_hwnd_id("not-a-handle"), None);
+    }
+
+    #[test]
+    fn close_window_rejects_invalid_handles_and_lowfly_hud_windows() {
+        assert!(matches!(
+            close_hwnd(usize::MAX, "invalid"),
+            Err(DesktopError::Backend(message)) if message.contains("does not exist")
+        ));
+
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SetPropW, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        use windows_sys::core::w;
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("LowFlyClosePillTest"),
+                WS_POPUP | WS_VISIBLE,
+                -32_000,
+                -32_000,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null(), "could not create test window");
+        let id = format!("{hwnd:p}");
+        assert_ne!(
+            unsafe { SetPropW(hwnd, PILL_PROPERTY, 1usize as HANDLE) },
+            0,
+            "could not mark test window as LowFly HUD"
+        );
+        assert!(matches!(
+            close_hwnd(hwnd as usize, &id),
+            Err(DesktopError::InvalidInput(message)) if message.contains("LowFly HUD")
+        ));
+        assert_ne!(unsafe { IsWindow(hwnd) }, 0, "HUD test window was closed");
+        unsafe {
+            DestroyWindow(hwnd);
+        }
     }
 
     #[test]

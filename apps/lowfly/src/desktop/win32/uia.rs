@@ -22,16 +22,18 @@ use windows::{
         UI::{
             Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-                TreeScope, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
-                UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
-                UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId,
-                UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_HelpTextPropertyId,
-                UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_IsEnabledPropertyId,
-                UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
-                UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
-                UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId,
-                UIA_ScrollBarControlTypeId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
-                UIA_TextControlTypeId, UIA_ThumbControlTypeId, UIA_WindowIsModalPropertyId,
+                IUIAutomationSelectionItemPattern, TreeScope, TreeScope_Children,
+                TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+                UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+                UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+                UIA_EditControlTypeId, UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId,
+                UIA_ImageControlTypeId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+                UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
+                UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
+                UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
+                UIA_SelectionItemPatternId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
+                UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_ThumbControlTypeId,
+                UIA_WindowIsModalPropertyId,
             },
             WindowsAndMessaging::{
                 EnumChildWindows, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
@@ -44,7 +46,7 @@ use windows::{
 
 use super::{PhysicalPixels, probe};
 use crate::desktop::{
-    DesktopError, Rect, RedactedRegion, RedactionReason, UiElement, capture_plan,
+    BrowserTabInfo, DesktopError, Rect, RedactedRegion, RedactionReason, UiElement, capture_plan,
     uia_plan::{self, PasswordPlan},
 };
 
@@ -54,7 +56,10 @@ const MAX_ELEMENTS: usize = 400;
 const MAX_DEPTH: usize = 16;
 const INSPECTION_TIMEOUT: Duration = Duration::from_secs(12);
 const TREE_TIME_BUDGET: Duration = Duration::from_millis(900);
+const BROWSER_TABS_TIME_BUDGET: Duration = Duration::from_millis(250);
+const MAX_BROWSER_TABS: usize = 24;
 static INSPECTION_BUSY: AtomicBool = AtomicBool::new(false);
+static BROWSER_TABS_BUSY: AtomicBool = AtomicBool::new(false);
 const PASSWORD_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_BoundingRectanglePropertyId,
     UIA_ProcessIdPropertyId,
@@ -78,6 +83,8 @@ const TEXT_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_ClassNamePropertyId,
     UIA_HelpTextPropertyId,
 ];
+const BROWSER_TAB_PROPERTIES: &[UIA_PROPERTY_ID] =
+    &[UIA_IsPasswordPropertyId, UIA_IsOffscreenPropertyId];
 
 struct Apartment;
 
@@ -117,7 +124,7 @@ pub(super) fn inspect(
     include_tree: bool,
     target: Option<(u32, u64)>,
 ) -> Result<(Vec<UiElement>, Vec<RedactedRegion>), DesktopError> {
-    let lease = InspectionLease::acquire(&INSPECTION_BUSY)?;
+    let lease = acquire_capture_inspection()?;
     let (send, receive) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("lowfly-uia-mta".into())
@@ -128,6 +135,19 @@ pub(super) fn inspect(
         })
         .map_err(|error| DesktopError::Unavailable(format!("UIA worker: {error}")))?;
     receive_inspection(receive, INSPECTION_TIMEOUT)
+}
+
+fn acquire_capture_inspection() -> Result<InspectionLease, DesktopError> {
+    let deadline = Instant::now() + INSPECTION_TIMEOUT;
+    loop {
+        match InspectionLease::acquire(&INSPECTION_BUSY) {
+            Ok(lease) => return Ok(lease),
+            Err(_) if BROWSER_TABS_BUSY.load(Ordering::Acquire) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn receive_inspection<T>(
@@ -142,6 +162,120 @@ fn receive_inspection<T>(
             DesktopError::Unavailable("UI Automation worker stopped".into())
         }
     })?
+}
+
+/// Query tab labels on a short-lived MTA worker. UIA calls can block inside an
+/// application provider, so callers get `None` on contention or timeout while
+/// the worker retains its inspection lease until its COM work actually ends.
+pub(super) async fn list_browser_tabs(
+    raw_hwnd: usize,
+) -> Result<Option<Vec<BrowserTabInfo>>, DesktopError> {
+    if BROWSER_TABS_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let lease = match InspectionLease::acquire(&INSPECTION_BUSY) {
+        Ok(lease) => lease,
+        Err(_) => {
+            BROWSER_TABS_BUSY.store(false, Ordering::Release);
+            return Ok(None);
+        }
+    };
+    let lease = BrowserTabsLease(Some(lease));
+    let (send, receive) = tokio::sync::oneshot::channel();
+    if thread::Builder::new()
+        .name("lowfly-uia-tabs-mta".into())
+        .spawn(move || {
+            let result = browser_tabs_on_worker(raw_hwnd);
+            drop(lease);
+            let _ = send.send(result);
+        })
+        .is_err()
+    {
+        return Ok(None);
+    }
+
+    match tokio::time::timeout(BROWSER_TABS_TIME_BUDGET, receive).await {
+        Ok(Ok(Ok(tabs))) => Ok(Some(tabs)),
+        _ => Ok(None),
+    }
+}
+
+struct BrowserTabsLease(Option<InspectionLease>);
+
+impl Drop for BrowserTabsLease {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        BROWSER_TABS_BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn browser_tabs_on_worker(raw_hwnd: usize) -> Result<Vec<BrowserTabInfo>, DesktopError> {
+    let _apartment = Apartment::enter()?;
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(
+            |error| DesktopError::Unavailable(format!("UI Automation initialization: {error}")),
+        )?;
+    let root = unsafe { automation.ElementFromHandle(HWND(raw_hwnd as *mut _)) }
+        .map_err(|error| DesktopError::Unavailable(format!("UI Automation window: {error}")))?;
+    let tab_type = VARIANT::from(UIA_TabItemControlTypeId.0);
+    let condition =
+        unsafe { automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &tab_type) }
+            .map_err(|error| {
+                DesktopError::Unavailable(format!("UI Automation tab condition: {error}"))
+            })?;
+    let cache = cache_request(&automation, BROWSER_TAB_PROPERTIES)?;
+    let items =
+        unsafe { root.FindAllBuildCache(TreeScope(TreeScope_Subtree.0), &condition, &cache) }
+            .map_err(|error| {
+                DesktopError::Unavailable(format!("UI Automation browser tabs: {error}"))
+            })?;
+    let length = unsafe { items.Length() }
+        .map_err(|error| DesktopError::Unavailable(format!("UI Automation tab count: {error}")))?;
+    let count = usize::try_from(length)
+        .unwrap_or_default()
+        .min(MAX_BROWSER_TABS);
+    let mut tabs = Vec::with_capacity(count);
+    for ordinal in 0..count {
+        let Ok(ordinal_i32) = i32::try_from(ordinal) else {
+            break;
+        };
+        let Ok(item) = (unsafe { items.GetElement(ordinal_i32) }) else {
+            continue;
+        };
+        // Fail closed when the provider cannot confirm the control is not a
+        // password field. Never query a tab label before this check succeeds.
+        if !matches!(unsafe { item.CachedIsPassword() }, Ok(is_password) if !is_password.as_bool())
+        {
+            continue;
+        }
+        if !matches!(unsafe { item.CachedIsOffscreen() }, Ok(is_offscreen) if !is_offscreen.as_bool())
+        {
+            continue;
+        }
+        let Ok(title) = (unsafe { item.CurrentName() }) else {
+            continue;
+        };
+        let title = title.to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let selected = unsafe {
+            item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            )
+        }
+        .and_then(|pattern| unsafe { pattern.CurrentIsSelected() })
+        .is_ok_and(|selected| selected.as_bool());
+        tabs.push(BrowserTabInfo {
+            index: ordinal as usize + 1,
+            title,
+            selected,
+        });
+    }
+    Ok(tabs)
 }
 
 fn inspect_on_worker(
@@ -196,25 +330,24 @@ fn inspect_on_worker(
                 "visible window ownership changed during UI inspection".into(),
             ));
         }
-        let root = match unsafe {
-            automation.ElementFromHandleBuildCache(window.root, &password_cache)
-        } {
-            Ok(root) => root,
-            Err(error) if error.code().0 == E_ACCESSDENIED => {
-                return Err(DesktopError::Unavailable(
-                    "an elevated visible window blocks UI Automation inspection".into(),
-                ));
-            }
-            Err(_) => {
-                regions.push(redaction(
-                    window.bounds,
-                    RedactionReason::UiaPassword,
-                    Some(window.process_id),
-                    None,
-                ));
-                continue;
-            }
-        };
+        let root =
+            match unsafe { automation.ElementFromHandleBuildCache(window.root, &password_cache) } {
+                Ok(root) => root,
+                Err(error) if error.code().0 == E_ACCESSDENIED => {
+                    return Err(DesktopError::Unavailable(
+                        "an elevated visible window blocks UI Automation inspection".into(),
+                    ));
+                }
+                Err(_) => {
+                    regions.push(redaction(
+                        window.bounds,
+                        RedactionReason::UiaPassword,
+                        Some(window.process_id),
+                        None,
+                    ));
+                    continue;
+                }
+            };
 
         match find_password_regions(
             &password_condition,
@@ -250,23 +383,24 @@ fn inspect_on_worker(
                 .expect("tree cache initialized when include_tree is set");
             let mut count = 0usize;
             let tree_deadline = Instant::now() + TREE_TIME_BUDGET;
-            let tree_root = match unsafe { automation.ElementFromHandleBuildCache(window.root, tree_cache) } {
-                Ok(tree_root) => Some(tree_root),
-                Err(error) if error.code().0 == E_ACCESSDENIED => {
-                    return Err(DesktopError::Unavailable(
-                        "an elevated visible window blocks UI Automation inspection".into(),
-                    ));
-                }
-                Err(_) => {
-                    regions.push(redaction(
-                        window.bounds,
-                        RedactionReason::UiaPassword,
-                        Some(window.process_id),
-                        None,
-                    ));
-                    None
-                }
-            };
+            let tree_root =
+                match unsafe { automation.ElementFromHandleBuildCache(window.root, tree_cache) } {
+                    Ok(tree_root) => Some(tree_root),
+                    Err(error) if error.code().0 == E_ACCESSDENIED => {
+                        return Err(DesktopError::Unavailable(
+                            "an elevated visible window blocks UI Automation inspection".into(),
+                        ));
+                    }
+                    Err(_) => {
+                        regions.push(redaction(
+                            window.bounds,
+                            RedactionReason::UiaPassword,
+                            Some(window.process_id),
+                            None,
+                        ));
+                        None
+                    }
+                };
             if let Some(tree_root) = tree_root {
                 match scan_element(
                     &control_condition,
@@ -442,27 +576,30 @@ fn scan_element(
     let mut output = if include_tree {
         // Query textual properties only after confirming this is not a password.
         // In particular, ValueValuePropertyId is never requested or cached.
-        let (name, automation_id, class_name, help_text) = if password || offscreen || bounds.is_none() {
-            (None, None, None, None)
-        } else if let Some(text_cache) = text_cache {
-            if let Some(updated) = optional_property(unsafe { element.BuildUpdatedCache(text_cache) })? {
-                (
-                    bstr(optional_property(unsafe { updated.CachedName() })?),
-                    bstr(optional_property(unsafe { updated.CachedAutomationId() })?),
-                    bstr(optional_property(unsafe { updated.CachedClassName() })?),
-                    bstr(optional_property(unsafe { updated.CachedHelpText() })?),
-                )
-            } else {
+        let (name, automation_id, class_name, help_text) =
+            if password || offscreen || bounds.is_none() {
                 (None, None, None, None)
-            }
-        } else {
-            (
-                bstr(optional_property(unsafe { element.CurrentName() })?),
-                bstr(optional_property(unsafe { element.CurrentAutomationId() })?),
-                bstr(optional_property(unsafe { element.CurrentClassName() })?),
-                bstr(optional_property(unsafe { element.CurrentHelpText() })?),
-            )
-        };
+            } else if let Some(text_cache) = text_cache {
+                if let Some(updated) =
+                    optional_property(unsafe { element.BuildUpdatedCache(text_cache) })?
+                {
+                    (
+                        bstr(optional_property(unsafe { updated.CachedName() })?),
+                        bstr(optional_property(unsafe { updated.CachedAutomationId() })?),
+                        bstr(optional_property(unsafe { updated.CachedClassName() })?),
+                        bstr(optional_property(unsafe { updated.CachedHelpText() })?),
+                    )
+                } else {
+                    (None, None, None, None)
+                }
+            } else {
+                (
+                    bstr(optional_property(unsafe { element.CurrentName() })?),
+                    bstr(optional_property(unsafe { element.CurrentAutomationId() })?),
+                    bstr(optional_property(unsafe { element.CurrentClassName() })?),
+                    bstr(optional_property(unsafe { element.CurrentHelpText() })?),
+                )
+            };
         Some(UiElement {
             name,
             automation_id,
@@ -700,6 +837,7 @@ mod tests {
         ] {
             assert!(!CACHED_PROPERTIES.contains(&property));
         }
+        assert!(!BROWSER_TAB_PROPERTIES.contains(&UIA_ValueValuePropertyId));
     }
 
     #[test]

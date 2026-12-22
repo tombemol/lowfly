@@ -96,6 +96,18 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
         async { Ok(false) }
     }
+    fn close_window_by_id(
+        &self,
+        _id: &str,
+    ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
+        async { Ok(false) }
+    }
+    fn list_browser_tabs(
+        &self,
+        _window_id: &str,
+    ) -> impl Future<Output = Result<Option<Vec<BrowserTabInfo>>, DesktopError>> + Send {
+        async { Ok(None) }
+    }
     fn record(&self, _primitive: Primitive) {}
 }
 
@@ -699,6 +711,19 @@ impl<D: Driver> DesktopBackend for D {
     fn focus_window_by_id(&self, id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
         let id = id.to_owned();
         Box::pin(async move { Driver::focus_window_by_id(self, &id).await })
+    }
+
+    fn close_window_by_id(&self, id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        let id = id.to_owned();
+        Box::pin(async move { Driver::close_window_by_id(self, &id).await })
+    }
+
+    fn list_browser_tabs(
+        &self,
+        window_id: &str,
+    ) -> BoxFuture<'_, Result<Option<Vec<BrowserTabInfo>>, DesktopError>> {
+        let window_id = window_id.to_owned();
+        Box::pin(async move { Driver::list_browser_tabs(self, &window_id).await })
     }
 }
 

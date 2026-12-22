@@ -172,6 +172,29 @@ pub trait DesktopBackend: Send + Sync {
     fn focus_window_by_id(&self, _id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
         Box::pin(async { Ok(false) })
     }
+    /// Close a previously identified window without activating it first.
+    /// Returns `Ok(false)` when the backend cannot close windows by ID or the
+    /// target remains open after the close request.
+    fn close_window_by_id(&self, _id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        Box::pin(async { Ok(false) })
+    }
+    /// Read the visible browser tabs for a previously identified window.
+    /// Returns `Ok(None)` when the backend or its UI inspection path is
+    /// unavailable.
+    fn list_browser_tabs(
+        &self,
+        _window_id: &str,
+    ) -> BoxFuture<'_, Result<Option<Vec<BrowserTabInfo>>, DesktopError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserTabInfo {
+    /// One-based position, matching browser shortcuts Ctrl+1 through Ctrl+8.
+    pub index: usize,
+    pub title: String,
+    pub selected: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
