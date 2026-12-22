@@ -99,6 +99,7 @@ async fn deepseek_fast_and_reasoning_tool_round_trip() {
                             queued: Duration::ZERO,
                             grounding: None,
                             execution: started_at.elapsed(),
+                            active_window: None,
                         },
                     };
                     tx.send(BrainInput::ToolResult {

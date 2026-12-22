@@ -17,7 +17,8 @@ use crate::{
     config::ProviderCacheConfig,
     control::{Evidence, ResultMsg},
     models::{
-        Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, ProfileConfig, Verdict,
+        Brain, BrainEvent, BrainInput, Ctx, ExecutionMode, Input, ModelError, Output,
+        ProfileConfig, Verdict,
         brain::{
             MotorMode, Usage, UsageMeter, Vision, anthropic,
             chat::Call,
@@ -622,7 +623,18 @@ impl<C: Codec> Brain for Client<C> {
                     history.epoch.offer(&o, revision, &mut scene);
                     let vision = &client.config.vision;
                     let som = crate::models::som_elements(&o);
+                    let mut context_sections = Vec::new();
+                    if ctx.execution_mode != ExecutionMode::Guide
+                        && let Some(window_line) =
+                            crate::models::brain::live_context::format_active_window_line(&o)
+                    {
+                        context_sections.push(window_line);
+                    }
                     let ui_list = crate::som::format_compact_ui_list(&som, 6000);
+                    if !ui_list.is_empty() {
+                        context_sections.push(ui_list);
+                    }
+                    let ui_context_text = context_sections.join("\n");
                     let image = if o.ui_elements.is_empty() {
                         Arc::clone(&o.frame)
                     } else {
@@ -630,8 +642,8 @@ impl<C: Codec> Brain for Client<C> {
                     };
                     let encoded = media::jpeg_sized(image, vision.vision_max_edge).await?;
                     sent_size = Some((encoded.width, encoded.height));
-                    if !ui_list.is_empty() {
-                        client.codec.attach_ui_list(&mut turn, &ui_list)?;
+                    if !ui_context_text.is_empty() {
+                        client.codec.attach_ui_list(&mut turn, &ui_context_text)?;
                     }
                     client
                         .codec

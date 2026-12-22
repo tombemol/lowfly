@@ -14,15 +14,70 @@ const MAX_CONTROLS: usize = 50;
 const MAX_TEXT_CHARS: usize = 60;
 
 /// Desktop details to include as compact, observational context.
-pub(in crate::models) struct LiveDesktopContext<'a> {
-    pub(in crate::models) active_window: Option<&'a WindowInfo>,
-    pub(in crate::models) windows: &'a [FocusCandidate],
-    pub(in crate::models) tabs: &'a [(usize, String, bool)],
-    pub(in crate::models) ui_elements: &'a [SomElement],
+pub(crate) struct LiveDesktopContext<'a> {
+    pub(crate) active_window: Option<&'a WindowInfo>,
+    pub(crate) windows: &'a [FocusCandidate],
+    pub(crate) tabs: &'a [(usize, String, bool)],
+    pub(crate) ui_elements: &'a [SomElement],
+}
+
+/// Render a single compact line describing the foreground window for prompt/context headers.
+pub(crate) fn format_active_window_line(
+    observation: &crate::desktop::Observation,
+) -> Option<String> {
+    let window = observation.active_window.as_ref()?;
+    let compact = |value: &str, max_chars: usize| {
+        let mut chars = value.chars().map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        });
+        let mut text: String = chars.by_ref().take(max_chars).collect();
+        if chars.next().is_some() {
+            text.push('…');
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            "unknown".to_owned()
+        } else {
+            text.to_owned()
+        }
+    };
+    let app = compact(window.app.as_deref().unwrap_or("unknown"), 48);
+    let title = compact(&window.title, 120);
+    let id = compact(&window.id, 48);
+    Some(format!(
+        "Desktop context (reference only): active foreground window app={app:?}, title={title:?}, id/HWND={id:?}."
+    ))
+}
+
+/// Render a one-line foreground window observation for Live context messages.
+pub(crate) fn format_observation_context(
+    observation: &crate::desktop::Observation,
+    extra_hash: &mut Option<u64>,
+) -> Option<String> {
+    let elements = crate::models::som_elements(observation);
+    let live_summary = format_context(&LiveDesktopContext {
+        active_window: observation.active_window.as_ref(),
+        windows: &[],
+        tabs: &[],
+        ui_elements: &elements,
+    });
+    let header = format_active_window_line(observation)?;
+    Some(
+        match live_summary
+            .filter(|extra| !elements.is_empty() && should_emit_context(extra_hash, extra))
+        {
+            Some(extra) => format!("{header}\n{extra}"),
+            None => header,
+        },
+    )
 }
 
 /// Render a short context block, or `None` when there is no desktop state.
-pub(in crate::models) fn format_context(ctx: &LiveDesktopContext<'_>) -> Option<String> {
+pub(crate) fn format_context(ctx: &LiveDesktopContext<'_>) -> Option<String> {
     let has_controls = ctx
         .ui_elements
         .iter()
@@ -56,17 +111,7 @@ pub(in crate::models) fn format_context(ctx: &LiveDesktopContext<'_>) -> Option<
         ));
     }
 
-    if !ctx.tabs.is_empty() {
-        let tabs = ctx
-            .tabs
-            .iter()
-            .take(MAX_TABS)
-            .map(|(index, title, selected)| {
-                let marker = if *selected { "*" } else { "" };
-                format!("[{index}]{marker} {}", quoted_text(title, MAX_TEXT_CHARS))
-            })
-            .collect::<Vec<_>>()
-            .join(" | ");
+    if let Some(tabs) = format_tabs(ctx.tabs) {
         lines.push(format!("Browser Tabs: {tabs}"));
     }
 
@@ -127,8 +172,25 @@ pub(in crate::models) fn format_context(ctx: &LiveDesktopContext<'_>) -> Option<
     Some(lines.join("\n"))
 }
 
+/// Format a compact, sanitized summary of visible browser tabs.
+pub(crate) fn format_tabs(tabs: &[(usize, String, bool)]) -> Option<String> {
+    if tabs.is_empty() {
+        return None;
+    }
+    Some(
+        tabs.iter()
+            .take(MAX_TABS)
+            .map(|(index, title, selected)| {
+                let marker = if *selected { "*" } else { "" };
+                format!("[{index}]{marker} {}", quoted_text(title, MAX_TEXT_CHARS))
+            })
+            .collect::<Vec<_>>()
+            .join(" | "),
+    )
+}
+
 /// Return whether `rendered` differs from the last emitted context.
-pub(in crate::models) fn should_emit_context(prev_hash: &mut Option<u64>, rendered: &str) -> bool {
+pub(crate) fn should_emit_context(prev_hash: &mut Option<u64>, rendered: &str) -> bool {
     let hash = xxh3_64(rendered.as_bytes());
     let changed = *prev_hash != Some(hash);
     *prev_hash = Some(hash);

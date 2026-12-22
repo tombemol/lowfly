@@ -441,6 +441,12 @@ impl Live {
                     if session.images >= IMAGE_BUDGET {
                         session.request_rotation(EpochRotationReason::ImageBudget);
                     }
+                    if ctx.execution_mode != ExecutionMode::Guide
+                        && !session.deferred_tools.is_empty()
+                        && let Some(context) = session.post_tool_context.take()
+                    {
+                        connection.dispatch(&ctx, Outbound::Text(&context)).await?;
+                    }
                     next_frame = Instant::now() + Duration::from_secs(1);
                     session.scene.observation_id = Some(id);
                     session.scene.revision = revision;
@@ -730,6 +736,10 @@ struct Session {
     done_while_pending: bool,
     latest: Option<(crate::desktop::Observation, u64)>,
     admitted_capture: Option<Instant>,
+    pending_audio_context: bool,
+    audio_context_sent: bool,
+    post_tool_context: Option<String>,
+    extra_context_hash: Option<u64>,
     deferred_tools: VecDeque<DeferredTool>,
     scene: tools::Scene,
     seq: u64,
@@ -832,9 +842,20 @@ impl Session {
         self.granted = false;
     }
 
+    fn uses_live_context_barrier(&self) -> bool {
+        self.audio_policy == AudioPolicy::Continuous
+    }
+
     fn admit_latest(&mut self, edge: u32, force: bool) {
         if let Some((observation, revision)) = self.latest.take() {
             self.admitted_capture = Some(observation.captured_at);
+            if force && self.uses_live_context_barrier() {
+                self.post_tool_context =
+                    crate::models::brain::live_context::format_observation_context(
+                        &observation,
+                        &mut self.extra_context_hash,
+                    );
+            }
             let decision = self.gate.observe(&observation);
             let skip = !force
                 && !decision.send_frame
@@ -861,14 +882,15 @@ impl Session {
     }
 
     fn defer_tool_result(&mut self, command_id: String, result: ResultMsg) {
-        let requires_observation = self.pending.get(&command_id).is_some_and(|pending| {
-            self.latest
-                .as_ref()
-                .is_some_and(|(observation, _)| observation.captured_at >= pending.called_at)
-                || self
-                    .admitted_capture
-                    .is_some_and(|captured_at| captured_at >= pending.called_at)
-        });
+        let requires_observation = self.uses_live_context_barrier()
+            && self.pending.get(&command_id).is_some_and(|pending| {
+                self.latest
+                    .as_ref()
+                    .is_some_and(|(observation, _)| observation.captured_at >= pending.called_at)
+                    || self
+                        .admitted_capture
+                        .is_some_and(|captured_at| captured_at >= pending.called_at)
+            });
         self.deferred_tools.push_back(DeferredTool {
             command_id,
             result,
@@ -889,6 +911,7 @@ impl Session {
         // FIFO order across audio and text while refreshing video and deferring
         // tool results until readable server cancellations have settled.
         let mut fresh = initial_fresh;
+        let mut pending_results = Vec::new();
         loop {
             let mut drained = false;
             for _ in 0..MAX_COALESCED_OBSERVATIONS {
@@ -910,15 +933,20 @@ impl Session {
                         scene_revision,
                     })) => {
                         fresh |= observation.captured_at >= next_frame;
+                        self.maybe_emit_audio_context(ctx, connection, &observation)
+                            .await?;
                         self.latest = Some((observation, scene_revision));
                     }
                     Some(Some(BrainInput::ToolResult { command_id, result })) => {
-                        self.defer_tool_result(command_id, result);
+                        pending_results.push((command_id, result));
                     }
                     Some(Some(other)) => self.send_input(ctx, connection, other).await?,
                 }
             }
             if drained {
+                for (command_id, result) in pending_results {
+                    self.defer_tool_result(command_id, result);
+                }
                 let force = self.latest_is_post_tool();
                 self.admit_latest(connection.vision_max_edge, force);
                 return Ok(());
@@ -946,6 +974,8 @@ impl Session {
             }) => {
                 let had_cached = self.latest.is_some();
                 let captured_at = observation.captured_at;
+                self.maybe_emit_audio_context(ctx, connection, &observation)
+                    .await?;
                 self.latest = Some((observation, scene_revision));
                 if !self.can_upload() {
                     self.scene.revision = scene_revision;
@@ -973,12 +1003,51 @@ impl Session {
                 }
             }
             Some(BrainInput::ToolResult { command_id, result }) => {
+                // Gemini Live sends fresh visual/window context right before toolResponse,
+                // while OpenAI/Qwen Realtime use frames.after_screen after function_call_output.
+                if self.uses_live_context_barrier() {
+                    while matches!(
+                        tokio::task::unconstrained(Pin::new(&mut *input).peek()).now_or_never(),
+                        Some(Some(BrainInput::Observation { .. }))
+                    ) {
+                        if let Some(Some(BrainInput::Observation {
+                            observation,
+                            scene_revision,
+                        })) = tokio::task::unconstrained(input.next()).now_or_never()
+                        {
+                            self.latest = Some((observation, scene_revision));
+                        }
+                    }
+                }
                 self.defer_tool_result(command_id, result);
             }
             Some(other) => self.send_input(ctx, connection, other).await?,
             None => {
                 self.latest = None;
                 *open = false;
+            }
+        }
+        Ok(())
+    }
+
+    async fn maybe_emit_audio_context(
+        &mut self,
+        ctx: &Ctx,
+        connection: &mut Connection,
+        observation: &crate::desktop::Observation,
+    ) -> Result<(), ModelError> {
+        if self.uses_live_context_barrier()
+            && self.pending_audio_context
+            && !self.audio_context_sent
+            && ctx.execution_mode != ExecutionMode::Guide
+        {
+            self.pending_audio_context = false;
+            self.audio_context_sent = true;
+            if let Some(context) = crate::models::brain::live_context::format_observation_context(
+                observation,
+                &mut self.extra_context_hash,
+            ) {
+                connection.dispatch(ctx, Outbound::Text(&context)).await?;
             }
         }
         Ok(())
@@ -1008,6 +1077,8 @@ impl Session {
     ) -> Result<(), ModelError> {
         self.done_while_pending = false;
         self.awaiting_turn = false;
+        self.pending_audio_context = false;
+        self.audio_context_sent = false;
         self.stage_transcripts();
         if std::mem::take(&mut self.turn_withdrawn) {
             // Transcripts and sibling results can arrive after withdrawal.
@@ -1064,6 +1135,9 @@ impl Session {
             BrainInput::Audio(pcm) => {
                 if pcm.is_empty() || !self.echo.microphone(&pcm) {
                     return Ok(());
+                }
+                if self.uses_live_context_barrier() && !self.audio_context_sent {
+                    self.pending_audio_context = true;
                 }
                 connection.dispatch(ctx, Outbound::Audio(pcm)).await?;
                 self.audio = true;
@@ -1420,12 +1494,17 @@ impl Session {
         self.encoding.clear();
         self.latest = None;
         self.admitted_capture = None;
+        self.pending_audio_context = false;
+        self.audio_context_sent = false;
+        self.post_tool_context = None;
         self.scene = tools::Scene::default();
         self.gate = FrameGate::default();
     }
 
     async fn interrupt(&mut self, events: &Events<BrainEvent>) -> Result<(), ModelError> {
         self.interrupted = true;
+        self.pending_audio_context = false;
+        self.audio_context_sent = false;
         self.turn_withdrawn = false;
         self.staged.abort();
         self.transcript.clear();

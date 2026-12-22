@@ -89,10 +89,12 @@ class MockState:
         self,
         actions: list[PlannedAction] | None = None,
         action_factory: Callable[[list[dict[str, Any]]], list[PlannedAction]] | None = None,
+        action_guard: Callable[[PlannedAction], str | None] | None = None,
     ) -> None:
         self.lock = threading.Lock()
         self.actions = deque(actions or [])
         self.action_factory = action_factory
+        self.action_guard = action_guard
         self.action_factory_used = False
         self.brain_requests: list[dict[str, Any]] = []
         self.served_actions: list[str] = []
@@ -117,6 +119,12 @@ class MockState:
                 self.action_factory_used = True
             if not self.actions or self.actions[0].function not in names:
                 return None
+            if self.action_guard is not None:
+                failure = self.action_guard(self.actions[0])
+                if failure is not None:
+                    self.errors.append(failure)
+                    self.actions.clear()
+                    return None
             action = self.actions.popleft()
             self.served_actions.append(action.operation)
             return action
@@ -746,8 +754,11 @@ class HarnessUnitTests(unittest.TestCase):
                 "name": "browser_tab",
                 "parameters": {
                     "type": "object",
-                    "properties": {"direction": {"type": "string", "enum": ["next", "previous"]}},
-                    "required": ["direction"],
+                    "properties": {
+                        "action": {"type": "string", "enum": ["next", "previous", "close", "new", "select"]},
+                        "window": {"type": "string"},
+                    },
+                    "required": ["action"],
                 },
             },
             {
@@ -764,7 +775,8 @@ class HarnessUnitTests(unittest.TestCase):
             [action.operation for action in actions],
             ["focus_window", "browser_tab", "close_test_tab", "close_window"],
         )
-        self.assertEqual(actions[1].arguments, {"direction": "next"})
+        self.assertEqual(actions[1].arguments, {"action": "next", "window": FixtureStub.token})
+        self.assertEqual(actions[2].arguments, {"action": "close", "window": FixtureStub.token})
         self.assertEqual(actions[3].arguments, {"target": FixtureStub.token})
 
 
@@ -1039,6 +1051,7 @@ class TestWindow:
     def _start_browser(self, executable: Path) -> None:
         self.profile_dir = self.html_dir.parent / "browser-profile"
         self.profile_dir.mkdir()
+        existing_pids = {pid for _, _, pid in _windows_with_title("")}
         command = [
             str(executable),
             f"--user-data-dir={self.profile_dir}",
@@ -1060,7 +1073,10 @@ class TestWindow:
         )
         if not _wait_until(lambda: bool(_windows_with_title(self.token)), timeout=20):
             raise RuntimeError(f"{self.browser} did not open the controlled local fixture")
-        self.browser_pids = {pid for _, _, pid in _windows_with_title(self.token)}
+        spawned_pids = {pid for _, _, pid in _windows_with_title(self.token)} - existing_pids
+        if self.process.pid not in existing_pids:
+            spawned_pids.add(self.process.pid)
+        self.browser_pids = spawned_pids
 
     def pump(self) -> None:
         if self.root is None or self.closed:
@@ -1098,7 +1114,8 @@ class TestWindow:
             self.closed = True
         window_pids = set(self.browser_pids)
         for hwnd, _title, pid in _windows_with_title(self.token):
-            window_pids.add(pid)
+            if pid in self.browser_pids:
+                window_pids.add(pid)
             if os.name == "nt":
                 import ctypes
                 from ctypes import wintypes
@@ -1147,6 +1164,7 @@ def _browser_action_arguments(
             "target",
             "title",
             "query",
+            "window",
             "window_title",
             "index",
             "tab_index",
@@ -1181,7 +1199,7 @@ def _browser_action_arguments(
             arguments[name] = selected
         elif name in {"direction", "action", "command", "operation"}:
             arguments[name] = choices[0]
-        elif name in {"target", "title", "query", "window_title"}:
+        elif name in {"target", "title", "query", "window", "window_title"}:
             arguments[name] = target_value
         elif name in {"index", "tab_index", "position"}:
             description = str(schema.get("description", "")).casefold()
@@ -1213,19 +1231,22 @@ def binary_actions(tools: list[dict[str, Any]], fixture: TestWindow, live_window
         _browser_action_arguments(
             browser_tool,
             ("next", "next_tab", "forward", "switch_next", "activate_next"),
-            fixture.tab_b,
+            fixture.token,
         )
         if browser_tool
         else None
     )
     if browser_tool is not None and browser_arguments is not None:
         actions.append(PlannedAction("browser_tab", "browser_tab", browser_arguments))
-    elif "key" in available:
-        actions.append(PlannedAction("browser_tab", "key", {"chord": ["Ctrl", "Tab"]}))
     else:
         return actions
-    if "key" in available:
-        actions.append(PlannedAction("close_test_tab", "key", {"chord": ["Ctrl", "W"]}))
+    close_tab_arguments = _browser_action_arguments(
+        browser_tool,
+        ("close", "close_tab"),
+        fixture.token,
+    )
+    if close_tab_arguments is not None:
+        actions.append(PlannedAction("close_test_tab", "browser_tab", close_tab_arguments))
     close_tool = available.get("close_window")
     close_arguments = (
         _browser_action_arguments(close_tool, ("close", "close_window"), fixture.token)
@@ -1234,8 +1255,6 @@ def binary_actions(tools: list[dict[str, Any]], fixture: TestWindow, live_window
     )
     if close_tool is not None and close_arguments is not None:
         actions.append(PlannedAction("close_window", "close_window", close_arguments))
-    elif "key" in available:
-        actions.append(PlannedAction("close_window", "key", {"chord": ["Ctrl", "W"]}))
     return actions
 
 
@@ -1255,7 +1274,16 @@ def run_binary(binary: Path, browser: str | None, dry_run: bool, live_window: bo
     if dry_run and live_window:
         raise ValueError("--dry-run and --live-window cannot be combined")
 
-    state = MockState(action_factory=lambda tools: binary_actions(tools, fixture, live_window))
+    def _guard_live_action(action: PlannedAction) -> str | None:
+        if live_window and action.operation in {"browser_tab", "close_test_tab", "close_window"}:
+            if not fixture.focused():
+                return f"fixture_not_focused_before_{action.operation}"
+        return None
+
+    state = MockState(
+        action_factory=lambda tools: binary_actions(tools, fixture, live_window),
+        action_guard=_guard_live_action,
+    )
     with tempfile.TemporaryDirectory(prefix="lowfly-opera-control-") as temp_name:
         temp_dir = Path(temp_name)
         isolated_home = temp_dir / "isolated-home"

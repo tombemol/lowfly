@@ -870,6 +870,10 @@ fn main() {
                         Err(error) => panic!("accept failed: {error}"),
                     }
                 };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
                 let mut bytes = [0_u8; 1024];
                 let count = stream.read(&mut bytes).unwrap();
                 assert!(

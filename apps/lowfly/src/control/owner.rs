@@ -1199,8 +1199,7 @@ impl Owner {
         self.require_monitor().err()
     }
 
-    async fn submit(&mut self, envelope: Envelope, update: Update, mut reply: Destination) {
-        reply.source_observation_id = envelope.observation_id;
+    async fn submit(&mut self, envelope: Envelope, update: Update, reply: Destination) {
         let from_brain = reply.caller.is_none() && !self.instant_turn && self.dialogue.is_some();
         if let Some(rejected) = self.reject(&envelope, &update, from_brain) {
             self.respond(reply, rejected);
@@ -1398,13 +1397,14 @@ impl Owner {
                 ActionFeedback::attach(&mut work, cues.clone());
                 let acts = gate::acts_on_desktop(&update);
                 let is_move = matches!(update, Update::Ready(Action::Move { .. }));
+                let is_key = matches!(update, Update::Ready(Action::Key { .. }));
                 let waits = matches!(update, Update::Ready(Action::Wait(_)));
                 let mut before = if acts {
                     Some(work.before().await?)
                 } else {
                     None
                 };
-                let result = work
+                let mut result = work
                     .execute(update, instant, pin.as_ref(), before.as_mut())
                     .await?;
                 if instant {
@@ -1439,6 +1439,15 @@ impl Owner {
                         && let Err(failure) = work.after(receipt).await
                     {
                         return Ok(failure);
+                    }
+                    if is_key
+                        && let ResultMsg::Executed { timings, .. } = &mut result
+                        && let Some(window) = work
+                            .last
+                            .as_ref()
+                            .and_then(|after| after.active_window.as_ref())
+                    {
+                        super::work::set_active_window(timings, Some(window));
                     }
                     if matches!(result, ResultMsg::Executed { .. } | ResultMsg::Verified(_))
                         && let Some(after) = &work.last

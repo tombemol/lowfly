@@ -32,7 +32,6 @@ pub(super) struct Destination {
     pub origin: ProposalOrigin,
     pub caller: Option<Reply<ResultMsg>>,
     pub tool: Option<String>,
-    pub source_observation_id: Option<u64>,
     pub grant: Option<GrantLease>,
     pub command_reply: Option<Reply<()>>,
     pub queued: Duration,
@@ -44,7 +43,6 @@ impl Destination {
             origin,
             caller: None,
             tool: None,
-            source_observation_id: None,
             grant: None,
             command_reply: None,
             queued: Duration::ZERO,
@@ -623,56 +621,14 @@ impl Dialogue {
         !self.eof && !self.input.is_closed()
     }
 
-    fn enqueue(
-        &mut self,
-        mut input: BrainInput,
-        latest: Option<&Observation>,
-        revision: u64,
-        include_context: bool,
-    ) {
-        let context = include_context
-            .then(|| latest.and_then(compact_window_context))
-            .flatten();
-        let observation = latest.map(|observation| {
+    fn enqueue(&mut self, input: BrainInput, latest: Option<&Observation>, revision: u64) {
+        self.pending_feedback.push_back(input);
+        if let Some(observation) = latest {
             self.frames.offer(observation, revision);
-            BrainInput::Observation {
+            self.pending_feedback.push_back(BrainInput::Observation {
                 observation: observation.clone(),
                 scene_revision: revision,
-            }
-        });
-
-        if matches!(&input, BrainInput::ToolResult { .. }) {
-            // A post-action frame and its window metadata must precede the
-            // function response that lets Gemini continue the turn.
-            if let Some(observation) = observation {
-                self.pending_feedback.push_back(observation);
-            }
-            if let Some(context) = context {
-                self.pending_feedback.push_back(BrainInput::Text(context));
-            }
-            self.pending_feedback.push_back(input);
-        } else {
-            if let Some(context) = context {
-                if matches!(&input, BrainInput::Audio(_)) {
-                    self.pending_feedback.push_back(input);
-                    if let Some(observation) = observation {
-                        self.pending_feedback.push_back(observation);
-                    }
-                    self.pending_feedback.push_back(BrainInput::Text(context));
-                    self.flush_input();
-                    return;
-                }
-                if let BrainInput::Text(text) = &mut input {
-                    text.push_str("\n\n");
-                    text.push_str(&context);
-                } else {
-                    self.pending_feedback.push_back(BrainInput::Text(context));
-                }
-            }
-            self.pending_feedback.push_back(input);
-            if let Some(observation) = observation {
-                self.pending_feedback.push_back(observation);
-            }
+            });
         }
         self.flush_input();
     }
@@ -1020,35 +976,6 @@ fn feedback(item: &BrainInput) -> bool {
         item,
         BrainInput::ToolResult { .. } | BrainInput::Observation { .. }
     )
-}
-
-fn compact_window_context(observation: &Observation) -> Option<String> {
-    let window = observation.active_window.as_ref()?;
-    let compact = |value: &str, max_chars: usize| {
-        let mut chars = value.chars().map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        });
-        let mut text: String = chars.by_ref().take(max_chars).collect();
-        if chars.next().is_some() {
-            text.push('…');
-        }
-        let text = text.trim();
-        if text.is_empty() {
-            "unknown".to_owned()
-        } else {
-            text.to_owned()
-        }
-    };
-    let app = compact(window.app.as_deref().unwrap_or("unknown"), 48);
-    let title = compact(&window.title, 120);
-    let id = compact(&window.id, 48);
-    Some(format!(
-        "Desktop context (reference only): active foreground window app={app:?}, title={title:?}, id/HWND={id:?}."
-    ))
 }
 
 // Strip only the command and its separator. The payload is an original ASR
@@ -1406,14 +1333,10 @@ impl Owner {
         } else {
             self.dialogue = Some(self.open_brain());
         }
-        let include_context = self.config.execution_mode != crate::control::ExecutionMode::Guide
-            && (matches!(&prompt, BrainInput::Audio(_))
-                || self.command_origin == Some(CommandOrigin::CommittedSpeech));
         self.dialogue.as_mut().unwrap().enqueue(
             prompt,
             self.last.as_ref(),
             self.status.scene_revision,
-            include_context,
         );
     }
 
@@ -1605,10 +1528,6 @@ impl Owner {
         if let Ok(ResultMsg::Executed { timings, .. }) = &mut result {
             timings.queued = reply.queued;
         }
-        let latest = self
-            .last
-            .as_ref()
-            .filter(|observation| reply.source_observation_id != Some(observation.observation_id));
         if let (Some(command_id), Some(brain)) = (reply.tool, &mut self.dialogue)
             && brain.connected()
         {
@@ -1618,9 +1537,8 @@ impl Owner {
             };
             brain.enqueue(
                 BrainInput::ToolResult { command_id, result },
-                latest,
+                self.last.as_ref(),
                 self.status.scene_revision,
-                self.config.execution_mode != crate::control::ExecutionMode::Guide,
             );
         }
         if let Some(caller) = reply.caller {

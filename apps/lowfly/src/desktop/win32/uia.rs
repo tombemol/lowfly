@@ -26,14 +26,14 @@ use windows::{
                 TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId,
                 UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
                 UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-                UIA_EditControlTypeId, UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId,
-                UIA_ImageControlTypeId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-                UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
-                UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
-                UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
-                UIA_SelectionItemPatternId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
-                UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_ThumbControlTypeId,
-                UIA_WindowIsModalPropertyId,
+                UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HelpTextPropertyId,
+                UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_IsEnabledPropertyId,
+                UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
+                UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
+                UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId,
+                UIA_ScrollBarControlTypeId, UIA_SelectionItemPatternId, UIA_SeparatorControlTypeId,
+                UIA_SliderControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+                UIA_ThumbControlTypeId, UIA_WindowIsModalPropertyId,
             },
             WindowsAndMessaging::{
                 EnumChildWindows, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
@@ -83,8 +83,11 @@ const TEXT_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_ClassNamePropertyId,
     UIA_HelpTextPropertyId,
 ];
-const BROWSER_TAB_PROPERTIES: &[UIA_PROPERTY_ID] =
-    &[UIA_IsPasswordPropertyId, UIA_IsOffscreenPropertyId];
+const BROWSER_TAB_PROPERTIES: &[UIA_PROPERTY_ID] = &[
+    UIA_ControlTypePropertyId,
+    UIA_IsPasswordPropertyId,
+    UIA_IsOffscreenPropertyId,
+];
 
 struct Apartment;
 
@@ -138,16 +141,7 @@ pub(super) fn inspect(
 }
 
 fn acquire_capture_inspection() -> Result<InspectionLease, DesktopError> {
-    let deadline = Instant::now() + INSPECTION_TIMEOUT;
-    loop {
-        match InspectionLease::acquire(&INSPECTION_BUSY) {
-            Ok(lease) => return Ok(lease),
-            Err(_) if BROWSER_TABS_BUSY.load(Ordering::Acquire) && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    InspectionLease::acquire(&INSPECTION_BUSY)
 }
 
 fn receive_inspection<T>(
@@ -176,14 +170,7 @@ pub(super) async fn list_browser_tabs(
     {
         return Ok(None);
     }
-    let lease = match InspectionLease::acquire(&INSPECTION_BUSY) {
-        Ok(lease) => lease,
-        Err(_) => {
-            BROWSER_TABS_BUSY.store(false, Ordering::Release);
-            return Ok(None);
-        }
-    };
-    let lease = BrowserTabsLease(Some(lease));
+    let lease = BrowserTabsLease;
     let (send, receive) = tokio::sync::oneshot::channel();
     if thread::Builder::new()
         .name("lowfly-uia-tabs-mta".into())
@@ -203,16 +190,20 @@ pub(super) async fn list_browser_tabs(
     }
 }
 
-struct BrowserTabsLease(Option<InspectionLease>);
+struct BrowserTabsLease;
 
 impl Drop for BrowserTabsLease {
     fn drop(&mut self) {
-        drop(self.0.take());
         BROWSER_TABS_BUSY.store(false, Ordering::Release);
     }
 }
 
 fn browser_tabs_on_worker(raw_hwnd: usize) -> Result<Vec<BrowserTabInfo>, DesktopError> {
+    use std::collections::VecDeque;
+
+    const MAX_TAB_TREE_DEPTH: usize = 8;
+    const MAX_TAB_VISITED: usize = 250;
+
     let _apartment = Apartment::enter()?;
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(
@@ -220,60 +211,87 @@ fn browser_tabs_on_worker(raw_hwnd: usize) -> Result<Vec<BrowserTabInfo>, Deskto
         )?;
     let root = unsafe { automation.ElementFromHandle(HWND(raw_hwnd as *mut _)) }
         .map_err(|error| DesktopError::Unavailable(format!("UI Automation window: {error}")))?;
-    let tab_type = VARIANT::from(UIA_TabItemControlTypeId.0);
-    let condition =
-        unsafe { automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &tab_type) }
-            .map_err(|error| {
-                DesktopError::Unavailable(format!("UI Automation tab condition: {error}"))
-            })?;
+    let control_condition = unsafe { automation.ControlViewCondition() }.map_err(|error| {
+        DesktopError::Unavailable(format!("UI Automation control condition: {error}"))
+    })?;
     let cache = cache_request(&automation, BROWSER_TAB_PROPERTIES)?;
-    let items =
-        unsafe { root.FindAllBuildCache(TreeScope(TreeScope_Subtree.0), &condition, &cache) }
-            .map_err(|error| {
-                DesktopError::Unavailable(format!("UI Automation browser tabs: {error}"))
-            })?;
-    let length = unsafe { items.Length() }
-        .map_err(|error| DesktopError::Unavailable(format!("UI Automation tab count: {error}")))?;
-    let count = usize::try_from(length)
-        .unwrap_or_default()
-        .min(MAX_BROWSER_TABS);
-    let mut tabs = Vec::with_capacity(count);
-    for ordinal in 0..count {
-        let Ok(ordinal_i32) = i32::try_from(ordinal) else {
+    let deadline = Instant::now() + BROWSER_TABS_TIME_BUDGET;
+    let mut queue = VecDeque::from([(root, 0usize)]);
+    let mut tabs = Vec::with_capacity(MAX_BROWSER_TABS);
+    let mut visited = 0usize;
+
+    while let Some((node, depth)) = queue.pop_front() {
+        if Instant::now() >= deadline
+            || visited >= MAX_TAB_VISITED
+            || tabs.len() >= MAX_BROWSER_TABS
+        {
             break;
-        };
-        let Ok(item) = (unsafe { items.GetElement(ordinal_i32) }) else {
-            continue;
-        };
-        // Fail closed when the provider cannot confirm the control is not a
-        // password field. Never query a tab label before this check succeeds.
-        if !matches!(unsafe { item.CachedIsPassword() }, Ok(is_password) if !is_password.as_bool())
-        {
-            continue;
         }
-        if !matches!(unsafe { item.CachedIsOffscreen() }, Ok(is_offscreen) if !is_offscreen.as_bool())
-        {
-            continue;
-        }
-        let Ok(title) = (unsafe { item.CurrentName() }) else {
+        let Ok(children) = (unsafe {
+            node.FindAllBuildCache(TreeScope(TreeScope_Children.0), &control_condition, &cache)
+        }) else {
             continue;
         };
-        let title = title.to_string();
-        if title.is_empty() {
+        let Ok(length) = (unsafe { children.Length() }) else {
             continue;
+        };
+        for ordinal in 0..length {
+            if Instant::now() >= deadline
+                || visited >= MAX_TAB_VISITED
+                || tabs.len() >= MAX_BROWSER_TABS
+            {
+                break;
+            }
+            visited += 1;
+            let Ok(item) = (unsafe { children.GetElement(ordinal) }) else {
+                continue;
+            };
+            // Fail closed when the provider cannot confirm the control is not a
+            // password field. Never query names or descend before this passes.
+            if !matches!(unsafe { item.CachedIsPassword() }, Ok(is_password) if !is_password.as_bool())
+            {
+                continue;
+            }
+            let Ok(control_type) = (unsafe { item.CachedControlType() }) else {
+                continue;
+            };
+            // Never walk inside web-page HTML Document subtrees.
+            if control_type.0 == UIA_DocumentControlTypeId.0 {
+                continue;
+            }
+            let visible = matches!(
+                unsafe { item.CachedIsOffscreen() },
+                Ok(is_offscreen) if !is_offscreen.as_bool()
+            );
+            if control_type.0 == UIA_TabItemControlTypeId.0 {
+                if !visible {
+                    continue;
+                }
+                let Ok(title) = (unsafe { item.CurrentName() }) else {
+                    continue;
+                };
+                let title = title.to_string();
+                if title.is_empty() {
+                    continue;
+                }
+                let selected = unsafe {
+                    item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    )
+                }
+                .and_then(|pattern| unsafe { pattern.CurrentIsSelected() })
+                .is_ok_and(|selected| selected.as_bool());
+                tabs.push(BrowserTabInfo {
+                    index: tabs.len() + 1,
+                    title,
+                    selected,
+                });
+                continue;
+            }
+            if visible && depth < MAX_TAB_TREE_DEPTH {
+                queue.push_back((item, depth + 1));
+            }
         }
-        let selected = unsafe {
-            item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                UIA_SelectionItemPatternId,
-            )
-        }
-        .and_then(|pattern| unsafe { pattern.CurrentIsSelected() })
-        .is_ok_and(|selected| selected.as_bool());
-        tabs.push(BrowserTabInfo {
-            index: ordinal as usize + 1,
-            title,
-            selected,
-        });
     }
     Ok(tabs)
 }

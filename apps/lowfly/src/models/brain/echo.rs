@@ -76,9 +76,9 @@ impl EchoGate {
         if speaker < SILENCE_POWER {
             return true;
         }
-        // Require a distinct near-end signal (1.5x speaker RMS) during playback.
+        // Require a distinct near-end signal (1.2x speaker RMS) during playback.
         // The server must still signal speech before we emit a barge-in.
-        if power(pcm) > speaker * 2.25 {
+        if power(pcm) > speaker * 1.44 {
             self.voice_until = Some(now + VOICE_HOLD);
             return true;
         }

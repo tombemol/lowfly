@@ -400,6 +400,9 @@ impl Work {
         before: &mut Observation,
         started_at: Instant,
     ) -> Result<ResultMsg, ControlError> {
+        if before.captured_at.elapsed() > Duration::from_millis(400) {
+            *before = self.capture(self.capture_request.clone()).await?;
+        }
         let active_is_browser = before
             .active_window
             .as_ref()
@@ -479,20 +482,57 @@ impl Work {
         let tabs_before = self
             .wait(self.desktop.list_browser_tabs(&chosen.id))
             .await?;
-        if let Some(index) = request.index
-            && let Some(tabs) = tabs_before.as_ref()
-            && !tabs.iter().any(|tab| tab.index == usize::from(index))
-        {
+        if let Some(index) = request.index {
+            match tabs_before.as_ref() {
+                Some(tabs) if !tabs.iter().any(|tab| tab.index == usize::from(index)) => {
+                    return Ok(ResultMsg::Failed(format!(
+                        "browser_tab failed: tab index {index} is not visible in \"{}\"",
+                        chosen.title
+                    )));
+                }
+                None if request.action == "close" => {
+                    return Ok(ResultMsg::Failed(format!(
+                        "browser_tab failed: cannot safely close tab {index} by index because browser tabs for \"{}\" could not be read",
+                        chosen.title
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let confirm_foreground = |fresh: &Observation, chosen: &FocusCandidate| -> Option<String> {
+            match native::verify_focused_window_id(fresh, &chosen.id) {
+                Verdict::Confirmed { .. } => None,
+                Verdict::Contradicted { reason } | Verdict::Uncertain { reason } => Some(format!(
+                    "foreground changed before sending shortcut: {reason}"
+                )),
+            }
+        };
+        let fresh = self.capture(self.capture_request.clone()).await?;
+        if let Some(reason) = confirm_foreground(&fresh, &chosen) {
             return Ok(ResultMsg::Failed(format!(
-                "browser_tab failed: tab index {index} is not visible in \"{}\"",
-                chosen.title
+                "browser_tab failed for \"{}\" ({}): {reason}",
+                chosen.title, chosen.id
             )));
         }
+        *before = fresh;
 
         let receipt = if request.action == "close" && request.index.is_some() {
             let select =
                 browser_chord("select", request.index).expect("validated browser tab selection");
             self.apply(before, Primitive::Key { chord: select }).await?;
+            self.wait(async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok::<_, ModelError>(())
+            })
+            .await?;
+            let fresh = self.capture(self.capture_request.clone()).await?;
+            if let Some(reason) = confirm_foreground(&fresh, &chosen) {
+                return Ok(ResultMsg::Failed(format!(
+                    "browser_tab failed for \"{}\" ({}): {reason}",
+                    chosen.title, chosen.id
+                )));
+            }
+            *before = fresh;
             let close = browser_chord("close", None).expect("close has a browser chord");
             self.apply(before, Primitive::Key { chord: close }).await?
         } else {
@@ -510,6 +550,16 @@ impl Work {
             .await
             .ok()
             .flatten();
+        let tab_tuples = tabs_after.as_ref().map(|tabs| {
+            tabs.iter()
+                .map(|tab| (tab.index, tab.title.clone(), tab.selected))
+                .collect::<Vec<_>>()
+        });
+        let tab_summary = tab_tuples
+            .as_deref()
+            .and_then(crate::models::brain::live_context::format_tabs)
+            .map(|summary| format!("; tabs: {summary}"))
+            .unwrap_or_default();
         let observed = match (tabs_before.as_ref(), tabs_after.as_ref()) {
             (Some(old), Some(new)) if old != new => "; browser tab state changed",
             _ => "",
@@ -518,7 +568,7 @@ impl Work {
             observation_id: after.observation_id,
             verdict: Verdict::Confirmed {
                 reason: format!(
-                    "Browser tab {} sent to confirmed browser window \"{}\" ({}){observed}",
+                    "Browser tab {} sent to confirmed browser window \"{}\" ({}){observed}{tab_summary}",
                     request.action, chosen.title, chosen.id
                 ),
             },
@@ -1047,7 +1097,6 @@ impl Work {
                 ));
             }
         }
-        let key_action = matches!(&update, Update::Ready(Action::Key { .. }));
         let mut before = if instant && matches!(update, Update::Ready(Action::Key { .. })) {
             let fresh = if pin.is_some() {
                 self.before().await?
@@ -1268,17 +1317,6 @@ impl Work {
                 grounded.then(|| receipt.started_at.saturating_duration_since(started_at));
             return Ok(executed(receipt, grounding));
         }
-        if key_action {
-            let after = match self.after(receipt).await {
-                Ok(frame) => frame,
-                Err(failure) => return Ok(failure),
-            };
-            return Ok(executed_with_active_window(
-                receipt,
-                None,
-                after.active_window.as_ref(),
-            ));
-        }
         if effect.is_empty() {
             let grounding =
                 grounded.then(|| receipt.started_at.saturating_duration_since(started_at));
@@ -1336,20 +1374,23 @@ pub(super) fn executed(receipt: Receipt, grounding: Option<Duration>) -> ResultM
     executed_with_active_window(receipt, grounding, None)
 }
 
+pub(super) fn set_active_window(timings: &mut Timings, active_window: Option<&WindowInfo>) {
+    timings.active_window = active_window.map(|window| format!("{} ({})", window.title, window.id));
+}
+
 fn executed_with_active_window(
     receipt: Receipt,
     grounding: Option<Duration>,
     active_window: Option<&WindowInfo>,
 ) -> ResultMsg {
-    ResultMsg::Executed {
-        timings: Timings {
-            queued: Duration::ZERO,
-            grounding,
-            execution: receipt.completed_at.duration_since(receipt.started_at),
-            active_window: active_window.map(|window| format!("{} ({})", window.title, window.id)),
-        },
-        receipt,
-    }
+    let mut timings = Timings {
+        queued: Duration::ZERO,
+        grounding,
+        execution: receipt.completed_at.duration_since(receipt.started_at),
+        active_window: None,
+    };
+    set_active_window(&mut timings, active_window);
+    ResultMsg::Executed { timings, receipt }
 }
 
 #[cfg(test)]

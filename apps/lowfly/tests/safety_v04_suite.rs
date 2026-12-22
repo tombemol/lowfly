@@ -532,7 +532,7 @@ async fn review_and_confirmation_ignore_cached_pixels_and_mcp_capture_options() 
     ));
     assert_eq!(
         *desktop.requests.lock().unwrap(),
-        [mcp, config().capture, config().capture, config().capture]
+        [mcp, config().capture, config().capture]
     );
     assert_eq!(desktop.io.applied.lock().unwrap()[0].0, 3);
 }
