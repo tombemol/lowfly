@@ -4,6 +4,7 @@ pub(crate) mod chat;
 pub(crate) mod deepseek;
 pub(crate) mod echo;
 pub(crate) mod gemini_http;
+pub(in crate::models) mod live_context;
 pub(super) mod gemini_live;
 pub mod history;
 pub(super) mod media;
