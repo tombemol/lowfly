@@ -27,6 +27,38 @@ pub(in crate::models) fn tool_allowed(name: &str, mode: ExecutionMode, blocks: b
     (mode != ExecutionMode::Guide || guide_tool(name)) && (blocks || name != "action_block")
 }
 
+#[cfg(test)]
+mod tool_access_tests {
+    use super::*;
+
+    #[test]
+    fn browser_and_window_controls_are_available_in_standard_mode_only() {
+        for name in ["browser_tab", "close_window"] {
+            assert!(tool_allowed(name, ExecutionMode::Standard, false));
+            assert!(tool_allowed(name, ExecutionMode::StepConfirm, false));
+            assert!(!tool_allowed(name, ExecutionMode::Guide, false));
+            assert!(
+                declarations_for_mode(
+                    super::super::MotorMode::Unspecified,
+                    ExecutionMode::Standard,
+                    false,
+                )
+                .iter()
+                .any(|tool| tool["name"] == name)
+            );
+            assert!(
+                !declarations_for_mode(
+                    super::super::MotorMode::Unspecified,
+                    ExecutionMode::Guide,
+                    false,
+                )
+                .iter()
+                .any(|tool| tool["name"] == name)
+            );
+        }
+    }
+}
+
 impl UsageMeter {
     pub(in crate::models) fn record_rotation(&self) {
         self.0.lock().unwrap().rotations += 1;

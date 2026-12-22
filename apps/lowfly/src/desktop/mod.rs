@@ -178,9 +178,9 @@ pub trait DesktopBackend: Send + Sync {
     fn close_window_by_id(&self, _id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
         Box::pin(async { Ok(false) })
     }
-    /// Read the visible browser tabs for a previously identified window.
-    /// Returns `Ok(None)` when the backend or its UI inspection path is
-    /// unavailable.
+    /// Read the visible browser tabs for a previously identified window,
+    /// ordered from index 1. Returns `Ok(None)` when the backend or its UI
+    /// inspection path is unavailable.
     fn list_browser_tabs(
         &self,
         _window_id: &str,

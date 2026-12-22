@@ -9,7 +9,7 @@ pub(super) fn parse(text: &str) -> Option<Update> {
     if text.is_empty() || text.chars().count() > 80 {
         return None;
     }
-    let lower = text.to_ascii_lowercase();
+    let lower = text.to_lowercase();
     if [" and ", " then ", "然后", "接着", "并且", ";", "，", ","]
         .iter()
         .any(|connector| lower.contains(connector))
@@ -38,19 +38,39 @@ pub(super) fn parse_browser(text: &str, active_window: Option<&WindowInfo>) -> O
         return None;
     }
     let phrase = text
-        .to_ascii_lowercase()
+        .to_lowercase()
         .split_ascii_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
     let (modifier, back, forward) = crate::desktop::BROWSER_SHORTCUTS;
-    let keys: &[&str] = match phrase.trim_end_matches(['.', '!', '。', '！']) {
-        "next tab" | "下一个标签页" => &["Ctrl", "Tab"],
-        "previous tab" | "prev tab" | "上一个标签页" => &["Ctrl", "Shift", "Tab"],
-        "select all" | "全选" => &[modifier, "a"],
-        "reload" | "refresh" | "刷新" | "刷新页面" | "重新加载" => &[modifier, "r"],
-        "back" | "go back" | "后退" | "返回上一页" => &back,
-        "forward" | "go forward" | "前进" => &forward,
-        "find" | "查找" | "页内查找" => &[modifier, "f"],
+    let keys: &[&str] = match phrase.trim_end_matches(['.', '!', '\u{3002}', '\u{ff01}']) {
+        "next tab"
+        | "pr\u{00f3}xima aba"
+        | "proxima aba"
+        | "mudar de aba"
+        | "\u{4e0b}\u{4e00}\u{4e2a}\u{6807}\u{7b7e}\u{9875}" => &[modifier, "Tab"],
+        "previous tab"
+        | "prev tab"
+        | "aba anterior"
+        | "voltar aba"
+        | "\u{4e0a}\u{4e00}\u{4e2a}\u{6807}\u{7b7e}\u{9875}" => &[modifier, "Shift", "Tab"],
+        "close tab" | "fechar aba" => &[modifier, "w"],
+        "new tab" | "nova aba" => &[modifier, "t"],
+        "select all" | "\u{5168}\u{9009}" => &[modifier, "a"],
+        "reload"
+        | "refresh"
+        | "atualizar"
+        | "recarregar"
+        | "\u{5237}\u{65b0}"
+        | "\u{5237}\u{65b0}\u{9875}\u{9762}"
+        | "\u{91cd}\u{65b0}\u{52a0}\u{8f7d}" => &[modifier, "r"],
+        "back"
+        | "go back"
+        | "voltar"
+        | "\u{540e}\u{9000}"
+        | "\u{8fd4}\u{56de}\u{4e0a}\u{4e00}\u{9875}" => &back,
+        "forward" | "go forward" | "avan\u{00e7}ar" | "avancar" | "\u{524d}\u{8fdb}" => &forward,
+        "find" | "\u{67e5}\u{627e}" | "\u{9875}\u{5185}\u{67e5}\u{627e}" => &[modifier, "f"],
         _ => return None,
     };
     let chord = keys.iter().map(|key| (*key).to_owned()).collect();
@@ -73,15 +93,20 @@ fn scroll_delta(phrase: &str) -> Option<i32> {
     // The desktop backends use positive for up (X11 button 4) and negative
     // for down (X11 button 5).
     match phrase {
-        "scroll up" | "向上滚" => Some(3),
-        "scroll down" | "向下滚" => Some(-3),
+        "scroll up" | "rolar pra cima" | "rolar para cima" | "\u{5411}\u{4e0a}\u{6eda}" => Some(3),
+        "scroll down" | "rolar pra baixo" | "rolar para baixo" | "\u{5411}\u{4e0b}\u{6eda}" => {
+            Some(-3)
+        }
         "page up" => Some(8),
         "page down" => Some(-8),
         _ => {
-            let (direction, count) = phrase.strip_prefix("scroll ")?.split_once(' ')?;
+            let rest = phrase
+                .strip_prefix("scroll ")
+                .or_else(|| phrase.strip_prefix("rolar "))?;
+            let (direction, count) = rest.split_once(' ')?;
             let sign = match direction {
-                "up" => 1,
-                "down" => -1,
+                "up" | "cima" => 1,
+                "down" | "baixo" => -1,
                 _ => return None,
             };
             if !count.bytes().all(|c| c.is_ascii_digit()) {
@@ -171,11 +196,15 @@ mod tests {
         }
         for (text, delta) in [
             ("scroll up", 3),
+            ("rolar pra cima", 3),
+            ("rolar para cima", 3),
             ("向上滚", 3),
             ("scroll up 5", 5),
             ("scroll up 100000000000000000000", 20),
             ("page up", 8),
             ("scroll down", -3),
+            ("rolar pra baixo", -3),
+            ("rolar para baixo", -3),
             ("向下滚", -3),
             ("scroll down 25", -20),
             ("page down", -8),
@@ -288,6 +317,51 @@ mod tests {
             parse_browser("NEXT TAB!", Some(&window("", "Inbox — Microsoft Edge"))),
             next
         );
+    }
+
+    #[test]
+    fn portuguese_browser_shortcuts_use_utf8_phrases_and_browser_focus() {
+        let browser = WindowInfo {
+            editable: None,
+            id: String::new(),
+            title: "Inbox".into(),
+            app: Some("Firefox".into()),
+            bounds: None,
+            process_id: None,
+            process_start_time: None,
+        };
+        let (modifier, back, forward) = crate::desktop::BROWSER_SHORTCUTS;
+        let key = |keys: &[&str]| {
+            Some(Update::Ready(Action::Key {
+                chord: keys.iter().map(|key| (*key).to_owned()).collect(),
+            }))
+        };
+        for text in ["pr\u{00f3}xima aba", "proxima aba", "mudar de aba"] {
+            assert_eq!(
+                parse_browser(text, Some(&browser)),
+                key(&[modifier, "Tab"]),
+                "{text}"
+            );
+        }
+        for text in ["aba anterior", "voltar aba"] {
+            assert_eq!(
+                parse_browser(text, Some(&browser)),
+                key(&[modifier, "Shift", "Tab"]),
+                "{text}"
+            );
+        }
+        for (text, expected) in [
+            ("fechar aba", key(&[modifier, "w"])),
+            ("nova aba", key(&[modifier, "t"])),
+            ("atualizar", key(&[modifier, "r"])),
+            ("recarregar", key(&[modifier, "r"])),
+            ("voltar", key(&back)),
+            ("avan\u{00e7}ar", key(&forward)),
+            ("avancar", key(&forward)),
+        ] {
+            assert_eq!(parse_browser(text, Some(&browser)), expected, "{text}");
+        }
+        assert_eq!(parse_browser("fechar aba", None), None);
     }
 
     #[test]

@@ -2268,6 +2268,7 @@ fn executed() -> ResultMsg {
             queued: Duration::ZERO,
             grounding: None,
             execution: Duration::ZERO,
+            active_window: None,
         },
     }
 }
@@ -2309,6 +2310,8 @@ async fn chat_finishes_one_executed_action_and_replays_the_real_result() {
                         | "click"
                         | "drag"
                         | "scroll"
+                        | "browser_tab"
+                        | "close_window"
                 );
                 assert_eq!(
                     schema["properties"]["finish_on_success"]["type"] == "boolean",

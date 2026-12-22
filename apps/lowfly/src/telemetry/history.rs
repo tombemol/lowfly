@@ -63,6 +63,8 @@ pub enum HistoryAction {
     Inspect,
     Launch,
     Focus,
+    BrowserTab,
+    CloseWindow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

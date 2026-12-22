@@ -610,6 +610,8 @@ impl Step {
                 "open_url" | "launch_app" => A::Launch,
                 "focus_window" => A::Focus,
                 "clipboard_paste" => A::Text,
+                "browser_tab" | "close_tab" | "switch_tab" | "new_tab" => A::BrowserTab,
+                "close_window" => A::CloseWindow,
                 name if name == "click" || gate::destructive(name) => A::Click,
                 _ => return None,
             },

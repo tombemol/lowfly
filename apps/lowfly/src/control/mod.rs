@@ -247,6 +247,11 @@ pub enum ResolvedStep {
     LaunchApp(String),
     OpenUrl(String),
     FocusWindow(String),
+    BrowserTab {
+        action: String,
+        target: String,
+    },
+    CloseWindow(String),
 }
 
 impl ResolvedAction {
@@ -320,7 +325,7 @@ impl ResultMsg {
             Self::Executed { receipt, timings } => json!({
                 "status":"executed", "observation_id":receipt.observation_id,
                 "queued_ms":timings.queued.as_millis(), "grounding_ms":timings.grounding.map(|t| t.as_millis()),
-                "execution_ms":timings.execution.as_millis()
+                "execution_ms":timings.execution.as_millis(), "active_window":timings.active_window.as_deref()
             }),
             Self::Verified(evidence) => json!({
                 "status":"verified", "observation_id":evidence.observation_id,
@@ -339,11 +344,13 @@ impl ResultMsg {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Timings {
     pub queued: Duration,
     pub grounding: Option<Duration>,
     pub execution: Duration,
+    /// A display-safe title and exact window ID captured after keyboard input.
+    pub active_window: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

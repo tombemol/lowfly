@@ -373,6 +373,19 @@ pub(super) fn requires_review(update: &Update) -> bool {
         Update::Ready(Action::Click { target, .. } | Action::Drag { to: target, .. }) => {
             destructive_target_hint(target)
         }
+        Update::SemanticAction { intent, .. }
+            if matches!(
+                intent.to_ascii_lowercase().as_str(),
+                "browser_tab" | "close_tab" | "switch_tab" | "new_tab"
+            ) =>
+        {
+            false
+        }
+        Update::SemanticAction { intent, target, .. }
+            if intent.eq_ignore_ascii_case("close_window") && !target.trim().is_empty() =>
+        {
+            false
+        }
         Update::SemanticAction {
             intent,
             target,
@@ -511,6 +524,23 @@ pub(super) fn details(update: &Update) -> std::sync::Arc<crate::overlay::ReviewD
                 "launch_app" | "launch" => ReviewAction::LaunchApp,
                 "open_url" => ReviewAction::OpenUrl,
                 "focus_window" | "focus" => ReviewAction::FocusWindow,
+                "close_window" => ReviewAction::Key {
+                    chord: vec!["Alt".into(), "F4".into()],
+                },
+                "close_tab" => ReviewAction::Key {
+                    chord: vec![crate::desktop::BROWSER_SHORTCUTS.0.into(), "w".into()],
+                },
+                "new_tab" => ReviewAction::Key {
+                    chord: vec![crate::desktop::BROWSER_SHORTCUTS.0.into(), "t".into()],
+                },
+                "switch_tab" => ReviewAction::Key {
+                    chord: vec![crate::desktop::BROWSER_SHORTCUTS.0.into(), "Tab".into()],
+                },
+                "browser_tab" => semantic_browser_chord(target)
+                    .map(|chord| ReviewAction::Key { chord })
+                    .unwrap_or_else(|| ReviewAction::Key {
+                        chord: vec!["Ctrl".into(), "Tab".into()],
+                    }),
                 _ => ReviewAction::Click {
                     button: crate::desktop::MouseButton::Left,
                     count: 1,
@@ -536,6 +566,21 @@ pub(super) fn details(update: &Update) -> std::sync::Arc<crate::overlay::ReviewD
         },
     };
     std::sync::Arc::new(d)
+}
+
+fn semantic_browser_chord(target: &str) -> Option<Vec<String>> {
+    let value: serde_json::Value = serde_json::from_str(target).ok()?;
+    let action = value["action"].as_str()?;
+    let modifier = crate::desktop::BROWSER_SHORTCUTS.0;
+    let chord: Vec<String> = match action {
+        "next" => vec![modifier.into(), "Tab".into()],
+        "previous" => vec![modifier.into(), "Shift".into(), "Tab".into()],
+        "close" => vec![modifier.into(), "w".into()],
+        "new" => vec![modifier.into(), "t".into()],
+        "select" => vec![modifier.into(), value["index"].as_u64()?.to_string()],
+        _ => return None,
+    };
+    Some(chord)
 }
 
 // The frozen observation has no element identity. Require the same focus,
@@ -666,6 +711,31 @@ mod tests {
             button,
             count,
         })
+    }
+
+    #[test]
+    fn explicit_browser_and_window_actions_skip_standard_review_but_raw_chords_do_not() {
+        for intent in ["browser_tab", "close_tab", "switch_tab", "new_tab"] {
+            assert!(!requires_review(&Update::SemanticAction {
+                intent: intent.into(),
+                target: r#"{"action":"close"}"#.into(),
+                expected_effect: "Close browser tab".into(),
+            }));
+        }
+        assert!(!requires_review(&Update::SemanticAction {
+            intent: "close_window".into(),
+            target: "Opera".into(),
+            expected_effect: "Close the window".into(),
+        }));
+
+        for chord in [
+            vec!["Ctrl".into(), "Q".into()],
+            vec!["Ctrl".into(), "Shift".into(), "W".into()],
+            vec!["Alt".into(), "F4".into()],
+            vec!["Delete".into()],
+        ] {
+            assert!(requires_review(&Update::Ready(Action::Key { chord })));
+        }
     }
 
     #[test]

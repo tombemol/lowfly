@@ -31,6 +31,8 @@ pub(in crate::models) const NAMES: &[&str] = &[
     "action_block",
     "clear",
     "semantic_action",
+    "browser_tab",
+    "close_window",
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,6 +49,7 @@ impl FinishOnSuccess {
             "annotate" | "circle" | "box" | "arrow" | "label" | "clear" | "key" | "text"
             | "move" => Self::OnExecuted,
             "click" | "drag" | "scroll" => Self::OnConfirmed,
+            "browser_tab" | "close_window" => Self::OnConfirmed,
             _ => Self::Never,
         }
     }
@@ -229,8 +232,27 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function("clear", &drawing("Clear the annotations."), json!({}), &[]),
         function(
+            "browser_tab",
+            "Control a browser tab directly. Use next or previous to switch tabs, close to close the current tab (or the numbered index), new to open a tab, and select with index 1 through 8. Optionally name the browser window.",
+            json!({
+                "action":{"type":"string","enum":["next","previous","close","new","select"]},
+                "index":{"type":"integer","minimum":1,"maximum":8},
+                "window":{"type":"string","description":"Optional browser window title, app name or exact window ID."}
+            }),
+            &["action"],
+        ),
+        function(
+            "close_window",
+            "Close one visible window selected by app name, window title or exact window ID. Use active for the current window. If multiple windows match, choose an exact title or ID.",
+            json!({
+                "target":{"type":"string","description":"App name, window title, exact window ID, or active for the current window."},
+                "expected_effect":{"type":"string","description":"Optional description of the expected result."}
+            }),
+            &["target"],
+        ),
+        function(
             "semantic_action",
-            "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. Use click or key to minimize or close a window.",
+            "Request a native action such as focus_window, launch_app, open_url, clipboard_paste, close_window, close_tab, switch_tab, new_tab or browser_tab. Use close_window for a specific window and browser_tab for browser tab control.",
             json!({
                 "intent":string,
                 "target":{"type":"string","description":"Plain text such as a window title, application name, URL or paste content."},
@@ -846,6 +868,55 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                 expected_effect: string("expected_effect")?,
             });
         }
+        "browser_tab" => {
+            let action = string("action")?;
+            if !matches!(
+                action.as_str(),
+                "next" | "previous" | "close" | "new" | "select"
+            ) {
+                return Err(invalid(
+                    "action must be next, previous, close, new or select",
+                ));
+            }
+            let index = match args.get("index") {
+                None | Some(Value::Null) => None,
+                Some(value) => {
+                    let index: u8 = integer(value, "index must be an integer in [1,8]")?;
+                    if !(1..=8).contains(&index) {
+                        return Err(invalid("index must be an integer in [1,8]"));
+                    }
+                    Some(index)
+                }
+            };
+            if action == "select" && index.is_none() {
+                return Err(invalid("index is required when action is select"));
+            }
+            if index.is_some() && !matches!(action.as_str(), "select" | "close") {
+                return Err(invalid("index is only supported for select or close"));
+            }
+            let window = match args.get("window") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(window)) if !window.trim().is_empty() => Some(window.clone()),
+                _ => return Err(invalid("window must be a nonblank string")),
+            };
+            let target = json!({"action":action,"index":index,"window":window}).to_string();
+            return Ok(Update::SemanticAction {
+                intent: "browser_tab".into(),
+                target,
+                expected_effect: format!("Browser tab {action}"),
+            });
+        }
+        "close_window" => {
+            return Ok(Update::SemanticAction {
+                intent: "close_window".into(),
+                target: string("target")?,
+                expected_effect: match args.get("expected_effect") {
+                    None => "Close the selected window".into(),
+                    Some(Value::String(effect)) if !effect.trim().is_empty() => effect.clone(),
+                    _ => return Err(invalid("expected_effect must be a nonblank string")),
+                },
+            });
+        }
         "text" => Action::Text(string("text")?),
         "wait" => Action::Wait(Duration::from_millis(integer(
             &args["ms"],
@@ -965,6 +1036,79 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_and_window_controls_are_first_class_checked_tools() {
+        let (update, finish) = checked(
+            super::super::MotorMode::Unspecified,
+            "browser_tab",
+            json!({"action":"close","index":3,"window":"Opera","finish_on_success":true}),
+            true,
+        )
+        .unwrap_or_else(|failure| panic!("{}", failure.error));
+        assert_eq!(finish, FinishOnSuccess::OnConfirmed);
+        let Update::SemanticAction {
+            intent,
+            target,
+            expected_effect,
+        } = update
+        else {
+            panic!("browser_tab must map to SemanticAction")
+        };
+        assert_eq!(intent, "browser_tab");
+        assert_eq!(expected_effect, "Browser tab close");
+        assert_eq!(
+            serde_json::from_str::<Value>(&target).unwrap(),
+            json!({"action":"close","index":3,"window":"Opera"})
+        );
+
+        let (update, _) = checked(
+            super::super::MotorMode::Unspecified,
+            "close_window",
+            json!({"target":"active"}),
+            false,
+        )
+        .unwrap_or_else(|failure| panic!("{}", failure.error));
+        assert!(matches!(
+            update,
+            Update::SemanticAction { intent, target, expected_effect }
+                if intent == "close_window" && target == "active" && !expected_effect.is_empty()
+        ));
+
+        for args in [
+            json!({"action":"select"}),
+            json!({"action":"close","index":9}),
+            json!({"action":"next","index":1}),
+            json!({"action":"unknown"}),
+        ] {
+            assert!(
+                checked(
+                    super::super::MotorMode::Unspecified,
+                    "browser_tab",
+                    args,
+                    false
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            checked(
+                super::super::MotorMode::Unspecified,
+                "close_window",
+                json!({}),
+                false,
+            )
+            .is_err()
+        );
+        for name in ["browser_tab", "close_window"] {
+            assert!(NAMES.contains(&name));
+            assert!(
+                declarations(super::super::MotorMode::Unspecified)
+                    .iter()
+                    .any(|tool| tool["name"] == name)
+            );
+        }
+    }
 
     #[test]
     fn block_schema_and_gateway_enforce_the_same_grounded_targets() {
