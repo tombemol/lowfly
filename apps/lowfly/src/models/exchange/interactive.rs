@@ -280,7 +280,7 @@ impl Live {
                 .route()
                 .and_then(|r| r.vision_max_edge)
                 .or(self.vision_max_edge)
-                .unwrap_or(1536),
+                .unwrap_or(1920),
         })
     }
 
@@ -360,6 +360,16 @@ impl Live {
             // tool response consumes its pending ID. Service one incoming item,
             // forward non-tool input so Audio/EOF cannot starve, and yield.
             while ready_frame.is_some() || !session.deferred_tools.is_empty() {
+                let waiting_for_post_tool_frame = session
+                    .deferred_tools
+                    .front()
+                    .is_some_and(|tool| tool.requires_observation)
+                    && (session.latest.is_some() || !session.encoding.is_empty());
+                if (ready_frame.is_some() || waiting_for_post_tool_frame)
+                    && Instant::now() < next_frame
+                {
+                    break;
+                }
                 if session
                     .deferred_tools
                     .front()
@@ -371,7 +381,7 @@ impl Live {
                     // frame with that post-action observation before answering.
                     ready_frame = None;
                     session.encoding.clear();
-                    session.admit_latest(connection.vision_max_edge, true);
+                    session.admit_latest(connection.vision_max_edge, true, ctx.execution_mode);
                 } else if session
                     .deferred_tools
                     .front()
@@ -556,7 +566,7 @@ impl Live {
                         .start(&destination, EpochId(rotation.prompt_epoch.0 + 1))
                         .await?;
                     self.usage.record_rotation();
-                    next_frame = Instant::now();
+                    next_frame = next_frame.max(Instant::now());
                     continue;
                 }
                 if session.offer.is_none_or(|time| time <= Instant::now()) {
@@ -656,7 +666,10 @@ impl Live {
                         .await?;
                 }
                 _ = tokio::time::sleep_until(next_frame),
-                    if open && session.encoding.is_empty() && ready_frame.is_none() && session.latest.is_some() && session.can_upload() => {}
+                    if (open && session.encoding.is_empty() && ready_frame.is_none() && session.latest.is_some() && session.can_upload())
+                        || ready_frame.is_some()
+                        || (session.deferred_tools.front().is_some_and(|tool| tool.requires_observation)
+                            && (session.latest.is_some() || !session.encoding.is_empty())) => {}
             }
         }
     }
@@ -846,10 +859,13 @@ impl Session {
         self.audio_policy == AudioPolicy::Continuous
     }
 
-    fn admit_latest(&mut self, edge: u32, force: bool) {
+    fn admit_latest(&mut self, edge: u32, force: bool, execution_mode: ExecutionMode) {
         if let Some((observation, revision)) = self.latest.take() {
             self.admitted_capture = Some(observation.captured_at);
-            if force && self.uses_live_context_barrier() {
+            let annotate_som = self.uses_live_context_barrier()
+                && execution_mode != ExecutionMode::Guide
+                && !observation.ui_elements.is_empty();
+            if force && self.uses_live_context_barrier() && execution_mode != ExecutionMode::Guide {
                 self.post_tool_context =
                     crate::models::brain::live_context::format_observation_context(
                         &observation,
@@ -862,6 +878,16 @@ impl Session {
                 && decision.reason == FrameReason::Unchanged
                 && self.gate.last_sent_observation_id().is_some()
                 && self.scene.revision == revision;
+            let frame = if annotate_som {
+                let som = crate::models::som_elements(&observation);
+                Arc::new(crate::som::annotate_frame(
+                    observation.frame.as_ref(),
+                    observation.bounds,
+                    &som,
+                ))
+            } else {
+                observation.frame.clone()
+            };
             self.encoding.push(
                 async move {
                     (
@@ -870,9 +896,7 @@ impl Session {
                         if skip {
                             Ok(None)
                         } else {
-                            media::realtime_jpeg(observation.frame, edge)
-                                .await
-                                .map(Some)
+                            media::realtime_jpeg(frame, edge).await.map(Some)
                         },
                     )
                 }
@@ -948,7 +972,7 @@ impl Session {
                     self.defer_tool_result(command_id, result);
                 }
                 let force = self.latest_is_post_tool();
-                self.admit_latest(connection.vision_max_edge, force);
+                self.admit_latest(connection.vision_max_edge, force, ctx.execution_mode);
                 return Ok(());
             }
             tokio::task::consume_budget().await;
@@ -998,7 +1022,7 @@ impl Session {
                         .await?;
                     } else {
                         let force = self.latest_is_post_tool();
-                        self.admit_latest(connection.vision_max_edge, force);
+                        self.admit_latest(connection.vision_max_edge, force, ctx.execution_mode);
                     }
                 }
             }

@@ -102,11 +102,25 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
         async { Ok(false) }
     }
+    fn actuate_ui_element(
+        &self,
+        _target: ElementActuation,
+    ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
+        async { Ok(false) }
+    }
     fn list_browser_tabs(
         &self,
         _window_id: &str,
     ) -> impl Future<Output = Result<Option<Vec<BrowserTabInfo>>, DesktopError>> + Send {
         async { Ok(None) }
+    }
+    fn select_browser_tab(
+        &self,
+        _window_id: &str,
+        _index: Option<usize>,
+        _title: Option<&str>,
+    ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
+        async { Ok(false) }
     }
     fn record(&self, _primitive: Primitive) {}
 }
@@ -718,12 +732,32 @@ impl<D: Driver> DesktopBackend for D {
         Box::pin(async move { Driver::close_window_by_id(self, &id).await })
     }
 
+    fn actuate_ui_element(
+        &self,
+        target: ElementActuation,
+    ) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        Box::pin(Driver::actuate_ui_element(self, target))
+    }
+
     fn list_browser_tabs(
         &self,
         window_id: &str,
     ) -> BoxFuture<'_, Result<Option<Vec<BrowserTabInfo>>, DesktopError>> {
         let window_id = window_id.to_owned();
         Box::pin(async move { Driver::list_browser_tabs(self, &window_id).await })
+    }
+
+    fn select_browser_tab(
+        &self,
+        window_id: &str,
+        index: Option<usize>,
+        title: Option<&str>,
+    ) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        let window_id = window_id.to_owned();
+        let title = title.map(str::to_owned);
+        Box::pin(async move {
+            Driver::select_browser_tab(self, &window_id, index, title.as_deref()).await
+        })
     }
 }
 

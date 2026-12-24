@@ -72,6 +72,38 @@ fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
     }
 }
 
+#[tokio::test]
+async fn unsupported_native_actions_leave_visual_fallback_to_the_caller() {
+    use deskdive::desktop::{DesktopBackend, ElementActuation, FakeDesktop};
+
+    let desktop = FakeDesktop::new();
+    let backend: &dyn DesktopBackend = &desktop;
+    let target = ElementActuation {
+        uia_key: "42:search:50004:-10:20:100:24:Search".into(),
+        bounds: rect(-10, 20, 100, 24),
+        role: "edit".into(),
+        name: "Search".into(),
+        text: Some("example".into()),
+    };
+    let decoded: ElementActuation =
+        serde_json::from_value(serde_json::to_value(&target).unwrap()).unwrap();
+    assert_eq!(decoded, target);
+    assert!(!backend.actuate_ui_element(decoded).await.unwrap());
+    assert!(
+        !backend
+            .select_browser_tab("0x42", Some(1), None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !backend
+            .select_browser_tab("0x42", None, Some("Search"))
+            .await
+            .unwrap()
+    );
+    assert!(desktop.recorded().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn cropped_mixed_dpi_actions_land_on_the_observed_monitor_after_sendinput_scaling() {
     use deskdive::desktop::{

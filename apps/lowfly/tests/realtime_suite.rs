@@ -32,6 +32,8 @@ use tokio_tungstenite::{
 
 type Socket = WebSocketStream<TcpStream>;
 const WAIT: Duration = Duration::from_secs(4);
+const GEMINI_LIVE_PATH: &str =
+    "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 fn context(mode: ExecutionMode) -> Ctx {
     Ctx {
@@ -228,6 +230,9 @@ async fn standard_realtime_uses_one_wire_for_local_and_authenticated_presets() {
         );
         assert_eq!(session["output_modalities"], json!(["audio"]));
         assert!(session.get("turn_detection").is_none());
+        let instructions = session["instructions"].as_str().unwrap();
+        assert!(instructions.contains("Guide the user"));
+        assert!(!instructions.contains("semantic_action"));
         let tools = session["tools"].as_array().unwrap();
         assert!(tools.iter().any(|t| t["name"] == "observe"));
         assert!(
@@ -287,7 +292,14 @@ async fn three_protocols_share_warm_turns_pricing_and_the_next_dispatch_limit() 
             "gemini",
             "gemini-live",
             "gemini-4-live",
-            "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+            GEMINI_LIVE_PATH,
+            12,
+        ),
+        (
+            "gemini",
+            "gemini-live",
+            "gemini-live-1",
+            GEMINI_LIVE_PATH,
             12,
         ),
     ] {
@@ -319,11 +331,19 @@ async fn three_protocols_share_warm_turns_pricing_and_the_next_dispatch_limit() 
             Some(if gemini { "google" } else { "bearer" }),
         )
         .await;
-        let tools = if gemini {
+        let (tools, instructions) = if gemini {
             let setup = read(&mut ws).await;
-            assert_eq!(setup["setup"]["model"], "models/gemini-4-live");
+            let setup = &setup["setup"];
+            assert_eq!(setup["model"], format!("models/{model}"));
+            assert_eq!(
+                setup["generationConfig"]["speechConfig"],
+                json!({"languageCode":"pt-BR"})
+            );
             send(&mut ws, json!({"setupComplete":{}})).await;
-            setup["setup"]["tools"][0]["functionDeclarations"].clone()
+            (
+                setup["tools"][0]["functionDeclarations"].clone(),
+                setup["systemInstruction"]["parts"][0]["text"].clone(),
+            )
         } else {
             let session = configure(&mut ws).await;
             if kind == "qwen" {
@@ -332,8 +352,28 @@ async fn three_protocols_share_warm_turns_pricing_and_the_next_dispatch_limit() 
                 assert_eq!(session["id_slot"], 3);
                 assert_eq!(session["prompt_cache_key"], "fixed");
             }
-            session["tools"].clone()
+            (session["tools"].clone(), session["instructions"].clone())
         };
+        let instructions = instructions.as_str().unwrap();
+        for term in [
+            "LowFly",
+            "Windows",
+            "Explorador de Arquivos",
+            "element_id",
+            "[0,1]",
+            "semantic_action",
+            "launch_app",
+            "open_url",
+            "focus_window",
+            "close_window",
+            "browser_tab",
+            "clipboard_paste",
+            "janela ativa",
+            "nova captura",
+            "pt-BR",
+        ] {
+            assert!(instructions.contains(term), "{model} missing {term}");
+        }
         assert!(
             tools
                 .as_array()
@@ -375,6 +415,64 @@ async fn three_protocols_share_warm_turns_pricing_and_the_next_dispatch_limit() 
     }
 }
 
+#[tokio::test]
+async fn gemini_live_configures_compression_activity_and_compatible_speech_in_guide_mode() {
+    for (model, language, pt_br) in [
+        ("gemini-live-1", "pt-BR", true),
+        ("gemini-4-live", "pt", true),
+        ("gemini-live-1", "auto", false),
+        ("gemini-4-live", "es-ES", false),
+        (
+            "gemini-2.5-flash-native-audio-preview-12-2025",
+            "pt-BR",
+            false,
+        ),
+        ("custom", "pt-BR", false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bundle = models(
+            &listener,
+            "gemini",
+            "gemini-live",
+            "",
+            &format!("model='{model}'\nlanguage='{language}'"),
+            r#"brain="peer""#,
+            &SessionMeter::new(None),
+        );
+        let mut client = Client::open(bundle, context(ExecutionMode::Guide));
+        let mut ws = accept(&listener, GEMINI_LIVE_PATH, None).await;
+        let frame = read(&mut ws).await;
+        let setup = &frame["setup"];
+        assert_eq!(
+            setup["contextWindowCompression"],
+            json!({"slidingWindow": {}})
+        );
+        assert_eq!(
+            setup["realtimeInputConfig"],
+            json!({
+                "automaticActivityDetection": {"disabled": false},
+                "activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
+                "turnCoverage": "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO"
+            })
+        );
+        assert_eq!(
+            setup["generationConfig"].get("speechConfig"),
+            pt_br.then(|| json!({"languageCode":"pt-BR"})).as_ref(),
+            "{model} {language}"
+        );
+        let instructions = setup["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(instructions.contains("Guide the user"));
+        assert!(!instructions.contains("semantic_action"));
+        send(&mut ws, json!({"setupComplete":{}})).await;
+        assert!(matches!(
+            client.next().await,
+            BrainEvent::EpochStarted { .. }
+        ));
+    }
+}
+
 async fn gemini_with_early_turn_complete() -> (Client, Socket) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let models = models(
@@ -387,12 +485,7 @@ async fn gemini_with_early_turn_complete() -> (Client, Socket) {
         &SessionMeter::new(None),
     );
     let mut client = Client::open(models, context(ExecutionMode::Standard));
-    let mut ws = accept(
-        &listener,
-        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
-        Some("google"),
-    )
-    .await;
+    let mut ws = accept(&listener, GEMINI_LIVE_PATH, Some("google")).await;
     assert_eq!(
         read(&mut ws).await["setup"]["model"],
         "models/gemini-4-live"
@@ -751,6 +844,7 @@ async fn standalone_realtime_speech_commits_once_without_creating_a_model_respon
             "transcribe"
         );
         assert!(session.get("tools").is_none());
+        assert!(session.get("instructions").is_none());
         assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
         assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.commit");
         send(

@@ -4,7 +4,10 @@ use std::future::Future;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    desktop::{FocusCandidate, FocusMatch, Primitive, WindowInfo, focus::pick_focus_window},
+    desktop::{
+        ElementActuation, FocusCandidate, FocusMatch, MouseButton, Primitive, WindowInfo,
+        focus::pick_focus_window,
+    },
     models::{Check, Ctx, Decider, Motor, MotorGoal, OsPredicate, Verify, motor::telemetry},
     overlay::{
         ConfirmPreview, HudContext, HudPresentation, PillState, ReviewPrompt, Scene,
@@ -516,15 +519,54 @@ impl Work {
         }
         *before = fresh;
 
-        let receipt = if request.action == "close" && request.index.is_some() {
-            let select =
-                browser_chord("select", request.index).expect("validated browser tab selection");
-            self.apply(before, Primitive::Key { chord: select }).await?;
-            self.wait(async {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                Ok::<_, ModelError>(())
-            })
-            .await?;
+        let receipt = if request.action == "select" {
+            let selected = self
+                .wait(self.desktop.select_browser_tab(
+                    &chosen.id,
+                    request.index.map(usize::from),
+                    None,
+                ))
+                .await?;
+            if selected {
+                Receipt {
+                    observation_id: before.observation_id,
+                    started_at,
+                    completed_at: Instant::now(),
+                }
+            } else {
+                let Some(chord) = browser_chord(&request.action, request.index) else {
+                    return Ok(ResultMsg::Failed("Unsupported browser tab action".into()));
+                };
+                self.apply(before, Primitive::Key { chord }).await?
+            }
+        } else if request.action == "close" && request.index.is_some() {
+            let index = request.index.map(usize::from);
+            let selected = self
+                .wait(self.desktop.select_browser_tab(&chosen.id, index, None))
+                .await?;
+            if !selected {
+                let select = browser_chord("select", request.index)
+                    .expect("validated browser tab selection");
+                self.apply(before, Primitive::Key { chord: select }).await?;
+                self.wait(async {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    Ok::<_, ModelError>(())
+                })
+                .await?;
+                let confirmed_tabs = self
+                    .wait(self.desktop.list_browser_tabs(&chosen.id))
+                    .await?;
+                if !confirmed_tabs.as_ref().is_some_and(|tabs| {
+                    tabs.iter()
+                        .any(|tab| Some(tab.index) == index && tab.selected)
+                }) {
+                    return Ok(ResultMsg::Failed(format!(
+                        "browser_tab failed: could not confirm tab {} selection before closing in \"{}\"",
+                        index.unwrap_or_default(),
+                        chosen.title
+                    )));
+                }
+            }
             let fresh = self.capture(self.capture_request.clone()).await?;
             if let Some(reason) = confirm_foreground(&fresh, &chosen) {
                 return Ok(ResultMsg::Failed(format!(
@@ -560,18 +602,29 @@ impl Work {
             .and_then(crate::models::brain::live_context::format_tabs)
             .map(|summary| format!("; tabs: {summary}"))
             .unwrap_or_default();
-        let observed = match (tabs_before.as_ref(), tabs_after.as_ref()) {
-            (Some(old), Some(new)) if old != new => "; browser tab state changed",
-            _ => "",
-        };
-        Ok(ResultMsg::Verified(Evidence {
-            observation_id: after.observation_id,
-            verdict: Verdict::Confirmed {
+        let verdict = match (tabs_before.as_ref(), tabs_after.as_ref()) {
+            (Some(old), Some(new)) if old == new => Verdict::Uncertain {
                 reason: format!(
-                    "Browser tab {} sent to confirmed browser window \"{}\" ({}){observed}{tab_summary}",
+                    "Browser tab {} was sent to \"{}\" ({}), but no change was observed in tabs{tab_summary}",
                     request.action, chosen.title, chosen.id
                 ),
             },
+            (Some(_), Some(_)) => Verdict::Confirmed {
+                reason: format!(
+                    "Browser tab {} confirmed in \"{}\" ({}); browser tab state changed{tab_summary}",
+                    request.action, chosen.title, chosen.id
+                ),
+            },
+            _ => Verdict::Confirmed {
+                reason: format!(
+                    "Browser tab {} sent to confirmed browser window \"{}\" ({}){tab_summary}",
+                    request.action, chosen.title, chosen.id
+                ),
+            },
+        };
+        Ok(ResultMsg::Verified(Evidence {
+            observation_id: after.observation_id,
+            verdict,
             elapsed: started_at.elapsed(),
         }))
     }
@@ -1288,21 +1341,59 @@ impl Work {
                     None
                 };
                 let pin = pin.or(element_pin.as_ref());
-                let action = Self::bind_action_elements(action, &before)?;
-                effect = match &action {
-                    Action::Click { .. } => "The requested target was clicked.",
-                    Action::Drag { .. } => "The item moved to its destination.",
-                    Action::Scroll { .. } => "The target scrolled.",
-                    _ => "",
-                }
-                .into();
-                grounded = true;
-                match self
-                    .drive_fresh(&mut before, motion::goal(action)?, pin)
-                    .await?
+                let native_target = if let Action::Click {
+                    target: Target::Element { id, .. },
+                    button: MouseButton::Left,
+                    count: 1,
+                } = &action
                 {
-                    Ok(result) => result,
-                    Err(reason) => return Ok(ResultMsg::Failed(reason)),
+                    let elements = crate::models::som_elements(&before);
+                    if let Some(element) = elements.into_iter().find(|item| item.id == *id) {
+                        let bounds = element.bounds;
+                        let actuated = self
+                            .wait(self.desktop.actuate_ui_element(ElementActuation {
+                                uia_key: element.uia_key,
+                                bounds,
+                                role: element.role,
+                                name: element.name,
+                                text: None,
+                            }))
+                            .await?;
+                        if actuated { Some(bounds) } else { None }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(bounds) = native_target {
+                    effect = "The requested target was clicked.".into();
+                    grounded = true;
+                    (
+                        Receipt {
+                            observation_id: before.observation_id,
+                            started_at,
+                            completed_at: Instant::now(),
+                        },
+                        Some(bounds),
+                    )
+                } else {
+                    let action = Self::bind_action_elements(action, &before)?;
+                    effect = match &action {
+                        Action::Click { .. } => "The requested target was clicked.",
+                        Action::Drag { .. } => "The item moved to its destination.",
+                        Action::Scroll { .. } => "The target scrolled.",
+                        _ => "",
+                    }
+                    .into();
+                    grounded = true;
+                    match self
+                        .drive_fresh(&mut before, motion::goal(action)?, pin)
+                        .await?
+                    {
+                        Ok(result) => result,
+                        Err(reason) => return Ok(ResultMsg::Failed(reason)),
+                    }
                 }
             }
             Update::Block(_) => {

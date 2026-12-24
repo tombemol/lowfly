@@ -18,7 +18,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{DesktopError, PILL_PROPERTY, window_class};
+use super::{DesktopError, PILL_PROPERTY, uia, window_class};
 use crate::desktop::focus::{FocusCandidate, executable_basename};
 
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -33,7 +33,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn is_window_cloaked(hwnd: HWND) -> bool {
+pub(super) fn is_window_cloaked(hwnd: HWND) -> bool {
     let mut cloaked: u32 = 0;
     let hr = unsafe {
         DwmGetWindowAttribute(
@@ -245,9 +245,10 @@ pub(super) async fn focus_window_by_id(id: &str) -> Result<bool, DesktopError> {
         .map_err(|error| DesktopError::Backend(error.to_string()))?
 }
 
-fn close_hwnd(raw: usize, id: &str) -> Result<bool, DesktopError> {
-    let hwnd = raw as HWND;
-    unsafe {
+async fn close_hwnd(raw: usize, id: &str) -> Result<bool, DesktopError> {
+    let mut pid = 0;
+    let posted = unsafe {
+        let hwnd = raw as HWND;
         if IsWindow(hwnd) == 0 {
             return Err(DesktopError::Backend(format!(
                 "close_window failed: window {id} does not exist"
@@ -258,31 +259,30 @@ fn close_hwnd(raw: usize, id: &str) -> Result<bool, DesktopError> {
                 "refusing to close LowFly HUD window {id}"
             )));
         }
-        PostMessageW(hwnd, WM_CLOSE, 0, 0);
-    }
-
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
+    };
     let deadline = Instant::now() + Duration::from_millis(500);
+    // A successful post may still prompt for confirmation. Never send a
+    // second close in that case or treat hiding the window as destruction.
+    if !posted && pid != 0 {
+        uia::close_window(raw, pid).await;
+    }
     loop {
-        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 } || is_window_cloaked(hwnd) {
+        if unsafe { IsWindow(raw as HWND) == 0 } {
             return Ok(true);
         }
         if Instant::now() >= deadline {
             return Ok(false);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 pub(super) async fn close_window_by_id(id: &str) -> Result<bool, DesktopError> {
     let raw = parse_hwnd_id(id)
         .ok_or_else(|| DesktopError::InvalidInput(format!("Invalid Windows window ID: {id}")))?;
-    let id_owned = id.to_owned();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    tokio::task::spawn_blocking(move || {
-        let _ = tx.send(close_hwnd(raw, &id_owned));
-    });
-    rx.await
-        .map_err(|error| DesktopError::Backend(error.to_string()))?
+    close_hwnd(raw, id).await
 }
 
 #[link(name = "kernel32")]
@@ -315,10 +315,41 @@ mod tests {
         assert_eq!(parse_hwnd_id("not-a-handle"), None);
     }
 
-    #[test]
-    fn close_window_rejects_invalid_handles_and_lowfly_hud_windows() {
+    #[tokio::test]
+    async fn queued_close_does_not_count_a_hidden_but_live_window_as_closed() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows_sys::core::w;
+
+        // This thread owns the window and deliberately doesn't dispatch WM_CLOSE.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let closed = close_hwnd(hwnd as usize, &format!("{hwnd:p}")).await;
+        unsafe { DestroyWindow(hwnd) };
+        assert!(!closed.unwrap());
+    }
+
+    #[tokio::test]
+    async fn close_window_rejects_invalid_handles_and_lowfly_hud_windows() {
         assert!(matches!(
-            close_hwnd(usize::MAX, "invalid"),
+            close_hwnd(usize::MAX, "invalid").await,
             Err(DesktopError::Backend(message)) if message.contains("does not exist")
         ));
 
@@ -352,7 +383,7 @@ mod tests {
             "could not mark test window as LowFly HUD"
         );
         assert!(matches!(
-            close_hwnd(hwnd as usize, &id),
+            close_hwnd(hwnd as usize, &id).await,
             Err(DesktopError::InvalidInput(message)) if message.contains("LowFly HUD")
         ));
         assert_ne!(unsafe { IsWindow(hwnd) }, 0, "HUD test window was closed");

@@ -10,7 +10,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 const MAX_TABS: usize = 8;
 const MAX_WINDOWS: usize = 8;
-const MAX_CONTROLS: usize = 50;
+const MAX_CONTROLS: usize = 32;
 const MAX_TEXT_CHARS: usize = 60;
 
 /// Desktop details to include as compact, observational context.
@@ -59,13 +59,19 @@ pub(crate) fn format_observation_context(
     extra_hash: &mut Option<u64>,
 ) -> Option<String> {
     let elements = crate::models::som_elements(observation);
+    let header = format_active_window_line(observation);
+    if header.is_none() && elements.is_empty() {
+        return None;
+    }
     let live_summary = format_context(&LiveDesktopContext {
         active_window: observation.active_window.as_ref(),
         windows: &[],
         tabs: &[],
         ui_elements: &elements,
     });
-    let header = format_active_window_line(observation)?;
+    let header = header.unwrap_or_else(|| {
+        "Desktop context (reference only): active foreground window app=\"unknown\", title=\"unknown\", id/HWND=\"unknown\".".to_owned()
+    });
     Some(
         match live_summary
             .filter(|extra| !elements.is_empty() && should_emit_context(extra_hash, extra))
@@ -143,7 +149,7 @@ pub(crate) fn format_context(ctx: &LiveDesktopContext<'_>) -> Option<String> {
         .filter(|element| element.interactive && element.enabled)
         .take(MAX_CONTROLS)
         .map(|element| {
-            let mut flags = Vec::new();
+            let mut flags = vec!["enabled"];
             if element.focused {
                 flags.push("focused");
             }
@@ -295,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn caps_tabs_windows_and_controls() {
+    fn caps_tabs_windows_and_controls_to_a_compact_budget() {
         let tabs: Vec<_> = (1..=10)
             .map(|index| (index, format!("Tab {index}"), index == 3))
             .collect();
@@ -315,8 +321,8 @@ mod tests {
         assert!(!rendered.contains("\"Tab 9\""));
         assert!(rendered.contains("\"window-8\" \"Window 8\""));
         assert!(!rendered.contains("\"window-9\""));
-        assert!(rendered.contains("#50 \"button\" \"Control 50\""));
-        assert!(!rendered.contains("#51 "));
+        assert!(rendered.contains("#32 \"button\" \"Control 32\""));
+        assert!(!rendered.contains("#33 "));
     }
 
     #[test]
@@ -336,8 +342,54 @@ mod tests {
 
         let rendered = format_context(&ctx).unwrap();
         assert!(rendered.contains("\"Interactive\""));
+        assert!(
+            rendered.contains("#1 \"button\" \"Interactive\" [enabled, focused, not-editable]")
+        );
         assert!(!rendered.contains("\"Disabled\""));
         assert!(!rendered.contains("\"Passive\""));
+    }
+
+    #[test]
+    fn observation_context_omits_empty_observations_and_formats_present_windows() {
+        use crate::desktop::{Observation, UiElement};
+        use std::sync::Arc;
+        use tokio::time::Instant;
+
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 20,
+        };
+        let empty = Observation {
+            observation_id: 1,
+            captured_at: Instant::now(),
+            bounds,
+            frame: Arc::new(image::RgbaImage::new(20, 20)),
+            monitors: vec![],
+            active_window: None,
+            pointer: None,
+            ui_elements: vec![],
+            redacted_regions: vec![],
+        };
+
+        let mut hash = None;
+        assert_eq!(format_observation_context(&empty, &mut hash), None);
+
+        let with_window = Observation {
+            active_window: Some(window("Settings")),
+            ui_elements: vec![UiElement {
+                name: Some("Save".into()),
+                control_type: Some(50000),
+                bounds: Some(bounds),
+                is_enabled: Some(true),
+                ..Default::default()
+            }],
+            ..empty
+        };
+        let rendered = format_observation_context(&with_window, &mut hash).unwrap();
+        assert!(rendered.contains("title=\"Settings\""));
+        assert!(rendered.contains("#1 \"button\" \"Save\""));
     }
 
     #[test]

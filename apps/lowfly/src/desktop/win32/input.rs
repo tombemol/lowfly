@@ -137,15 +137,30 @@ pub(super) fn move_to(x: i32, y: i32) -> Result<(), DesktopError> {
 }
 
 pub(super) fn button(button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
-    let flags = match (button, pressed) {
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    mouse_at(
+        0,
+        0,
+        0,
+        button_flags(button, pressed, swapped),
+        click_time(pressed),
+    )
+}
+
+fn button_flags(button: MouseButton, pressed: bool, swapped: bool) -> MOUSE_EVENT_FLAGS {
+    let physical = match (button, swapped) {
+        (MouseButton::Left, true) => MouseButton::Right,
+        (MouseButton::Right, true) => MouseButton::Left,
+        _ => button,
+    };
+    match (physical, pressed) {
         (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
         (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
         (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
         (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
         (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
         (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
-    };
-    mouse_at(0, 0, 0, flags, click_time(pressed))
+    }
 }
 
 pub(super) fn wheel(delta: i32) -> Result<(), DesktopError> {
@@ -509,6 +524,22 @@ pub(super) fn events() -> BoxStream<'static, Result<InputEvent, DesktopError>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swapped_buttons_use_opposite_physical_flags_for_both_edges() {
+        use MouseButton::*;
+        for (button, swapped, down, up) in [
+            (Left, false, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            (Right, false, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            (Left, true, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            (Right, true, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            (Middle, true, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            (Middle, false, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        ] {
+            assert_eq!(button_flags(button, true, swapped), down);
+            assert_eq!(button_flags(button, false, swapped), up);
+        }
+    }
 
     #[test]
     fn injected_flags_and_own_marker_each_identify_synthetic_events() {

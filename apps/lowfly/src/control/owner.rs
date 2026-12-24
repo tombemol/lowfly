@@ -375,7 +375,7 @@ impl Owner {
                         self.pause_with_error(error).await;
                     }
                     TurnWork::Job(work, completion) => {
-                        let work = *work;
+                        let mut work = *work;
                         self.record_work(&work);
                         self.job = None;
                         self.active_command = None;
@@ -410,6 +410,8 @@ impl Owner {
                             }
                         } else {
                             self.last = work.last;
+                            work.capture_request.include_ui_tree =
+                                self.config.capture.include_ui_tree;
                             self.capture_request = work.capture_request;
                             self.status.observation_id = self.last.as_ref().map(|o| o.observation_id);
                             self.client_observation = None;
@@ -1074,14 +1076,18 @@ impl Owner {
     }
 
     fn work_for(&self, reply: &Destination) -> Work {
-        if reply.caller.is_some() && self.client_observation.is_some() {
+        let mut work = if reply.caller.is_some() && self.client_observation.is_some() {
             Work {
                 capture_request: self.target_capture(reply),
                 ..self.client_work()
             }
         } else {
             self.work()
+        };
+        if reply.tool.is_some() && work.ctx.execution_mode != ExecutionMode::Guide {
+            work.capture_request.include_ui_tree = true;
         }
+        work
     }
 
     fn work(&self) -> Work {

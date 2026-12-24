@@ -373,14 +373,21 @@ impl Driver for Win32Desktop {
             if hwnd.is_null() {
                 return Ok(None);
             }
-            let mut title = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
-            let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+            let app = focus::window_process_name(hwnd).or_else(|| window_class(hwnd));
+            let title =
+                if let Some(vault) = app.as_deref().filter(|name| uia::is_password_manager(name)) {
+                    vault.to_owned()
+                } else {
+                    let mut title = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
+                    let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+                    String::from_utf16_lossy(&title[..length as usize])
+                };
             let mut bounds = RECT::default();
             Ok(Some(WindowInfo {
                 editable: focused_editable(hwnd),
                 id: format!("{hwnd:p}"),
-                title: String::from_utf16_lossy(&title[..length as usize]),
-                app: focus::window_process_name(hwnd).or_else(|| window_class(hwnd)),
+                title,
+                app,
                 bounds: (GetWindowRect(hwnd, &mut bounds) != 0).then(|| rect(bounds)),
                 process_id: {
                     let (pid, _) = probe::owner_of(probe::hwnd_from_raw(hwnd as isize));
@@ -461,6 +468,10 @@ impl Driver for Win32Desktop {
         focus::close_window_by_id(id).await
     }
 
+    async fn actuate_ui_element(&self, target: ElementActuation) -> Result<bool, DesktopError> {
+        uia::actuate_ui_element(target).await
+    }
+
     async fn list_browser_tabs(
         &self,
         window_id: &str,
@@ -469,6 +480,18 @@ impl Driver for Win32Desktop {
             return Ok(None);
         };
         uia::list_browser_tabs(raw).await
+    }
+
+    async fn select_browser_tab(
+        &self,
+        window_id: &str,
+        index: Option<usize>,
+        title: Option<&str>,
+    ) -> Result<bool, DesktopError> {
+        let Some(raw) = focus::parse_hwnd_id(window_id) else {
+            return Ok(false);
+        };
+        uia::select_browser_tab(raw, index, title).await
     }
 }
 

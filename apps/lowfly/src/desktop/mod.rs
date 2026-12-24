@@ -178,6 +178,14 @@ pub trait DesktopBackend: Send + Sync {
     fn close_window_by_id(&self, _id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
         Box::pin(async { Ok(false) })
     }
+    /// Try a native action on the observed control. A missing control or
+    /// pattern returns `Ok(false)`. A privacy refusal is an error.
+    fn actuate_ui_element(
+        &self,
+        _target: ElementActuation,
+    ) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        Box::pin(async { Ok(false) })
+    }
     /// Read the visible browser tabs for a previously identified window,
     /// ordered from index 1. Returns `Ok(None)` when the backend or its UI
     /// inspection path is unavailable.
@@ -187,6 +195,26 @@ pub trait DesktopBackend: Send + Sync {
     ) -> BoxFuture<'_, Result<Option<Vec<BrowserTabInfo>>, DesktopError>> {
         Box::pin(async { Ok(None) })
     }
+    /// Select and confirm a visible tab by one-based index or partial title.
+    fn select_browser_tab(
+        &self,
+        _window_id: &str,
+        _index: Option<usize>,
+        _title: Option<&str>,
+    ) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+/// Identity and physical desktop bounds from the same numbered observation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElementActuation {
+    pub uia_key: String,
+    pub bounds: Rect,
+    pub role: String,
+    pub name: String,
+    /// Set a value instead of activating the control, including an empty value.
+    pub text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

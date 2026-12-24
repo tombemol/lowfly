@@ -100,13 +100,22 @@ fn pt_br_action_copy_is_natural_and_shared_english_copy_matches_catalog() {
 
     let en = I18nCatalog::default();
     assert_eq!(deskdive::ui_copy::STATUS_READY, en.text(StatusReady));
-    assert_eq!(deskdive::ui_copy::STATUS_LISTENING, en.text(StatusListening));
+    assert_eq!(
+        deskdive::ui_copy::STATUS_LISTENING,
+        en.text(StatusListening)
+    );
     assert_eq!(deskdive::ui_copy::STATUS_RUNNING, en.text(StatusRunning));
     assert_eq!(deskdive::ui_copy::STATUS_PAUSED, en.text(StatusPaused));
     assert_eq!(deskdive::ui_copy::STATUS_EDITING, en.text(StatusEditing));
-    assert_eq!(deskdive::ui_copy::STATUS_REVIEWING, en.text(StatusReviewing));
+    assert_eq!(
+        deskdive::ui_copy::STATUS_REVIEWING,
+        en.text(StatusReviewing)
+    );
     assert_eq!(deskdive::ui_copy::STATUS_TERMINATED, en.text(StatusStopped));
-    assert_eq!(deskdive::ui_copy::PLACEHOLDER_INPUT, en.text(PlaceholderInput));
+    assert_eq!(
+        deskdive::ui_copy::PLACEHOLDER_INPUT,
+        en.text(PlaceholderInput)
+    );
     assert_eq!(deskdive::ui_copy::BTN_STOP, en.text(BtnStop));
     assert_eq!(deskdive::ui_copy::BTN_RESUME, en.text(BtnResume));
     assert_eq!(deskdive::ui_copy::BTN_CONFIRM, en.text(BtnConfirm));
@@ -160,6 +169,40 @@ fn shaped_prompts_resize_and_wrap_without_losing_text() {
         }
         assert_eq!(wrap_text(&mut fonts, "a\n\nb", 16., 100.).0, ["a", "", "b"]);
     }
+}
+
+#[test]
+fn gemini_live_1_discounts_only_cached_input_and_rounds_once() {
+    let mut usage = Usage {
+        text_input_tokens: 1000,
+        image_input_tokens: 1000,
+        audio_input_tokens: 1000,
+        text_output_tokens: 1000,
+        audio_output_tokens: 1000,
+        ..Default::default()
+    };
+    let quote = |usage: &Usage| quote_micro_usd("gemini-live", "gemini-live-1", usage);
+    assert_eq!(quote(&usage), Some(21_250));
+    usage.cached_audio_input_tokens = 500;
+    assert_eq!(quote(&usage), Some(19_825));
+    usage.cached_input_tokens = 3000;
+    usage.cached_text_input_tokens = 1000;
+    usage.cached_image_input_tokens = 1000;
+    usage.cached_audio_input_tokens = 1000;
+    // Cached input costs 37.5 + 50 + 150 micro-USD. Output still costs 16,500.
+    assert_eq!(quote(&usage), Some(16_738));
+    assert_eq!(
+        quote_micro_usd("gemini", "gemini-4-live", &usage),
+        Some(21_250)
+    );
+    assert_eq!(
+        quote(&Usage {
+            input_tokens: 1000,
+            cached_input_tokens: 400,
+            ..Default::default()
+        }),
+        Some(465)
+    );
 }
 
 #[test]

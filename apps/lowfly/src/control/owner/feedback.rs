@@ -356,6 +356,33 @@ impl DesktopBackend for ActionFeedback {
     fn focus_window_by_id(&self, id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
         self.desktop.focus_window_by_id(id)
     }
+
+    fn close_window_by_id(&self, id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        self.desktop.close_window_by_id(id)
+    }
+
+    fn actuate_ui_element(
+        &self,
+        target: crate::desktop::ElementActuation,
+    ) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        self.desktop.actuate_ui_element(target)
+    }
+
+    fn list_browser_tabs(
+        &self,
+        window_id: &str,
+    ) -> BoxFuture<'_, Result<Option<Vec<crate::desktop::BrowserTabInfo>>, DesktopError>> {
+        self.desktop.list_browser_tabs(window_id)
+    }
+
+    fn select_browser_tab(
+        &self,
+        window_id: &str,
+        index: Option<usize>,
+        title: Option<&str>,
+    ) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        self.desktop.select_browser_tab(window_id, index, title)
+    }
 }
 
 // Never echo a run of printable keys, even if it was submitted as a chord.

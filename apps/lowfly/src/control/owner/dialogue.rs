@@ -1289,7 +1289,10 @@ impl Owner {
             _ => None,
         };
         let mut work = self.work();
-        let request = self.config.capture.clone();
+        let mut request = self.config.capture.clone();
+        if work.ctx.execution_mode != ExecutionMode::Guide {
+            request.include_ui_tree = true;
+        }
         let scene = self.scene();
         let context = self.hud_context();
         let cues = self.feedback();

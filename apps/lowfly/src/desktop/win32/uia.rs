@@ -1,7 +1,8 @@
-//! UI Automation password discovery. All COM and HWND work stays on one MTA.
+//! UI Automation inspection and actions. COM interfaces stay on their MTA worker.
 
 use std::{
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -11,7 +12,7 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{GetLastError, HWND, LPARAM, RECT, SetLastError, WIN32_ERROR},
+        Foundation::{GetLastError, HWND, LPARAM, POINT, RECT, SetLastError, WIN32_ERROR},
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -21,32 +22,39 @@ use windows::{
         },
         UI::{
             Accessibility::{
-                CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-                IUIAutomationSelectionItemPattern, TreeScope, TreeScope_Children,
-                TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-                UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
-                UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-                UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HelpTextPropertyId,
-                UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_IsEnabledPropertyId,
-                UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
-                UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
-                UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId,
-                UIA_ScrollBarControlTypeId, UIA_SelectionItemPatternId, UIA_SeparatorControlTypeId,
-                UIA_SliderControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
-                UIA_ThumbControlTypeId, UIA_WindowIsModalPropertyId,
+                CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+                ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationCacheRequest,
+                IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+                IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern,
+                IUIAutomationTogglePattern, IUIAutomationValuePattern, IUIAutomationWindowPattern,
+                TreeScope, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
+                UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+                UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId,
+                UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+                UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId,
+                UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+                UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId,
+                UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID,
+                UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
+                UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
+                UIA_SelectionItemPatternId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
+                UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_ThumbControlTypeId,
+                UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+                UIA_WindowIsModalPropertyId, UIA_WindowPatternId,
             },
             WindowsAndMessaging::{
                 EnumChildWindows, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-                IsWindowVisible,
+                IsIconic, IsWindowVisible,
             },
         },
     },
-    core::{BOOL, HRESULT},
+    core::{BOOL, BSTR, HRESULT},
 };
 
-use super::{PhysicalPixels, probe};
+use super::{PhysicalPixels, focus, probe};
 use crate::desktop::{
-    BrowserTabInfo, DesktopError, Rect, RedactedRegion, RedactionReason, UiElement, capture_plan,
+    BrowserTabInfo, DesktopError, ElementActuation, Rect, RedactedRegion, RedactionReason,
+    UiElement, capture_plan,
     uia_plan::{self, PasswordPlan},
 };
 
@@ -55,7 +63,8 @@ const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const MAX_ELEMENTS: usize = 400;
 const MAX_DEPTH: usize = 16;
 const INSPECTION_TIMEOUT: Duration = Duration::from_secs(12);
-const TREE_TIME_BUDGET: Duration = Duration::from_millis(900);
+const TREE_TIME_BUDGET: Duration = Duration::from_millis(450);
+const ACTION_TIME_BUDGET: Duration = Duration::from_millis(450);
 const BROWSER_TABS_TIME_BUDGET: Duration = Duration::from_millis(250);
 const MAX_BROWSER_TABS: usize = 24;
 static INSPECTION_BUSY: AtomicBool = AtomicBool::new(false);
@@ -127,27 +136,26 @@ pub(super) fn inspect(
     include_tree: bool,
     target: Option<(u32, u64)>,
 ) -> Result<(Vec<UiElement>, Vec<RedactedRegion>), DesktopError> {
-    let lease = acquire_capture_inspection()?;
+    run_inspection(&INSPECTION_BUSY, INSPECTION_TIMEOUT, move || {
+        inspect_on_worker(bounds, include_tree, target)
+    })
+}
+
+fn run_inspection<T: Send + 'static>(
+    busy: &'static AtomicBool,
+    timeout: Duration,
+    inspect: impl FnOnce() -> Result<T, DesktopError> + Send + 'static,
+) -> Result<T, DesktopError> {
+    // The caller owns the lease. Even a provider stuck inside COM cannot
+    // retain it after timeout or clear a subsequent caller's lease.
+    let _lease = InspectionLease::acquire(busy)?;
     let (send, receive) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("lowfly-uia-mta".into())
         .spawn(move || {
-            let result = inspect_on_worker(bounds, include_tree, target);
-            drop(lease);
-            let _ = send.send(result);
+            let _ = send.send(inspect());
         })
         .map_err(|error| DesktopError::Unavailable(format!("UIA worker: {error}")))?;
-    receive_inspection(receive, INSPECTION_TIMEOUT)
-}
-
-fn acquire_capture_inspection() -> Result<InspectionLease, DesktopError> {
-    InspectionLease::acquire(&INSPECTION_BUSY)
-}
-
-fn receive_inspection<T>(
-    receive: mpsc::Receiver<Result<T, DesktopError>>,
-    timeout: Duration,
-) -> Result<T, DesktopError> {
     receive.recv_timeout(timeout).map_err(|error| match error {
         mpsc::RecvTimeoutError::Timeout => {
             DesktopError::Unavailable("UI Automation inspection timed out".into())
@@ -158,73 +166,523 @@ fn receive_inspection<T>(
     })?
 }
 
-/// Query tab labels on a short-lived MTA worker. UIA calls can block inside an
-/// application provider, so callers get `None` on contention or timeout while
-/// the worker retains its inspection lease until its COM work actually ends.
+// No COM reference crosses threads. Discovery can block in an application
+// provider, so abandon late results and check the receiver before acting.
+async fn on_mta<T: Send + 'static>(
+    budget: Duration,
+    work: impl FnOnce(&IUIAutomation, &dyn Fn() -> bool) -> T + Send + 'static,
+) -> Option<T> {
+    let deadline = Instant::now() + budget;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    thread::Builder::new()
+        .name("lowfly-uia-control-mta".into())
+        .spawn(move || {
+            let Ok(_apartment) = Apartment::enter() else {
+                return;
+            };
+            let Ok(_pixels) = PhysicalPixels::enter() else {
+                return;
+            };
+            let Ok(automation) = automation() else { return };
+            let expired = || Instant::now() >= deadline || send.is_closed();
+            if !expired() {
+                let result = work(&automation, &expired);
+                let _ = send.send(result);
+            }
+        })
+        .ok()?;
+    tokio::time::timeout_at(deadline.into(), receive)
+        .await
+        .ok()?
+        .ok()
+}
+
+fn automation() -> Result<IUIAutomation, DesktopError> {
+    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(|error| {
+        DesktopError::Unavailable(format!("UI Automation initialization: {error}"))
+    })
+}
+
+struct Action<'a> {
+    expired: &'a dyn Fn() -> bool,
+    issued: &'a AtomicBool,
+}
+
+impl Action<'_> {
+    fn dispatch(&self, call: impl FnOnce() -> windows::core::Result<()>) -> bool {
+        !(self.expired)() && !self.issued.swap(true, Ordering::AcqRel) && call().is_ok()
+    }
+}
+
+async fn run_action(
+    work: impl FnOnce(&IUIAutomation, &Action<'_>) -> Result<bool, DesktopError> + Send + 'static,
+) -> Result<bool, DesktopError> {
+    let issued = Arc::new(AtomicBool::new(false));
+    let worker = issued.clone();
+    let result = on_mta(ACTION_TIME_BUDGET, move |automation, expired| {
+        work(
+            automation,
+            &Action {
+                expired,
+                issued: &worker,
+            },
+        )
+    })
+    .await;
+    match result {
+        Some(result) => result,
+        // Race the worker for the right to dispatch. A timeout after dispatch
+        // is indeterminate. A fallback click could repeat a non-idempotent action.
+        None if issued.swap(true, Ordering::AcqRel) => Err(DesktopError::Backend(
+            "UI Automation action was sent but could not be confirmed".into(),
+        )),
+        None => Ok(false),
+    }
+}
+
+pub(super) async fn close_window(raw: usize, pid: u32) {
+    let _ = run_action(move |automation, action| {
+        let hwnd = HWND(raw as *mut _);
+        let Ok(element) = (unsafe { automation.ElementFromHandle(hwnd) }) else {
+            return Ok(false);
+        };
+        let Ok(pattern) = (unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId)
+        }) else {
+            return Ok(false);
+        };
+        let mut current_pid = 0;
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                hwnd.0,
+                &mut current_pid,
+            );
+            if current_pid != pid
+                || !windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(
+                    hwnd.0,
+                    super::PILL_PROPERTY,
+                )
+                .is_null()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(action.dispatch(|| unsafe { pattern.Close() }))
+    })
+    .await;
+}
+
+struct ElementKey<'a> {
+    process_id: u32,
+    automation_id: &'a str,
+    control_type: i32,
+}
+
+impl<'a> ElementKey<'a> {
+    fn parse(target: &'a ElementActuation) -> Option<Self> {
+        // som_elements does not escape colons in either string. Match the
+        // known geometry and name suffix first, then split the ID from the right.
+        let Rect {
+            x,
+            y,
+            width,
+            height,
+        } = target.bounds;
+        let suffix = format!(":{x}:{y}:{width}:{height}:{}", target.name);
+        let (pid, rest) = target.uia_key.strip_suffix(&suffix)?.split_once(':')?;
+        let (automation_id, control_type) = rest.rsplit_once(':')?;
+        let process_id = pid.parse().ok()?;
+        let control_type = control_type.parse().ok()?;
+        (process_id != 0 && control_type > 0 && width > 0 && height > 0).then_some(Self {
+            process_id,
+            automation_id,
+            control_type,
+        })
+    }
+}
+
+fn window_for_process<'a>(windows: &'a [probe::Window], pid: u32) -> Option<&'a probe::Window> {
+    windows.iter().find(|window| window.process_id == pid)
+}
+
+fn candidate_matches_and_actuate(
+    item: &IUIAutomationElement,
+    window: &probe::Window,
+    target: &ElementActuation,
+    key: &ElementKey<'_>,
+    action: &Action<'_>,
+) -> Result<Option<bool>, DesktopError> {
+    if unsafe { item.CurrentProcessId() }
+        .ok()
+        .and_then(|id| u32::try_from(id).ok())
+        != Some(key.process_id)
+        || unsafe { item.CurrentControlType() }
+            .ok()
+            .map(|value| value.0)
+            != Some(key.control_type)
+        || unsafe { item.CurrentBoundingRectangle() }
+            .ok()
+            .and_then(rect_from_raw)
+            != Some(target.bounds)
+    {
+        return Ok(None);
+    }
+    if !can_actuate(item)? {
+        return Ok(None);
+    }
+    let (Ok(id), Ok(name)) = (unsafe { item.CurrentAutomationId() }, unsafe {
+        item.CurrentName()
+    }) else {
+        return Ok(None);
+    };
+    let id = id.to_string();
+    let name = name.to_string();
+    let label = if name.trim().is_empty() { &id } else { &name };
+    if id != key.automation_id || *label != target.name {
+        return Ok(None);
+    }
+    // Recheck live window ownership and bounds right before invoking the pattern.
+    if probe::owner_of(window.hwnd) != (key.process_id, window.root)
+        || probe::start_time(key.process_id) != Some(window.process_start_time)
+        || !unsafe { IsWindowVisible(window.hwnd) }.as_bool()
+        || unsafe { IsIconic(window.hwnd) }.as_bool()
+        || unsafe { item.CurrentBoundingRectangle() }
+            .ok()
+            .and_then(rect_from_raw)
+            != Some(target.bounds)
+        || !can_actuate(item)?
+    {
+        return Ok(Some(false));
+    }
+    Ok(Some(actuate_pattern(
+        item,
+        target,
+        key.control_type,
+        action,
+    )))
+}
+
+fn try_actuate_from_point(
+    automation: &IUIAutomation,
+    windows: &[probe::Window],
+    target: &ElementActuation,
+    key: &ElementKey<'_>,
+    action: &Action<'_>,
+) -> Result<Option<bool>, DesktopError> {
+    if (action.expired)() {
+        return Ok(None);
+    }
+    let center = POINT {
+        x: target
+            .bounds
+            .x
+            .saturating_add((target.bounds.width / 2) as i32),
+        y: target
+            .bounds
+            .y
+            .saturating_add((target.bounds.height / 2) as i32),
+    };
+    let Ok(mut current) = (unsafe { automation.ElementFromPoint(center) }) else {
+        return Ok(None);
+    };
+    let walker = unsafe { automation.ControlViewWalker() }.ok();
+    for depth in 0..=3 {
+        if (action.expired)() {
+            return Ok(None);
+        }
+        if let Ok(pid) = unsafe { current.CurrentProcessId() }.and_then(|id| {
+            u32::try_from(id).map_err(|_| windows::core::Error::from(HRESULT(E_INVALIDARG)))
+        }) && let Some(window) = window_for_process(windows, pid)
+            && let Some(outcome) =
+                candidate_matches_and_actuate(&current, window, target, key, action)?
+        {
+            return Ok(Some(outcome));
+        }
+        if depth == 3 {
+            break;
+        }
+        let Some(walker) = walker.as_ref() else {
+            break;
+        };
+        let Ok(parent) = (unsafe { walker.GetParentElement(&current) }) else {
+            break;
+        };
+        current = parent;
+    }
+    Ok(None)
+}
+
+pub(super) async fn actuate_ui_element(target: ElementActuation) -> Result<bool, DesktopError> {
+    run_action(move |automation, action| {
+        let Some(key) = ElementKey::parse(&target) else {
+            return Ok(false);
+        };
+        let Ok(windows) = probe::visible_windows(target.bounds) else {
+            return Ok(false);
+        };
+        let matching_windows: Vec<_> = windows
+            .into_iter()
+            .filter(|window| window.process_id == key.process_id)
+            .collect();
+        for window in &matching_windows {
+            if focus::window_process_name(window.root.0)
+                .as_deref()
+                .is_some_and(is_password_manager)
+            {
+                return Err(DesktopError::InvalidInput(
+                    "refusing to actuate a password manager".into(),
+                ));
+            }
+        }
+        // O(1) hit-test avoids deep subtree walks on large Chromium/desktop trees.
+        if let Some(outcome) =
+            try_actuate_from_point(automation, &matching_windows, &target, &key, action)?
+        {
+            return Ok(outcome);
+        }
+        let Ok(condition) = (unsafe {
+            automation.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(key.control_type),
+            )
+        }) else {
+            return Ok(false);
+        };
+        let cache = cache_request(automation, CACHED_PROPERTIES)?;
+        for window in &matching_windows {
+            if (action.expired)() {
+                break;
+            }
+            let Ok(root) = (unsafe { automation.ElementFromHandle(window.root) }) else {
+                continue;
+            };
+            let Ok(candidates) =
+                (unsafe { root.FindAllBuildCache(TreeScope_Subtree, &condition, &cache) })
+            else {
+                continue;
+            };
+            for ordinal in 0..unsafe { candidates.Length() }.unwrap_or(0) {
+                if (action.expired)() {
+                    return Ok(false);
+                }
+                let Ok(item) = (unsafe { candidates.GetElement(ordinal) }) else {
+                    continue;
+                };
+                if unsafe { item.CachedProcessId() }
+                    .ok()
+                    .and_then(|id| u32::try_from(id).ok())
+                    != Some(key.process_id)
+                    || unsafe { item.CachedBoundingRectangle() }
+                        .ok()
+                        .and_then(rect_from_raw)
+                        != Some(target.bounds)
+                {
+                    continue;
+                }
+                if let Some(outcome) =
+                    candidate_matches_and_actuate(&item, window, &target, &key, action)?
+                {
+                    return Ok(outcome);
+                }
+            }
+        }
+        Ok(false)
+    })
+    .await
+}
+
+fn can_actuate(item: &IUIAutomationElement) -> Result<bool, DesktopError> {
+    // Do not even read identifying strings unless the provider can rule out
+    // password input. A refusal must not trigger a visual typing fallback.
+    if !unsafe { item.CurrentIsPassword() }.is_ok_and(|value| !value.as_bool()) {
+        return Err(DesktopError::InvalidInput(
+            "refusing to actuate a password or unverified control".into(),
+        ));
+    }
+    Ok(
+        unsafe { item.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
+            && unsafe { item.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool()),
+    )
+}
+
+fn select_item(item: &IUIAutomationElement, action: &Action<'_>) -> bool {
+    let Ok(pattern) = (unsafe {
+        item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+    }) else {
+        return false;
+    };
+    action.dispatch(|| unsafe { pattern.Select() })
+        && unsafe { pattern.CurrentIsSelected() }.is_ok_and(|value| value.as_bool())
+}
+
+fn actuate_pattern(
+    item: &IUIAutomationElement,
+    target: &ElementActuation,
+    control_type: i32,
+    action: &Action<'_>,
+) -> bool {
+    if let Some(text) = &target.text {
+        let Ok(pattern) =
+            (unsafe { item.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) })
+        else {
+            return false;
+        };
+        let value = BSTR::from(text.as_str());
+        return action.dispatch(|| unsafe { pattern.SetValue(&value) });
+    }
+
+    let role = target.role.as_str();
+    if [
+        UIA_TabItemControlTypeId.0,
+        UIA_ListItemControlTypeId.0,
+        UIA_TreeItemControlTypeId.0,
+        UIA_RadioButtonControlTypeId.0,
+    ]
+    .contains(&control_type)
+        || matches!(
+            role,
+            "tab"
+                | "tabitem"
+                | "tab_item"
+                | "listitem"
+                | "list_item"
+                | "treeitem"
+                | "tree_item"
+                | "radio"
+                | "radiobutton"
+        )
+    {
+        return select_item(item, action);
+    }
+
+    let toggle =
+        || unsafe { item.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) };
+    let prefer_toggle =
+        control_type == UIA_CheckBoxControlTypeId.0 || matches!(role, "checkbox" | "switch");
+    if prefer_toggle && let Ok(pattern) = toggle() {
+        return action.dispatch(|| unsafe { pattern.Toggle() });
+    }
+    if let Ok(pattern) =
+        unsafe { item.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+    {
+        return action.dispatch(|| unsafe { pattern.Invoke() });
+    }
+    if let Ok(pattern) = unsafe {
+        item.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+    } {
+        if let Ok(state) = unsafe { pattern.CurrentExpandCollapseState() } {
+            if state == ExpandCollapseState_Expanded {
+                return action.dispatch(|| unsafe { pattern.Collapse() });
+            }
+            if state == ExpandCollapseState_Collapsed
+                || state == ExpandCollapseState_PartiallyExpanded
+            {
+                return action.dispatch(|| unsafe { pattern.Expand() });
+            }
+        }
+    }
+    if !prefer_toggle && let Ok(pattern) = toggle() {
+        return action.dispatch(|| unsafe { pattern.Toggle() });
+    }
+    select_item(item, action)
+}
+
 pub(super) async fn list_browser_tabs(
     raw_hwnd: usize,
 ) -> Result<Option<Vec<BrowserTabInfo>>, DesktopError> {
-    if BROWSER_TABS_BUSY
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let Ok(_lease) = InspectionLease::acquire(&BROWSER_TABS_BUSY) else {
         return Ok(None);
-    }
-    let lease = BrowserTabsLease;
-    let (send, receive) = tokio::sync::oneshot::channel();
-    if thread::Builder::new()
-        .name("lowfly-uia-tabs-mta".into())
-        .spawn(move || {
-            let result = browser_tabs_on_worker(raw_hwnd);
-            drop(lease);
-            let _ = send.send(result);
+    };
+    let tabs = on_mta(BROWSER_TABS_TIME_BUDGET, move |automation, expired| {
+        let mut tabs = Vec::with_capacity(MAX_BROWSER_TABS);
+        visit_browser_tabs(automation, raw_hwnd, expired, |index, title, item| {
+            let selected = unsafe {
+                item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )
+            }
+            .and_then(|pattern| unsafe { pattern.CurrentIsSelected() })
+            .is_ok_and(|selected| selected.as_bool());
+            tabs.push(BrowserTabInfo {
+                index,
+                title,
+                selected,
+            });
+            tabs.len() == MAX_BROWSER_TABS
         })
-        .is_err()
-    {
-        return Ok(None);
-    }
-
-    match tokio::time::timeout(BROWSER_TABS_TIME_BUDGET, receive).await {
-        Ok(Ok(Ok(tabs))) => Ok(Some(tabs)),
-        _ => Ok(None),
-    }
+        .ok()?;
+        Some(tabs)
+    })
+    .await;
+    Ok(tabs.flatten())
 }
 
-struct BrowserTabsLease;
-
-impl Drop for BrowserTabsLease {
-    fn drop(&mut self) {
-        BROWSER_TABS_BUSY.store(false, Ordering::Release);
+fn tab_matches(index: Option<usize>, title: Option<&str>, ordinal: usize, name: &str) -> bool {
+    if let Some(index) = index {
+        return index == ordinal;
     }
+    title.map(str::trim).is_some_and(|title| {
+        !title.is_empty() && name.to_lowercase().contains(&title.to_lowercase())
+    })
 }
 
-fn browser_tabs_on_worker(raw_hwnd: usize) -> Result<Vec<BrowserTabInfo>, DesktopError> {
+pub(super) async fn select_browser_tab(
+    raw_hwnd: usize,
+    index: Option<usize>,
+    title: Option<&str>,
+) -> Result<bool, DesktopError> {
+    let title = title.map(str::to_owned);
+    run_action(move |automation, action| {
+        let mut selected = Ok(false);
+        let _ = visit_browser_tabs(
+            automation,
+            raw_hwnd,
+            action.expired,
+            |ordinal, name, item| {
+                if !tab_matches(index, title.as_deref(), ordinal, &name) {
+                    return false;
+                }
+                selected = can_actuate(item).map(|enabled| enabled && select_item(item, action));
+                true
+            },
+        );
+        selected
+    })
+    .await
+}
+
+/// Use exactly the same tab strip traversal for listing and selection. Stop
+/// as soon as the visitor has its answer, while the live element is available.
+fn visit_browser_tabs(
+    automation: &IUIAutomation,
+    raw_hwnd: usize,
+    expired: &dyn Fn() -> bool,
+    mut visit: impl FnMut(usize, String, &IUIAutomationElement) -> bool,
+) -> Result<(), DesktopError> {
     use std::collections::VecDeque;
 
     const MAX_TAB_TREE_DEPTH: usize = 8;
     const MAX_TAB_VISITED: usize = 250;
 
-    let _apartment = Apartment::enter()?;
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(
-            |error| DesktopError::Unavailable(format!("UI Automation initialization: {error}")),
-        )?;
-    let root = unsafe { automation.ElementFromHandle(HWND(raw_hwnd as *mut _)) }
+    let hwnd = HWND(raw_hwnd as *mut _);
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        || unsafe { IsIconic(hwnd) }.as_bool()
+        || focus::is_window_cloaked(hwnd.0)
+    {
+        return Ok(());
+    }
+    let root = unsafe { automation.ElementFromHandle(hwnd) }
         .map_err(|error| DesktopError::Unavailable(format!("UI Automation window: {error}")))?;
     let control_condition = unsafe { automation.ControlViewCondition() }.map_err(|error| {
         DesktopError::Unavailable(format!("UI Automation control condition: {error}"))
     })?;
-    let cache = cache_request(&automation, BROWSER_TAB_PROPERTIES)?;
-    let deadline = Instant::now() + BROWSER_TABS_TIME_BUDGET;
+    let cache = cache_request(automation, BROWSER_TAB_PROPERTIES)?;
     let mut queue = VecDeque::from([(root, 0usize)]);
-    let mut tabs = Vec::with_capacity(MAX_BROWSER_TABS);
+    let mut index = 0;
     let mut visited = 0usize;
 
     while let Some((node, depth)) = queue.pop_front() {
-        if Instant::now() >= deadline
-            || visited >= MAX_TAB_VISITED
-            || tabs.len() >= MAX_BROWSER_TABS
-        {
+        if expired() || visited >= MAX_TAB_VISITED {
             break;
         }
         let Ok(children) = (unsafe {
@@ -236,10 +694,7 @@ fn browser_tabs_on_worker(raw_hwnd: usize) -> Result<Vec<BrowserTabInfo>, Deskto
             continue;
         };
         for ordinal in 0..length {
-            if Instant::now() >= deadline
-                || visited >= MAX_TAB_VISITED
-                || tabs.len() >= MAX_BROWSER_TABS
-            {
+            if expired() || visited >= MAX_TAB_VISITED {
                 break;
             }
             visited += 1;
@@ -270,22 +725,10 @@ fn browser_tabs_on_worker(raw_hwnd: usize) -> Result<Vec<BrowserTabInfo>, Deskto
                 let Ok(title) = (unsafe { item.CurrentName() }) else {
                     continue;
                 };
-                let title = title.to_string();
-                if title.is_empty() {
-                    continue;
+                index += 1;
+                if visit(index, title.to_string(), &item) {
+                    return Ok(());
                 }
-                let selected = unsafe {
-                    item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                        UIA_SelectionItemPatternId,
-                    )
-                }
-                .and_then(|pattern| unsafe { pattern.CurrentIsSelected() })
-                .is_ok_and(|selected| selected.as_bool());
-                tabs.push(BrowserTabInfo {
-                    index: tabs.len() + 1,
-                    title,
-                    selected,
-                });
                 continue;
             }
             if visible && depth < MAX_TAB_TREE_DEPTH {
@@ -293,7 +736,26 @@ fn browser_tabs_on_worker(raw_hwnd: usize) -> Result<Vec<BrowserTabInfo>, Deskto
             }
         }
     }
-    Ok(tabs)
+    Ok(())
+}
+
+pub(super) fn is_password_manager(executable: &str) -> bool {
+    let name = executable.to_ascii_lowercase();
+    matches!(
+        name.strip_suffix(".exe").unwrap_or(&name),
+        "1password"
+            | "1password 7"
+            | "1password7"
+            | "bitwarden"
+            | "keepass"
+            | "keepassxc"
+            | "lastpass"
+            | "dashlane"
+            | "proton pass"
+            | "protonpass"
+            | "proton-pass"
+            | "credentialuibroker"
+    )
 }
 
 fn inspect_on_worker(
@@ -304,10 +766,7 @@ fn inspect_on_worker(
     let _apartment = Apartment::enter()?;
     let _pixels =
         PhysicalPixels::enter().map_err(|error| DesktopError::Unavailable(error.to_string()))?;
-    let automation: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(
-            |error| DesktopError::Unavailable(format!("UI Automation initialization: {error}")),
-        )?;
+    let automation = automation()?;
     let password_cache = cache_request(&automation, PASSWORD_PROPERTIES)?;
     let tree_cache = if include_tree {
         Some(cache_request(&automation, CACHED_PROPERTIES)?)
@@ -331,6 +790,7 @@ fn inspect_on_worker(
     let mut regions = Vec::new();
     let foreground = unsafe { GetForegroundWindow() };
     let windows = probe::visible_windows(bounds)?;
+    let mut tree_deadline = None;
     for window in windows {
         if capture_plan::project_rect(window.bounds, bounds, (bounds.width, bounds.height))
             .is_none()
@@ -347,6 +807,20 @@ fn inspect_on_worker(
             return Err(DesktopError::Unavailable(
                 "visible window ownership changed during UI inspection".into(),
             ));
+        }
+        // A vault can render secrets as ordinary labels, images, or custom
+        // controls. Cover its entire window before asking UIA for any strings.
+        if focus::window_process_name(window.root.0)
+            .as_deref()
+            .is_some_and(is_password_manager)
+        {
+            regions.push(redaction(
+                window.bounds,
+                RedactionReason::UiaPassword,
+                Some(window.process_id),
+                None,
+            ));
+            continue;
         }
         let root =
             match unsafe { automation.ElementFromHandleBuildCache(window.root, &password_cache) } {
@@ -394,13 +868,15 @@ fn inspect_on_worker(
         }
 
         let include_window_tree = include_tree
+            && tree_deadline.is_none_or(|end| Instant::now() < end)
             && (target.is_some() || window.hwnd == foreground || window.root == foreground);
         if include_window_tree {
             let tree_cache = tree_cache
                 .as_ref()
                 .expect("tree cache initialized when include_tree is set");
             let mut count = 0usize;
-            let tree_deadline = Instant::now() + TREE_TIME_BUDGET;
+            let tree_deadline =
+                *tree_deadline.get_or_insert_with(|| Instant::now() + TREE_TIME_BUDGET);
             let tree_root =
                 match unsafe { automation.ElementFromHandleBuildCache(window.root, tree_cache) } {
                     Ok(tree_root) => Some(tree_root),
@@ -836,6 +1312,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn som_key_preserves_colons_and_rejects_inconsistent_geometry_or_labels() {
+        let mut target = ElementActuation {
+            uia_key: "42:form:button:50000:-150:-20:160:25:Save: copy".into(),
+            bounds: Rect {
+                x: -150,
+                y: -20,
+                width: 160,
+                height: 25,
+            },
+            role: "button".into(),
+            name: "Save: copy".into(),
+            text: None,
+        };
+        let key = ElementKey::parse(&target).unwrap();
+        assert_eq!(key.process_id, 42);
+        assert_eq!(key.automation_id, "form:button");
+        assert_eq!(key.control_type, UIA_ButtonControlTypeId.0);
+        for invalid in [
+            "",
+            "0::50000:-150:-20:160:25:Save: copy",
+            "42::50000:-149:-20:160:25:Save: copy",
+            "42::50000:-150:-20:160:25:Save",
+            "42:other:value:-150:-20:160:25:Save: copy",
+        ] {
+            target.uia_key = invalid.into();
+            assert!(ElementKey::parse(&target).is_none());
+        }
+        target.uia_key = "42::50000:-150:-20:160:25:".into();
+        target.name.clear();
+        assert_eq!(ElementKey::parse(&target).unwrap().automation_id, "");
+    }
+
+    #[test]
+    fn password_managers_are_identified_by_executable_name() {
+        for executable in [
+            "1Password.exe",
+            "Bitwarden.EXE",
+            "KeePass.exe",
+            "KeePassXC.exe",
+            "lastpass.exe",
+            "Dashlane.exe",
+            "Proton Pass.exe",
+            "ProtonPass.exe",
+            "CredentialUIBroker.exe",
+        ] {
+            assert!(is_password_manager(executable), "{executable}");
+        }
+        for other in [
+            "opera.exe",
+            "notepad.exe",
+            "NotKeePass.exe",
+            "Proton VPN.exe",
+        ] {
+            assert!(!is_password_manager(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn tab_selection_is_one_based_or_by_nonempty_case_insensitive_substring() {
+        assert!(tab_matches(Some(2), None, 2, "Second"));
+        assert!(!tab_matches(Some(1), None, 2, "Second"));
+        assert!(!tab_matches(Some(0), None, 1, "First"));
+        assert!(tab_matches(None, Some("  AÇÃo "), 1, "Documentação"));
+        assert!(!tab_matches(None, Some("   "), 1, "First"));
+        assert!(!tab_matches(None, None, 1, "First"));
+    }
+
+    #[test]
     fn start_time_and_uia_initialization_are_available_on_interactive_windows() {
         assert!(probe::start_time(std::process::id()).is_some());
     }
@@ -867,23 +1411,25 @@ mod tests {
     }
 
     #[test]
-    fn timed_out_inspection_keeps_its_gate_until_the_worker_exits() {
+    fn timed_out_inspection_releases_its_gate_even_if_the_worker_is_blocked() {
         static TEST_BUSY: AtomicBool = AtomicBool::new(false);
-        let lease = InspectionLease::acquire(&TEST_BUSY).unwrap();
-        let (send_result, receive_result) = mpsc::sync_channel(1);
         let (release, wait) = mpsc::sync_channel::<()>(1);
-        let worker = thread::spawn(move || {
+        let (done, finished) = mpsc::sync_channel(1);
+        let result = run_inspection(&TEST_BUSY, Duration::from_millis(20), move || {
             wait.recv().unwrap();
-            drop(lease);
-            let _ = send_result.send(Ok(()));
+            done.send(()).unwrap();
+            Ok(())
         });
         assert!(matches!(
-            receive_inspection(receive_result, Duration::from_millis(20)),
+            result,
             Err(DesktopError::Unavailable(message)) if message.contains("timed out")
         ));
-        assert!(InspectionLease::acquire(&TEST_BUSY).is_err());
+        let next = InspectionLease::acquire(&TEST_BUSY);
         release.send(()).unwrap();
-        worker.join().unwrap();
+        finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        let next = next.expect("a stalled provider must not block future captures");
+        assert!(InspectionLease::acquire(&TEST_BUSY).is_err());
+        drop(next);
         assert!(InspectionLease::acquire(&TEST_BUSY).is_ok());
     }
 
@@ -944,6 +1490,112 @@ mod tests {
                 && region.bounds == child_bounds
                 && region.automation_id.is_none()
         }));
+    }
+
+    #[tokio::test]
+    async fn native_value_pattern_edits_only_the_matching_non_password_field() {
+        use std::ptr::{null, null_mut};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, ES_PASSWORD, GetMessageW,
+            GetWindowTextLengthW, GetWindowTextW, LWA_ALPHA, MSG, PostThreadMessageW,
+            SetLayeredWindowAttributes, TranslateMessage, WM_QUIT, WS_CHILD, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+        };
+        use windows_sys::core::w;
+
+        // Host the dialog on its own Win32 message thread so cross-thread UIA
+        // COM queries never starve behind the async executor.
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let ui_thread = thread::spawn(move || {
+            let _pixels = PhysicalPixels::enter().unwrap();
+            let dialog = unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("#32770"),
+                    null(),
+                    WS_POPUP | WS_VISIBLE,
+                    10,
+                    10,
+                    180,
+                    80,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                )
+            };
+            assert!(!dialog.is_null());
+            unsafe { SetLayeredWindowAttributes(dialog, 0, 0, LWA_ALPHA) };
+            let create_edit = |id: usize, y, style| unsafe {
+                CreateWindowExW(
+                    0,
+                    w!("EDIT"),
+                    null(),
+                    WS_CHILD | WS_VISIBLE | style,
+                    10,
+                    y,
+                    140,
+                    24,
+                    dialog,
+                    id as *mut _,
+                    null_mut(),
+                    null(),
+                )
+            };
+            let plain = create_edit(101, 5, 0);
+            let password = create_edit(102, 40, ES_PASSWORD as u32);
+            let tid = unsafe { GetCurrentThreadId() };
+            ready_tx
+                .send((tid, dialog as usize, plain as usize, password as usize))
+                .unwrap();
+            let mut msg = MSG::default();
+            while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            unsafe { DestroyWindow(dialog) };
+        });
+
+        let (tid, _dialog, plain, password) =
+            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let run = |hwnd: usize, id: u32| async move {
+            let bounds = probe::window_rect(HWND(hwnd as *mut _)).unwrap();
+            let target = ElementActuation {
+                uia_key: format!(
+                    "{}:{id}:50004:{}:{}:{}:{}:{id}",
+                    std::process::id(),
+                    bounds.x,
+                    bounds.y,
+                    bounds.width,
+                    bounds.height
+                ),
+                bounds,
+                role: "edit".into(),
+                name: id.to_string(),
+                text: Some("Example".into()),
+            };
+            actuate_ui_element(target).await
+        };
+        let mismatched = run(plain, 999).await;
+        let changed = run(plain, 101).await;
+        let refused = run(password, 102).await;
+        let mut text = [0u16; 32];
+        let length =
+            unsafe { GetWindowTextW(plain as *mut _, text.as_mut_ptr(), text.len() as i32) };
+        let password_length = unsafe { GetWindowTextLengthW(password as *mut _) };
+        unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
+        ui_thread.join().unwrap();
+        assert!(!mismatched.unwrap());
+        assert!(changed.unwrap());
+        assert_eq!(
+            String::from_utf16_lossy(&text[..length as usize]),
+            "Example"
+        );
+        assert!(matches!(refused, Err(DesktopError::InvalidInput(_))));
+        assert_eq!(password_length, 0);
     }
 
     #[test]

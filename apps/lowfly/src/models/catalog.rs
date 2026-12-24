@@ -291,6 +291,7 @@ pub enum Tariff {
         text_in_nano: u64,
         image_in_nano: u64,
         audio_in_nano: u64,
+        cached_input_discount_percent: u8,
         text_out_nano: u64,
         audio_out_nano: u64,
     },
@@ -327,14 +328,26 @@ impl Tariff {
                 text_in_nano,
                 image_in_nano,
                 audio_in_nano,
+                cached_input_discount_percent,
                 text_out_nano,
                 audio_out_nano,
             } => {
                 let text_in = input.saturating_sub(image + audio_in);
                 let text_out = output.saturating_sub(audio_out);
-                text_in * u128::from(text_in_nano)
-                    + image * u128::from(image_in_nano)
-                    + audio_in * u128::from(audio_in_nano)
+                let input_cost = |text, image, audio| {
+                    text * u128::from(text_in_nano)
+                        + image * u128::from(image_in_nano)
+                        + audio * u128::from(audio_in_nano)
+                };
+                // Cached tokens are a subset of input. As with total input,
+                // count unclassified tokens as text and round only the final bill.
+                let cached_image = u128::from(usage.cached_image_input_tokens).min(image);
+                let cached_audio = u128::from(usage.cached_audio_input_tokens).min(audio_in);
+                let cached_text = (cached - cached_image - cached_audio).min(text_in);
+                let discount = input_cost(cached_text, cached_image, cached_audio)
+                    * u128::from(cached_input_discount_percent.min(100))
+                    / 100;
+                input_cost(text_in, image, audio_in) - discount
                     + text_out * u128::from(text_out_nano)
                     + audio_out * u128::from(audio_out_nano)
             }
@@ -1048,6 +1061,11 @@ fn resolve_tariff(
         return Some(Tariff::FreeLocal);
     }
     let model = model.unwrap_or_default();
+    let model = if engine == EnginePresetId::Gemini {
+        model.strip_prefix("models/").unwrap_or(model)
+    } else {
+        model
+    };
     match (engine, model) {
         (EnginePresetId::OpenAi | EnginePresetId::OpenAiCompat, "gpt-4o") => Some(Tariff::Flat {
             fresh_in_nano: 2500,
@@ -1064,17 +1082,21 @@ fn resolve_tariff(
             cached_in_nano: 6,
             out_nano: 1200,
         }),
-        (EnginePresetId::Gemini, "gemini-4-live" | "gemini-live") => Some(Tariff::Modality {
-            text_in_nano: 750,
-            image_in_nano: 1000,
-            audio_in_nano: 3000,
-            text_out_nano: 4500,
-            audio_out_nano: 12000,
-        }),
+        (EnginePresetId::Gemini, "gemini-live-1" | "gemini-4-live" | "gemini-live") => {
+            Some(Tariff::Modality {
+                text_in_nano: 750,
+                image_in_nano: 1000,
+                audio_in_nano: 3000,
+                cached_input_discount_percent: if model == "gemini-live-1" { 95 } else { 0 },
+                text_out_nano: 4500,
+                audio_out_nano: 12000,
+            })
+        }
         (EnginePresetId::Qwen, "qwen3.8-omni-flash-realtime") => Some(Tariff::Modality {
             text_in_nano: 230,
             image_in_nano: 230,
             audio_in_nano: 930,
+            cached_input_discount_percent: 0,
             text_out_nano: 700,
             audio_out_nano: 1870,
         }),

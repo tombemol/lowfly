@@ -308,9 +308,11 @@ stream_sse = false
         assert!(body.contains("name=\"language\"\r\n\r\npt\r\n"));
         assert!(!body.contains("name=\"stream\""));
         respond(socket, "application/json", r#"{"text":"olá"}"#).await;
-        assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
     });
     let events = models
         .speech
@@ -1377,6 +1379,10 @@ async fn equivalent_live_routes_share_the_probed_endpoint_and_normalized_model()
     let endpoint = format!("ws://{}/proxy/", listener.local_addr().unwrap());
     for (brain, model) in [
         (r#"{ provider = "live", model = "models/voice" }"#, "voice"),
+        (
+            r#"{ provider = "live", model = "models/gemini-live-1" }"#,
+            "gemini-live-1",
+        ),
         (r#""live""#, "gemini-4-live"),
     ] {
         let app = deskdive::config::AppConfig::from_toml_str(&format!(r#"
@@ -2810,6 +2816,30 @@ async fn aggregate_rechecks_guide_after_a_mode_switch_even_for_raw_blocks() {
         assert_eq!(events, [BrainEvent::Finished]);
     }
     server.await.unwrap();
+}
+
+#[test]
+fn gemini_live_1_resolves_for_both_realtime_roles_with_modality_pricing() {
+    use deskdive::models::{CapabilityRole, Catalog, Tariff, WireProtocol};
+
+    for model in ["gemini-live-1", "models/gemini-live-1"] {
+        let provider = deskdive::config::ProviderConfig {
+            kind: "gemini".into(),
+            model: Some(model.into()),
+            ..Default::default()
+        };
+        for role in [CapabilityRole::Brain, CapabilityRole::Speech] {
+            let route = Catalog::builtin()
+                .resolve_provider("live", &provider, role)
+                .unwrap();
+            assert_eq!(route.protocol, WireProtocol::GeminiLive);
+            assert_eq!(route.model.as_deref(), Some(model));
+            assert!(matches!(route.tariff, Some(Tariff::Modality { .. })));
+            assert!(route.capabilities.speech_input && route.capabilities.duplex_audio);
+            assert!(route.capabilities.vision_input && route.capabilities.structured_tools);
+            assert!(route.capabilities.prompt_caching);
+        }
+    }
 }
 
 #[test]

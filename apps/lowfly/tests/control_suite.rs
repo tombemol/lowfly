@@ -41,52 +41,131 @@ impl DesktopBackend for HybridUiaDesktop {
             Ok(observation)
         })
     }
-    fn apply(&self, id: u64, primitive: Primitive, token: tokio_util::sync::CancellationToken) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+    fn apply(
+        &self,
+        id: u64,
+        primitive: Primitive,
+        token: tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
         self.io.apply(id, primitive, token)
     }
-    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> { self.io.events() }
-    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> { self.io.release_all_inputs() }
-    fn capabilities(&self) -> Capabilities { self.io.capabilities() }
+    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+        self.io.events()
+    }
+    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+        self.io.release_all_inputs()
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.io.capabilities()
+    }
 }
 
-async fn hybrid_uia_control(label: &str) -> (Arc<Harness>, Arc<Mutex<Vec<deskdive::desktop::UiElement>>>, ControlHandle) {
+async fn hybrid_uia_control(
+    label: &str,
+) -> (
+    Arc<Harness>,
+    Arc<Mutex<Vec<deskdive::desktop::UiElement>>>,
+    ControlHandle,
+) {
     use deskdive::desktop::UiElement;
     let io = Arc::new(Harness::default());
     let elements = Arc::new(Mutex::new(vec![UiElement {
         name: Some(label.into()),
         control_type: Some(50000),
-        bounds: Some(Rect { x: 80, y: 120, width: 21, height: 11 }),
+        bounds: Some(Rect {
+            x: 80,
+            y: 120,
+            width: 21,
+            height: 11,
+        }),
         is_password: Some(false),
         ..Default::default()
     }]));
-    let desktop = Arc::new(HybridUiaDesktop { io: io.clone(), elements: elements.clone() });
-    let control = start_control(config(), desktop, io.clone(), Some(io.clone()), ModelBundle {
-        tts: Arc::new(deskdive::models::tts::Disabled),
-        decider: Arc::new(NoopDecider), speech: io.clone(), brain: io.clone(),
-        motor: io.clone(), verify: io.clone(), capabilities: io.capabilities,
-    }).await.unwrap();
-    control.observe(CaptureRequest { include_ui_tree: true, ..Default::default() }).await.unwrap();
+    let desktop = Arc::new(HybridUiaDesktop {
+        io: io.clone(),
+        elements: elements.clone(),
+    });
+    let control = start_control(
+        config(),
+        desktop,
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            tts: Arc::new(deskdive::models::tts::Disabled),
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    control
+        .observe(CaptureRequest {
+            include_ui_tree: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     (io, elements, control)
 }
 
 fn hybrid_element_click(id: u32, hint: Option<&str>) -> Update {
-    let target = serde_json::from_value(serde_json::json!({"element":{"id":id,"label_hint":hint}})).unwrap();
-    Update::Ready(Action::Click { target, button: MouseButton::Left, count: 1 })
+    let target =
+        serde_json::from_value(serde_json::json!({"element":{"id":id,"label_hint":hint}})).unwrap();
+    Update::Ready(Action::Click {
+        target,
+        button: MouseButton::Left,
+        count: 1,
+    })
 }
 
 #[tokio::test]
 async fn hybrid_stage3_click_resolves_element_on_its_observation_without_motor() {
     let (io, elements, control) = hybrid_uia_control("Save").await;
-    elements.lock().unwrap().insert(0, deskdive::desktop::UiElement {
-        name: Some("Private".into()), control_type: Some(50004), is_password: Some(true),
-        bounds: Some(Rect { x: 20, y: 20, width: 10, height: 10 }), ..Default::default()
-    });
-    control.observe(CaptureRequest { include_ui_tree: true, ..Default::default() }).await.unwrap();
-    let result = submit(&control, hybrid_element_click(1, None)).await.unwrap();
+    elements.lock().unwrap().insert(
+        0,
+        deskdive::desktop::UiElement {
+            name: Some("Private".into()),
+            control_type: Some(50004),
+            is_password: Some(true),
+            bounds: Some(Rect {
+                x: 20,
+                y: 20,
+                width: 10,
+                height: 10,
+            }),
+            ..Default::default()
+        },
+    );
+    control
+        .observe(CaptureRequest {
+            include_ui_tree: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let result = submit(&control, hybrid_element_click(1, None))
+        .await
+        .unwrap();
     assert!(matches!(&result, ResultMsg::Verified(_)), "{result:?}");
     let applied = io.applied.lock().unwrap();
-    let [(_, Primitive::Click { point, .. })] = applied.as_slice() else { panic!("{applied:?}") };
-    assert_eq!(point.to_pixel(Rect { x: -20, y: 10, width: 640, height: 480 }).unwrap(), (90, 125));
+    let [(_, Primitive::Click { point, .. })] = applied.as_slice() else {
+        panic!("{applied:?}")
+    };
+    assert_eq!(
+        point
+            .to_pixel(Rect {
+                x: -20,
+                y: 10,
+                width: 640,
+                height: 480
+            })
+            .unwrap(),
+        (90, 125)
+    );
     assert!(io.goals.lock().unwrap().is_empty());
 }
 
@@ -94,7 +173,10 @@ async fn hybrid_stage3_click_resolves_element_on_its_observation_without_motor()
 async fn hybrid_stage3_unknown_element_fails_without_actuation() {
     let (io, _, control) = hybrid_uia_control("Save").await;
     let result = submit(&control, hybrid_element_click(99, None)).await;
-    assert!(result.is_err() || matches!(&result, Ok(ResultMsg::Failed(_) | ResultMsg::Nack { .. })), "{result:?}");
+    assert!(
+        result.is_err() || matches!(&result, Ok(ResultMsg::Failed(_) | ResultMsg::Nack { .. })),
+        "{result:?}"
+    );
     assert!(io.applied.lock().unwrap().is_empty());
 }
 
@@ -122,7 +204,11 @@ fn hybrid_stage3_action_block_cannot_reuse_element_ids_after_an_earlier_step() {
     let target = serde_json::from_value(serde_json::json!({"element":{"id":1}})).unwrap();
     let block = ActionBlock::new(vec![
         ActionBlockStep::Wait { ms: 1 },
-        ActionBlockStep::Click { target, button: MouseButton::Left, count: 1 },
+        ActionBlockStep::Click {
+            target,
+            button: MouseButton::Left,
+            count: 1,
+        },
     ]);
     assert!(block.is_err());
 }
@@ -7114,4 +7200,315 @@ async fn slow_capture_and_card_presentation_leave_the_full_physical_review_windo
     tokio::time::advance(Duration::from_millis(1)).await;
     assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
     assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn target_element_uses_native_uia_actuation_without_pointer_input_and_refuses_passwords() {
+    use deskdive::desktop::{ElementActuation, UiElement};
+    use std::collections::VecDeque;
+
+    struct NativeActuateDesktop {
+        io: Arc<Harness>,
+        elements: Vec<UiElement>,
+        outcomes: Mutex<VecDeque<Result<bool, DesktopError>>>,
+        actuated: Mutex<Vec<ElementActuation>>,
+    }
+
+    impl DesktopBackend for NativeActuateDesktop {
+        fn observe(
+            &self,
+            request: CaptureRequest,
+        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            let elements = self.elements.clone();
+            Box::pin(async move {
+                let mut observation = self.io.observe(request).await?;
+                observation.ui_elements = elements;
+                Ok(observation)
+            })
+        }
+
+        fn apply(
+            &self,
+            id: u64,
+            primitive: Primitive,
+            token: tokio_util::sync::CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            self.io.apply(id, primitive, token)
+        }
+
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            self.io.events()
+        }
+
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            self.io.release_all_inputs()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.io.capabilities()
+        }
+
+        fn actuate_ui_element(
+            &self,
+            target: ElementActuation,
+        ) -> BoxFuture<'_, Result<bool, DesktopError>> {
+            self.actuated.lock().unwrap().push(target);
+            let outcome = self.outcomes.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { outcome })
+        }
+    }
+
+    let io = Arc::new(Harness::default());
+    let desktop = Arc::new(NativeActuateDesktop {
+        io: io.clone(),
+        elements: vec![UiElement {
+            name: Some("Confirmar".into()),
+            automation_id: Some("btn_confirm".into()),
+            control_type: Some(50000),
+            process_id: Some(77),
+            bounds: Some(Rect {
+                x: 80,
+                y: 120,
+                width: 80,
+                height: 28,
+            }),
+            is_enabled: Some(true),
+            is_password: Some(false),
+            ..Default::default()
+        }],
+        outcomes: Mutex::new(VecDeque::from([
+            Ok(true),
+            Ok(false),
+            Err(DesktopError::InvalidInput(
+                "password control refused".into(),
+            )),
+        ])),
+        actuated: Mutex::new(Vec::new()),
+    });
+    let control = start_control(
+        config(),
+        desktop.clone(),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            tts: Arc::new(deskdive::models::tts::Disabled),
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+
+    let first = submit(&control, hybrid_element_click(1, None))
+        .await
+        .unwrap();
+    assert!(matches!(
+        first,
+        ResultMsg::Verified(Evidence {
+            verdict: Verdict::Confirmed { .. },
+            ..
+        })
+    ));
+    assert!(io.applied.lock().unwrap().is_empty());
+
+    let second = submit(&control, hybrid_element_click(1, None))
+        .await
+        .unwrap();
+    assert!(matches!(
+        second,
+        ResultMsg::Verified(Evidence {
+            verdict: Verdict::Confirmed { .. },
+            ..
+        })
+    ));
+    assert!(!io.applied.lock().unwrap().is_empty());
+
+    io.applied.lock().unwrap().clear();
+    let third = submit(&control, hybrid_element_click(1, None)).await;
+    assert!(matches!(
+        third,
+        Err(ControlError::Desktop(DesktopError::InvalidInput(_)))
+    ));
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert_eq!(desktop.actuated.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn browser_tab_selects_natively_and_reports_uncertain_when_tabs_stay_unchanged() {
+    use deskdive::desktop::BrowserTabInfo;
+    use std::collections::VecDeque;
+
+    struct BrowserUiaDesktop {
+        io: Arc<Harness>,
+        tab_snapshots: Mutex<VecDeque<Vec<BrowserTabInfo>>>,
+        selected_calls: Mutex<Vec<(String, Option<usize>, Option<String>)>>,
+    }
+
+    impl DesktopBackend for BrowserUiaDesktop {
+        fn observe(
+            &self,
+            request: CaptureRequest,
+        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            Box::pin(async move {
+                let mut observation = self.io.observe(request).await?;
+                observation.active_window = Some(WindowInfo {
+                    id: "0x10".into(),
+                    title: "Opera".into(),
+                    app: Some("opera.exe".into()),
+                    editable: None,
+                    bounds: Some(observation.bounds),
+                    process_id: None,
+                    process_start_time: None,
+                });
+                Ok(observation)
+            })
+        }
+
+        fn apply(
+            &self,
+            id: u64,
+            primitive: Primitive,
+            token: tokio_util::sync::CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            self.io.apply(id, primitive, token)
+        }
+
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            self.io.events()
+        }
+
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            self.io.release_all_inputs()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.io.capabilities()
+        }
+
+        fn list_windows(&self) -> BoxFuture<'_, Result<Option<Vec<FocusCandidate>>, DesktopError>> {
+            Box::pin(async {
+                Ok(Some(vec![FocusCandidate {
+                    id: "0x10".into(),
+                    title: "Opera".into(),
+                    app: Some("opera.exe".into()),
+                    class: Some("Chrome_WidgetWin_1".into()),
+                }]))
+            })
+        }
+
+        fn list_browser_tabs(
+            &self,
+            _window_id: &str,
+        ) -> BoxFuture<'_, Result<Option<Vec<BrowserTabInfo>>, DesktopError>> {
+            let snapshot = self.tab_snapshots.lock().unwrap().pop_front();
+            Box::pin(async move { Ok(snapshot) })
+        }
+
+        fn select_browser_tab(
+            &self,
+            window_id: &str,
+            index: Option<usize>,
+            title: Option<&str>,
+        ) -> BoxFuture<'_, Result<bool, DesktopError>> {
+            self.selected_calls.lock().unwrap().push((
+                window_id.to_owned(),
+                index,
+                title.map(str::to_owned),
+            ));
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    let before_tabs = vec![
+        BrowserTabInfo {
+            index: 1,
+            title: "Início".into(),
+            selected: true,
+        },
+        BrowserTabInfo {
+            index: 2,
+            title: "Vídeo".into(),
+            selected: false,
+        },
+    ];
+    let after_changed = vec![
+        BrowserTabInfo {
+            index: 1,
+            title: "Início".into(),
+            selected: false,
+        },
+        BrowserTabInfo {
+            index: 2,
+            title: "Vídeo".into(),
+            selected: true,
+        },
+    ];
+    let io = Arc::new(Harness::default());
+    let desktop = Arc::new(BrowserUiaDesktop {
+        io: io.clone(),
+        tab_snapshots: Mutex::new(VecDeque::from([
+            before_tabs.clone(),
+            before_tabs.clone(),
+            before_tabs,
+            after_changed,
+        ])),
+        selected_calls: Mutex::new(Vec::new()),
+    });
+    let control = start_control(
+        config(),
+        desktop.clone(),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            tts: Arc::new(deskdive::models::tts::Disabled),
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+
+    let unchanged = submit(
+        &control,
+        semantic(
+            "browser_tab",
+            r#"{"action":"select","index":2,"window":"0x10"}"#,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        unchanged,
+        ResultMsg::Verified(Evidence {
+            verdict: Verdict::Uncertain { .. },
+            ..
+        })
+    ));
+
+    let changed = submit(
+        &control,
+        semantic(
+            "browser_tab",
+            r#"{"action":"select","index":2,"window":"0x10"}"#,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        changed,
+        ResultMsg::Verified(Evidence {
+            verdict: Verdict::Confirmed { .. },
+            ..
+        })
+    ));
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert_eq!(desktop.selected_calls.lock().unwrap().len(), 2);
 }
