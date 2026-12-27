@@ -175,7 +175,8 @@ impl Owner {
         if self.status.review_id != Some(id) {
             return Err(ControlError::InvalidRequest("No matching review".into()));
         }
-        self.interrupt(Paused).await
+        self.interrupt_with_pause_reason(PauseReason::ReviewCancelled, None)
+            .await
     }
 
     pub(super) fn finish_review(
@@ -205,7 +206,9 @@ impl Owner {
     }
 
     async fn refuse_withdrawn(&mut self, approval: ReviewApproval) {
-        let _ = self.interrupt(Paused).await;
+        let _ = self
+            .interrupt_with_pause_reason(PauseReason::ReviewCancelled, None)
+            .await;
         self.finish_review(
             approval,
             None,
@@ -219,7 +222,7 @@ impl Owner {
         if origin == ReviewOrigin::PhysicalShortcut
             && !self.desktop.capabilities().keyboard_confirmation
         {
-            self.report_error("Keyboard confirmation unavailable. Click Confirm on the desktop.");
+            self.notify_error("Keyboard confirmation unavailable. Click Confirm on the desktop.");
             return;
         }
         let Some(pending) = self.pending.as_ref().filter(|pending| {
@@ -311,6 +314,20 @@ impl Owner {
         let pin = pending
             .pin
             .expect("only a presented review can be approved");
+        let pause_reason = match &result {
+            Ok(Gate::Block(_)) => PauseReason::ReviewDrift,
+            Ok(_) => PauseReason::ReviewTimeout,
+            Err(error) => super::session::pause_reason_from_error(&error.to_string()),
+        };
+        let pause_detail = match &result {
+            Ok(Gate::Block(reason)) => Arc::<str>::from(reason.as_str()),
+            Ok(_) => Arc::<str>::from("Review expired"),
+            Err(error) => Arc::<str>::from(error.to_string()),
+        };
+        if let Err(error) = &result {
+            self.report_error(pause_reason, error);
+            self.record_outcome(CommandOutcome::Failed);
+        }
         let result = match result {
             Ok(Gate::Allow)
                 if self.permits(&approval.proposal)
@@ -327,7 +344,9 @@ impl Owner {
             Ok(_) => Ok(ResultMsg::Failed("Review expired".into())),
             Err(err) => Err(err),
         };
-        let _ = self.interrupt(Paused).await;
+        let _ = self
+            .interrupt_with_pause_reason(pause_reason, Some(pause_detail))
+            .await;
         self.finish_review(approval, Some(reply), result);
     }
 }

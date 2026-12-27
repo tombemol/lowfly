@@ -29,6 +29,48 @@ use review::Pending;
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
 
+fn pointer_target(
+    update: &Update,
+    pin: Option<&ResolvedAction>,
+    observation: Option<&Observation>,
+) -> Option<crate::overlay::HudTarget> {
+    if let Some(pin) = pin {
+        return match &pin.step {
+            ResolvedStep::Move(target)
+            | ResolvedStep::Click { target, .. }
+            | ResolvedStep::Scroll { target, .. } => Some(*target),
+            ResolvedStep::Drag { to, .. } => Some(*to),
+            _ => None,
+        };
+    }
+    let frame = observation?;
+    let target = match update {
+        Update::Ready(Action::Move { target })
+        | Update::Ready(Action::Click { target, .. })
+        | Update::Ready(Action::Scroll { target, .. }) => target,
+        Update::Ready(Action::Drag { to, .. }) => to,
+        _ => return None,
+    };
+    let (point, bounds) = match target {
+        Target::Point(point) => (point.to_pixel(frame.bounds).ok()?, None),
+        Target::Element { id, .. } => {
+            let bounds = crate::models::som_elements(frame)
+                .into_iter()
+                .find(|element| element.id == *id)?
+                .bounds;
+            let x = bounds
+                .x
+                .saturating_add(i32::try_from(bounds.width / 2).ok()?);
+            let y = bounds
+                .y
+                .saturating_add(i32::try_from(bounds.height / 2).ok()?);
+            ((x, y), Some(bounds))
+        }
+        Target::Query(_) => return None,
+    };
+    Some(crate::overlay::HudTarget { point, bounds })
+}
+
 type Job = BoxFuture<'static, (Work, Completion)>;
 type MemoryReloadTask = (
     Reply<()>,
@@ -97,6 +139,8 @@ pub(super) struct Owner {
     monitor: MonitorState,
     review_ctrl: bool,
     status: ControlStatus,
+    last_pause: Option<(PauseReason, Option<Arc<str>>)>,
+    repeat_blocks: u32,
     events: broadcast::Sender<SessionEvent>,
     job: Option<Job>,
     last: Option<Observation>,
@@ -209,6 +253,8 @@ impl Owner {
                 grant_owner: None,
                 pause_reason: None,
             },
+            last_pause: None,
+            repeat_blocks: 0,
             token: CancellationToken::new(),
             job: None,
             last: None,
@@ -317,11 +363,17 @@ impl Owner {
             tokio::select! {
                 biased;
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
-                    self.pause_with_error(if has_pending {
-                        "Confirmation expired. The action was cancelled.".into()
+                    if has_pending {
+                        self.pause_with_reason(
+                            PauseReason::ReviewTimeout,
+                            "Confirmation expired. The action was cancelled.",
+                        ).await;
                     } else {
-                        ModelError::DeadlineExceeded.to_string()
-                    }).await;
+                        self.pause_with_reason(
+                            PauseReason::DeadlineExceeded,
+                            ModelError::DeadlineExceeded.to_string(),
+                        ).await;
+                    }
                 }
                 input = inputs.next(), if self.monitor != MonitorState::Failed => match input {
                     Some(Ok(event)) => {
@@ -336,7 +388,10 @@ impl Owner {
                     failure => {
                         self.monitor = MonitorState::Failed;
                         let reason = failure.and_then(Result::err).map_or_else(|| "disconnected".into(), |e| e.to_string());
-                        self.pause_with_error(format!("Physical input monitor unavailable: {reason}")).await;
+                        self.pause_with_reason(
+                            PauseReason::MonitorFailed,
+                            format!("Physical input monitor unavailable: {reason}"),
+                        ).await;
                     }
                 },
                 Some(event) = hud.next() => match event {
@@ -373,7 +428,7 @@ impl Owner {
                     }
                     TurnWork::Playback(Err(error)) => {
                         self.clear_playback();
-                        self.pause_with_error(error).await;
+                        self.pause_with_reason(PauseReason::AudioError, error).await;
                     }
                     TurnWork::Job(work, completion) => {
                         let mut work = *work;
@@ -576,7 +631,8 @@ impl Owner {
                 let result = if self.status.state == Terminated {
                     Err(ControlError::Blocked(Terminated))
                 } else {
-                    self.interrupt(Paused).await
+                    self.interrupt_with_pause_reason(PauseReason::OperatorPaused, None)
+                        .await
                 };
                 let _ = reply.send(result);
             }
@@ -642,7 +698,9 @@ impl Owner {
             }
             OverlayEvent::CancelEdit => {
                 if self.status.state == Editing {
-                    let _ = self.interrupt(Paused).await;
+                    let _ = self
+                        .interrupt_with_pause_reason(PauseReason::OperatorPaused, None)
+                        .await;
                 }
             }
             OverlayEvent::ResumeClicked => {
@@ -678,7 +736,7 @@ impl Owner {
                 if self.status.state == Editing {
                     match self.resume().await {
                         Ok(()) => self.command(CommandOrigin::LocalText, text, None).await,
-                        Err(error) => self.report_error(error),
+                        Err(error) => self.notify_error(error),
                     }
                 }
             }
@@ -713,7 +771,9 @@ impl Owner {
                 }
                 self.last_escape = Some(event);
                 if !matches!(self.status.state, Paused | Terminated) {
-                    let _ = self.interrupt(Paused).await;
+                    let _ = self
+                        .interrupt_with_pause_reason(PauseReason::UserEscape, None)
+                        .await;
                 }
                 return;
             }
@@ -741,8 +801,30 @@ impl Owner {
             InputKind::Key { pressed, .. } => pressed,
             // The user must be able to move the pointer to a trusted decision.
             InputKind::Motion { dx, dy } => {
-                running
-                    && dx.hypot(dy) > self.config.deadband_px
+                let passive_voice_turn = self.status.state == Running
+                    && self.job.is_none()
+                    && self.pending.is_none()
+                    && self.block.is_none();
+                let deadband = if passive_voice_turn {
+                    (self.config.deadband_px * 6.0).max(36.0)
+                } else {
+                    self.config.deadband_px
+                };
+                // Once a review is visibly presented, physical pointer motion
+                // is needed to reach its confirmation control.
+                let review_pointer_ready = self.status.state == Reviewing
+                    && self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.pin.is_some());
+                let motion_active = running
+                    || self.job.is_some()
+                    || self.pending.is_some()
+                    || self.block.is_some()
+                    || self.status.state == Reviewing;
+                motion_active
+                    && !review_pointer_ready
+                    && dx.hypot(dy) > deadband
                     && self.overlay.active_trusted().is_none()
             }
             InputKind::Button {
@@ -753,7 +835,9 @@ impl Owner {
             InputKind::Scroll { delta } => delta != 0,
         };
         if takeover && (running || self.status.state == Reviewing) {
-            let _ = self.interrupt(Paused).await;
+            let _ = self
+                .interrupt_with_pause_reason(PauseReason::PhysicalTakeover, None)
+                .await;
         }
     }
 
@@ -792,7 +876,9 @@ impl Owner {
             }
             Pause => {
                 if self.status.state != Terminated {
-                    let _ = self.interrupt(Paused).await;
+                    let _ = self
+                        .interrupt_with_pause_reason(PauseReason::OperatorPaused, None)
+                        .await;
                 }
             }
             StartRecording | StopRecording => return,
@@ -900,7 +986,8 @@ impl Owner {
                     self.pause_with_error(error).await;
                 }
                 let result = if result.is_ok() && self.spending_limit_reached() {
-                    let error = ControlError::InvalidRequest("Session spending limit reached".into());
+                    let error =
+                        ControlError::InvalidRequest("Session spending limit reached".into());
                     self.pause_with_error(&error).await;
                     Err(error)
                 } else {
@@ -952,7 +1039,10 @@ impl Owner {
                         let result = work
                             .wait(work.overlay.present_dry_run(scene, context, previews))
                             .await
-                            .map(|()| ResultMsg::Planned { observation_id: action.observation_id, preview });
+                            .map(|()| ResultMsg::Planned {
+                                observation_id: action.observation_id,
+                                preview,
+                            });
                         (work, Completion::Submitted(reply, None, None, result))
                     }));
                 }
@@ -972,9 +1062,12 @@ impl Owner {
                 Ok(AdmissionDecision::Block(reason)) => {
                     self.finish_step(reply, None, Ok(ResultMsg::Failed(reason)));
                 }
-                Ok(AdmissionDecision::RepeatBlocked) => self.finish_step(reply, None, Ok(self.nack(
-                    "Repeated identical desktop action blocked. Inspect the screen or try a different approach.",
-                ))),
+                Ok(AdmissionDecision::RepeatBlocked) => {
+                    self.repeat_blocks = self.repeat_blocks.saturating_add(1);
+                    self.finish_step(reply, None, Ok(self.nack(
+                        "Repeated identical desktop action blocked. Inspect the screen or try a different approach.",
+                    )))
+                }
                 Err(error) => self.finish_step(reply, None, Err(error)),
             },
             Completion::Proposed(reply, result) => {
@@ -989,38 +1082,77 @@ impl Owner {
                 }
                 // A tool has one response, delivered after review. Retain only
                 // the counts until then. A local submitter gets the pause now.
-                if result.is_ok() && reply.caller.is_none() && let Some(run) = &mut self.block {
+                if result.is_ok()
+                    && reply.caller.is_none()
+                    && let Some(run) = &mut self.block
+                {
                     run.discard_tail();
                     return;
                 }
                 self.finish_step(
-                    reply, None,
+                    reply,
+                    None,
                     result.map(|()| self.nack("Awaiting confirmation on the desktop")),
                 );
             }
             Completion::Rechecked(approval, result) => {
-                if let Err(error) = &result {
-                    self.report_error(error);
-                }
                 self.rechecked(approval, result).await;
             }
             Completion::Submitted(reply, approval, progress, result) => {
+                self.overlay.set_active_target(None);
                 let halt = if progress.is_some_and(|progress| self.progress.record(progress)) {
-                    Some(gate::INEFFECTIVE_REASON)
+                    Some((
+                        PauseReason::ProgressStalled,
+                        gate::INEFFECTIVE_REASON.to_owned(),
+                    ))
                 } else if self.verify_budget.exhausted(&result) {
-                    Some("Paused after three unsuccessful verifications")
+                    Some((
+                        PauseReason::VerifyExhausted,
+                        "Paused after three unsuccessful verifications".to_owned(),
+                    ))
                 } else if matches!(result, Err(ControlError::Desktop(DesktopError::Cancelled))) {
-                    Some("Desktop action cancelled")
+                    Some((
+                        PauseReason::DesktopError,
+                        "Desktop action cancelled".to_owned(),
+                    ))
+                } else if let Err(error) = &result {
+                    match error {
+                        ControlError::Desktop(DesktopError::ElevatedTarget(_)) => {
+                            Some((PauseReason::ElevatedTarget, error.to_string()))
+                        }
+                        ControlError::Desktop(
+                            DesktopError::Unavailable(_) | DesktopError::Backend(_),
+                        ) => Some((PauseReason::DesktopError, error.to_string())),
+                        ControlError::Audio(_) => {
+                            Some((PauseReason::AudioError, error.to_string()))
+                        }
+                        ControlError::Model(ModelError::Transport(_)) => {
+                            Some((PauseReason::TransportError, error.to_string()))
+                        }
+                        ControlError::Model(ModelError::DeadlineExceeded) => {
+                            Some((PauseReason::DeadlineExceeded, error.to_string()))
+                        }
+                        _ => None,
+                    }
                 } else {
                     None
                 };
-                if let Some(reason) = halt {
+                if let Some((pause_reason, reason)) = halt {
                     self.finalize_active_step(&result);
-                    if matches!(result, Ok(ResultMsg::AppliedUnverified { .. } | ResultMsg::Verified(Evidence { verdict: Verdict::Uncertain { .. }, .. }))) {
+                    if matches!(
+                        result,
+                        Ok(ResultMsg::AppliedUnverified { .. }
+                            | ResultMsg::Verified(Evidence {
+                                verdict: Verdict::Uncertain { .. },
+                                ..
+                            }))
+                    ) {
                         self.record_outcome(CommandOutcome::AppliedUnverified);
                     }
-                    self.pause_with_error(reason).await;
-                } else if result.is_err() && let Err(error) = self.desktop.release_all_inputs().await {
+                    self.pause_with_reason(pause_reason, reason).await;
+                } else if result.is_err()
+                    && let Err(error) = self.desktop.release_all_inputs().await
+                {
                     self.pause_with_error(error).await;
                 }
                 let result = match result {
@@ -1378,6 +1510,18 @@ impl Owner {
         if !matches!(update, Update::Begin(_) | Update::Delta(_)) {
             self.active_step = Step::new(&update, approval.is_some());
         }
+        let pointer_action = matches!(
+            update,
+            Update::Ready(
+                Action::Click { .. }
+                    | Action::Move { .. }
+                    | Action::Drag { .. }
+                    | Action::Scroll { .. }
+            )
+        );
+        let active_target = pointer_action
+            .then(|| pointer_target(&update, pin.as_ref(), self.last.as_ref()))
+            .flatten();
         let mut work = self.work_for(&reply);
         let instant = self.instant_turn;
         // The next review capture can also measure a local key/text action.
@@ -1411,6 +1555,9 @@ impl Owner {
                 } else {
                     None
                 };
+                if pointer_action {
+                    work.overlay.set_active_target(active_target);
+                }
                 let mut result = work
                     .execute(update, instant, pin.as_ref(), before.as_mut())
                     .await?;

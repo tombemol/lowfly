@@ -15,11 +15,12 @@ use deskdive::{
         Primitive, Receipt, Rect, WindowInfo,
     },
     models::{
-        BrainEvent, BrainInput, Ctx, Input, ModelBundle, ModelCapabilities, ModelError, MotorEvent,
-        MotorGoal, MotorStatus, NoopDecider, Output, ProfileConfig, Target, TimedPointerState,
-        Verdict, verify,
+        BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, ModelCapabilities, ModelError,
+        MotorEvent, MotorGoal, MotorStatus, NoopDecider, Output, ProfileConfig, Target,
+        TimedPointerState, Verdict, Verify, verify,
     },
     overlay::{HudCueKind, OverlayEvent, OverlayShape, PillState},
+    telemetry::{HistoryRecord, TelemetryEvent, TelemetrySink},
     ui_copy::ERR_DRIFT_CANCELLED,
 };
 use futures::{Stream, StreamExt, future::BoxFuture, stream::BoxStream};
@@ -27,6 +28,142 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout};
 
 use support::*;
+
+#[derive(Default)]
+struct CapturedHistory(Mutex<Vec<HistoryRecord>>);
+
+impl TelemetrySink for CapturedHistory {
+    fn record(&self, event: TelemetryEvent) -> std::io::Result<()> {
+        if let TelemetryEvent::History(record) = event {
+            self.0.lock().unwrap().push(record);
+        }
+        Ok(())
+    }
+}
+
+async fn start_with_history(
+    io: &Arc<Harness>,
+    desktop: Arc<dyn DesktopBackend>,
+    verify: Arc<dyn Verify>,
+    history: Arc<CapturedHistory>,
+) -> ControlHandle {
+    ControlHandle::start_with_runtime(
+        config(),
+        desktop,
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            tts: Arc::new(deskdive::models::tts::Disabled),
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify,
+            capabilities: io.capabilities,
+        },
+        ControlRuntime {
+            telemetry: Some((history, "test-provider".into(), "test-model".into())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn until_history(history: &CapturedHistory, reason: PauseReason) -> HistoryRecord {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(record) = history
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|record| record.pause_reason == Some(reason))
+                .cloned()
+            {
+                break record;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("history record timed out")
+}
+
+struct UncertainVerifier;
+
+impl Verify for UncertainVerifier {
+    fn assess(&self, _: Ctx, _: Check) -> BoxFuture<'static, Result<Verdict, ModelError>> {
+        Box::pin(async {
+            Ok(Verdict::Uncertain {
+                reason: "evidence remained inconclusive".into(),
+            })
+        })
+    }
+}
+
+struct PixelChangeDesktop(Arc<Harness>);
+
+impl DesktopBackend for PixelChangeDesktop {
+    fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        self.0.observe(request)
+    }
+
+    fn apply(
+        &self,
+        id: u64,
+        primitive: Primitive,
+        token: tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        Box::pin(async move {
+            let receipt = self.0.apply(id, primitive, token).await?;
+            self.0.pixel.fetch_add(64, Ordering::Relaxed);
+            Ok(receipt)
+        })
+    }
+
+    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+        self.0.events()
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+        self.0.release_all_inputs()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+}
+
+struct ElevatedDesktop(Arc<Harness>);
+
+impl DesktopBackend for ElevatedDesktop {
+    fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        self.0.observe(request)
+    }
+
+    fn apply(
+        &self,
+        _: u64,
+        _: Primitive,
+        _: tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        Box::pin(async { Err(DesktopError::ElevatedTarget("Editor".into())) })
+    }
+
+    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+        self.0.events()
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+        self.0.release_all_inputs()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+}
 
 struct HybridUiaDesktop {
     io: Arc<Harness>,
@@ -1755,7 +1892,10 @@ async fn brain_barge_in_keeps_both_halves_of_the_utterance_on_one_dialogue() {
     assert!(events.try_recv().is_err());
     assert!(!ctx.cancellation_token.is_cancelled());
     assert!(after.generation_id > before.generation_id);
-    assert_eq!(after.observation_id, None);
+    let fresh_observation = after
+        .observation_id
+        .expect("barge-in captures a fresh frame");
+    assert!(Some(fresh_observation) > before.observation_id);
     assert!(io.trace.lock().unwrap().contains(&"release"));
     assert!(!io.speech_tokens.lock().unwrap()[0].is_cancelled());
     mic.unbounded_send(vec![7]).unwrap();
@@ -1768,12 +1908,33 @@ async fn brain_barge_in_keeps_both_halves_of_the_utterance_on_one_dialogue() {
         control
             .submit(
                 envelope(&before),
-                Update::Ready(Action::Text("late".into()))
+                Update::Ready(Action::Click {
+                    target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+                    button: MouseButton::Left,
+                    count: 1,
+                })
             )
             .await,
         Ok(ResultMsg::Nack { .. })
     ));
-    assert!(io.applied.lock().unwrap().is_empty());
+    let fresh_click = brain_submit(
+        &io,
+        &control,
+        Update::Ready(Action::Click {
+            target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+            button: MouseButton::Left,
+            count: 1,
+        }),
+    )
+    .await;
+    assert!(matches!(fresh_click, ResultMsg::Verified(_)));
+    assert!(
+        io.applied
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(observation_id, _)| *observation_id == fresh_observation)
+    );
     io.physical(key("Key"));
     until_state(&control, SessionState::Paused).await;
     assert!(ctx.cancellation_token.is_cancelled());
@@ -5951,6 +6112,47 @@ async fn russian_speech_can_stop_or_pause_review_but_never_approve_it() {
 }
 
 #[tokio::test]
+async fn pt_br_para_is_final_only_and_stale_partial_stop_is_ignored() {
+    use deskdive::models::SpeechEvent::{Final, Partial};
+
+    let recorder = Recorder::listening(false);
+    let control = recorder.start().await;
+    control
+        .command("summarize the screen".into())
+        .await
+        .unwrap();
+    until_inputs(&recorder.io, 2).await;
+    recorder.recognition.push(Ok(Partial("para".into())));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    recorder.recognition.push(Ok(Final("para".into())));
+    assert_eq!(
+        until_state(&control, SessionState::Terminated).await.state,
+        SessionState::Terminated
+    );
+
+    let recorder = Recorder::listening(false);
+    let control = recorder.start().await;
+    recorder.recognition.push(Ok(Partial("continue".into())));
+    timeout(Duration::from_secs(1), async {
+        while recorder.partials().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    control
+        .command("summarize the screen".into())
+        .await
+        .unwrap();
+    until_inputs(&recorder.io, 2).await;
+    recorder.recognition.push(Ok(Partial("stop".into())));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn wake_filters_pcm_and_background_before_provisional_and_committed_commands() {
     use deskdive::models::SpeechEvent::*;
     let recorder = Recorder::listening(true);
@@ -7511,4 +7713,150 @@ async fn browser_tab_selects_natively_and_reports_uncertain_when_tabs_stay_uncha
     ));
     assert!(io.applied.lock().unwrap().is_empty());
     assert_eq!(desktop.selected_calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn pause_reason_and_history_track_user_escape_and_physical_takeover() {
+    let io = Arc::new(Harness::default());
+    let history = Arc::new(CapturedHistory::default());
+    let control = start_with_history(&io, io.clone(), io.clone(), history.clone()).await;
+
+    control
+        .command("summarize the screen".into())
+        .await
+        .unwrap();
+    until_state(&control, SessionState::Running).await;
+    io.physical(key("Escape"));
+    let escaped = until_state(&control, SessionState::Paused).await;
+    assert_eq!(escaped.pause_reason, Some(PauseReason::UserEscape));
+    let escape_record = until_history(&history, PauseReason::UserEscape).await;
+    assert_eq!(escape_record.pause_reason, Some(PauseReason::UserEscape));
+    assert_eq!(escape_record.outcome, Some(CommandOutcome::Cancelled));
+
+    control.resume().await.unwrap();
+    control
+        .command("summarize the screen again".into())
+        .await
+        .unwrap();
+    until_state(&control, SessionState::Running).await;
+    io.physical(InputKind::Button {
+        button: MouseButton::Left,
+        pressed: true,
+        on_overlay: false,
+    });
+    let taken_over = until_state(&control, SessionState::Paused).await;
+    assert_eq!(taken_over.pause_reason, Some(PauseReason::PhysicalTakeover));
+    let takeover_record = until_history(&history, PauseReason::PhysicalTakeover).await;
+    assert_eq!(
+        takeover_record.pause_reason,
+        Some(PauseReason::PhysicalTakeover)
+    );
+    assert_eq!(takeover_record.outcome, Some(CommandOutcome::Cancelled));
+}
+
+#[tokio::test]
+async fn progress_stall_pause_reason_is_saved_to_status_and_history() {
+    let io = Arc::new(Harness::default());
+    let history = Arc::new(CapturedHistory::default());
+    let control = start_with_history(&io, io.clone(), io.clone(), history.clone()).await;
+    let move_action = Update::Ready(Action::Move {
+        target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+    });
+
+    for _ in 0..3 {
+        let _ = submit(&control, move_action.clone()).await;
+    }
+
+    let paused = until_state(&control, SessionState::Paused).await;
+    assert_eq!(paused.pause_reason, Some(PauseReason::ProgressStalled));
+    let record = until_history(&history, PauseReason::ProgressStalled).await;
+    assert_eq!(record.pause_reason, Some(PauseReason::ProgressStalled));
+    assert_eq!(record.outcome, Some(CommandOutcome::Failed));
+}
+
+#[tokio::test]
+async fn verify_exhaustion_pause_reason_is_saved_to_status_and_history() {
+    let io = Arc::new(Harness::default());
+    let desktop: Arc<dyn DesktopBackend> = Arc::new(PixelChangeDesktop(io.clone()));
+    let history = Arc::new(CapturedHistory::default());
+    let control =
+        start_with_history(&io, desktop, Arc::new(UncertainVerifier), history.clone()).await;
+    let click = Update::Ready(Action::Click {
+        target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+        button: MouseButton::Left,
+        count: 1,
+    });
+    control
+        .command("click the target three times".into())
+        .await
+        .unwrap();
+    until_inputs(&io, 2).await;
+
+    for _ in 0..2 {
+        assert!(matches!(
+            brain_submit(&io, &control, click.clone()).await,
+            ResultMsg::Verified(Evidence {
+                verdict: Verdict::Uncertain { .. },
+                ..
+            })
+        ));
+    }
+    let _ = queue_brain_update(&io, &control, click).await;
+
+    let paused = until_state(&control, SessionState::Paused).await;
+    assert_eq!(paused.pause_reason, Some(PauseReason::VerifyExhausted));
+    let record = until_history(&history, PauseReason::VerifyExhausted).await;
+    assert_eq!(record.pause_reason, Some(PauseReason::VerifyExhausted));
+    assert_eq!(record.outcome, Some(CommandOutcome::AppliedUnverified));
+}
+
+#[tokio::test]
+async fn elevated_target_pause_reason_is_saved_to_status_and_history() {
+    let io = Arc::new(Harness::default());
+    let desktop: Arc<dyn DesktopBackend> = Arc::new(ElevatedDesktop(io.clone()));
+    let history = Arc::new(CapturedHistory::default());
+    let control = start_with_history(&io, desktop, io.clone(), history.clone()).await;
+
+    let result = submit(
+        &control,
+        Update::Ready(Action::Move {
+            target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+        }),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(ControlError::Desktop(DesktopError::ElevatedTarget(_)))
+    ));
+
+    let paused = until_state(&control, SessionState::Paused).await;
+    assert_eq!(paused.pause_reason, Some(PauseReason::ElevatedTarget));
+    let record = until_history(&history, PauseReason::ElevatedTarget).await;
+    assert_eq!(record.pause_reason, Some(PauseReason::ElevatedTarget));
+    assert_eq!(record.outcome, Some(CommandOutcome::Failed));
+}
+
+#[tokio::test]
+async fn idle_voice_turn_tolerates_small_mouse_jitter_but_not_a_deliberate_sweep() {
+    let io = Arc::new(Harness {
+        capabilities: ModelCapabilities {
+            speech_input: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let control = io.start().await;
+    control
+        .command("summarize the screen".into())
+        .await
+        .unwrap();
+    until_state(&control, SessionState::Running).await;
+
+    io.physical(InputKind::Motion { dx: 7.0, dy: 0.0 });
+    io.physical(InputKind::Motion { dx: 35.9, dy: 0.0 });
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+
+    io.physical(InputKind::Motion { dx: 36.1, dy: 0.0 });
+    let paused = until_state(&control, SessionState::Paused).await;
+    assert_eq!(paused.pause_reason, Some(PauseReason::PhysicalTakeover));
 }

@@ -82,7 +82,9 @@ impl EchoGate {
             self.voice_until = Some(now + VOICE_HOLD);
             return true;
         }
-        false
+        // Once near-end speech crosses the gate, bridge short quiet gaps so
+        // packet boundaries do not chop a barge-in into isolated fragments.
+        self.voice_until.is_some_and(|end| now < end)
     }
 
     pub fn allows_activity(&mut self) -> bool {
@@ -125,6 +127,16 @@ mod tests {
         assert!(gate.playback.len() <= MAX_CHUNKS);
         assert!(!gate.allows_activity());
         assert!(!gate.microphone(&[512; 320]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn near_end_voice_hold_bridges_quiet_chunks_during_playback() {
+        let mut gate = EchoGate::default();
+        gate.speaker(&[1024; 12_000]);
+        assert!(gate.microphone(&[2048; 320]));
+        assert!(gate.microphone(&[0; 320]));
+        tokio::time::advance(Duration::from_millis(401)).await;
+        assert!(!gate.microphone(&[0; 320]));
     }
 
     #[tokio::test(start_paused = true)]

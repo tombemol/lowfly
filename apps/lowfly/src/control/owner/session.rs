@@ -10,6 +10,39 @@ pub(super) struct Turn {
     steps: Vec<HistoryStep>,
 }
 
+pub(super) fn pause_reason_from_error(error: &str) -> PauseReason {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("malformed") {
+        PauseReason::MalformedToolLimit
+    } else if lower.contains("unsuccessful verifications") {
+        PauseReason::VerifyExhausted
+    } else if lower.contains("actions without screen or focus progress") {
+        PauseReason::ProgressStalled
+    } else if lower.contains("spending limit") {
+        PauseReason::SpendingLimit
+    } else if lower.contains("physical input monitor") {
+        PauseReason::MonitorFailed
+    } else if lower.contains("higher privilege") || lower.contains("uipi") {
+        PauseReason::ElevatedTarget
+    } else if lower.starts_with("audio ") {
+        PauseReason::AudioError
+    } else if lower.contains("deadline exceeded") {
+        PauseReason::DeadlineExceeded
+    } else if lower.contains("transport failed") || lower.contains("transport error") {
+        PauseReason::TransportError
+    } else if lower.contains("model request cancelled") {
+        PauseReason::ModelCancelled
+    } else if lower.contains("desktop") {
+        PauseReason::DesktopError
+    } else if lower.contains("review expired") || lower.contains("confirmation expired") {
+        PauseReason::ReviewTimeout
+    } else if lower.contains("review cancelled") || lower.contains("review canceled") {
+        PauseReason::ReviewCancelled
+    } else {
+        PauseReason::OtherError
+    }
+}
+
 impl Owner {
     pub(super) fn proposal_origin(&self) -> ProposalOrigin {
         ProposalOrigin {
@@ -74,7 +107,7 @@ impl Owner {
                 .finish_hud(self.scene(), self.hud_context())
                 .await
         {
-            self.report_error(error);
+            self.notify_error(error);
         }
     }
 
@@ -97,7 +130,15 @@ impl Owner {
             _ => Ready,
         };
         let takeover = self.takeover_until;
-        let drained = self.interrupt(next_state).await;
+        let drained = if next_state == Paused && self.monitor != MonitorState::Healthy {
+            self.interrupt_with_pause_reason(
+                PauseReason::MonitorFailed,
+                Some(Arc::from("Physical input monitor unavailable")),
+            )
+            .await
+        } else {
+            self.interrupt(next_state).await
+        };
         self.takeover_until = takeover;
         drained?;
         self.spending_limit_reached();
@@ -112,6 +153,9 @@ impl Owner {
         self.client_observation = None;
         self.capture_request = self.config.capture.clone();
         if next_state == Ready {
+            self.last_pause = None;
+            self.status.pause_reason = None;
+            self.overlay.set_pause_notice(None, None);
             self.listen();
         }
         Ok(SessionResetOutcome::Reset {
@@ -136,6 +180,10 @@ impl Owner {
         if matches!(self.status.state, Terminated | Paused | Editing) {
             self.authority.reactivate();
             self.progress = gate::ProgressGuard::default();
+            self.last_pause = None;
+            self.status.pause_reason = None;
+            self.repeat_blocks = 0;
+            self.overlay.set_pause_notice(None, None);
             self.status.state = Ready;
             self.listen();
             self.present().await?;
@@ -150,7 +198,8 @@ impl Owner {
         let stricter = mode.is_stricter_than(self.config.execution_mode);
         self.config.execution_mode = mode;
         if stricter && matches!(self.status.state, Running | Reviewing) {
-            self.interrupt(Paused).await
+            self.interrupt_with_pause_reason(PauseReason::StricterMode, None)
+                .await
         } else {
             if self.dialogue.as_ref().is_some_and(|brain| brain.dormant) {
                 self.dialogue = None;
@@ -167,7 +216,7 @@ impl Owner {
             if self.status.state == Listening {
                 self.status.state = Ready;
                 if let Err(error) = self.present().await {
-                    self.report_error(error);
+                    self.notify_error(error);
                 }
             }
         } else if self.status.state == Ready {
@@ -175,7 +224,7 @@ impl Owner {
             if self.status.state == Listening
                 && let Err(error) = self.present().await
             {
-                self.report_error(error);
+                self.notify_error(error);
             }
         }
     }
@@ -210,17 +259,66 @@ impl Owner {
         self.speech = None;
     }
 
-    pub(super) fn report_error(&self, error: impl std::fmt::Display) {
-        let _ = self.events.send(SessionEvent::Error(error.to_string()));
+    pub(super) fn report_error(&self, reason: PauseReason, error: impl std::fmt::Display) {
+        let error = error.to_string();
+        tracing::warn!(?reason, %error, "Session paused");
+        let _ = self.events.send(SessionEvent::Error(error));
+    }
+
+    pub(super) fn notify_error(&self, error: impl std::fmt::Display) {
+        let error = error.to_string();
+        tracing::warn!(%error, "Session error");
+        let _ = self.events.send(SessionEvent::Error(error));
     }
 
     pub(super) async fn pause_with_error(&mut self, error: impl std::fmt::Display) {
-        self.report_error(error);
-        self.record_outcome(CommandOutcome::Failed);
-        let _ = self.interrupt(Paused).await;
+        let error = error.to_string();
+        let reason = pause_reason_from_error(&error);
+        self.pause_with_reason(reason, error).await;
+    }
+
+    pub(super) async fn pause_with_reason(
+        &mut self,
+        reason: PauseReason,
+        error: impl std::fmt::Display,
+    ) {
+        let error = error.to_string();
+        self.report_error(reason, &error);
+        self.record_outcome(if reason == PauseReason::ModelCancelled {
+            CommandOutcome::Cancelled
+        } else {
+            CommandOutcome::Failed
+        });
+        let _ = self
+            .interrupt_with_pause_reason(reason, Some(Arc::from(error)))
+            .await;
+    }
+
+    pub(super) async fn interrupt_with_pause_reason(
+        &mut self,
+        reason: PauseReason,
+        detail: Option<Arc<str>>,
+    ) -> Result<(), ControlError> {
+        self.set_pause_reason(reason, detail);
+        let cause = if reason == PauseReason::ModelCancelled {
+            ModelError::Cancelled.into()
+        } else {
+            ControlError::Blocked(Paused)
+        };
+        self.interrupt_with(Paused, cause).await
+    }
+
+    pub(super) fn set_pause_reason(&mut self, reason: PauseReason, detail: Option<Arc<str>>) {
+        self.last_pause = Some((reason, detail.clone()));
+        self.status.pause_reason = Some(reason);
+        self.overlay
+            .set_pause_notice(Some(reason), detail.as_deref());
     }
 
     pub(super) async fn interrupt(&mut self, state: SessionState) -> Result<(), ControlError> {
+        if state == Paused && self.status.pause_reason.is_none() {
+            self.set_pause_reason(PauseReason::OperatorPaused, None);
+        }
         let cause = if blocked(state) {
             ControlError::Blocked(state)
         } else {
@@ -247,6 +345,7 @@ impl Owner {
             self.voice_grant = None;
         }
         let leaving_running = self.status.state == Running && state == Listening;
+        self.overlay.set_active_target(None);
         self.overlay.invalidate_feedback(self.status.generation_id);
         self.retire_generation();
         self.status.scene_revision += 1;
@@ -276,13 +375,17 @@ impl Owner {
                 self.authority.revoke();
             }
             self.status.state = Paused;
+            if let Err(error) = &drained {
+                let error = error.to_string();
+                self.set_pause_reason(pause_reason_from_error(&error), Some(Arc::from(error)));
+            }
         }
         self.finish_command();
         // A replacement command draws Running in its cancellable capture job.
         if self.status.state != Running {
             self.present()
                 .await
-                .inspect_err(|error| self.report_error(error))?;
+                .inspect_err(|error| self.notify_error(error))?;
         }
         if leaving_running {
             self.takeover_until = Some(Instant::now());
@@ -367,11 +470,11 @@ impl Owner {
         }
         if let Err(error) = &released {
             self.record_outcome(CommandOutcome::Failed);
-            self.report_error(error);
+            self.notify_error(error);
         }
         if let Err(error) = &flushed {
             self.record_outcome(CommandOutcome::Failed);
-            self.report_error(error);
+            self.notify_error(error);
         }
         released?;
         flushed?;
@@ -476,6 +579,15 @@ impl Owner {
 
     pub(super) fn finish_command(&mut self) {
         self.release_voice_grant();
+        let had_command = self.command_origin.take().is_some();
+        let outcome = std::mem::replace(&mut self.turn_outcome, CommandOutcome::Completed);
+        let pause_reason = self
+            .last_pause
+            .as_ref()
+            .map(|(reason, _)| *reason)
+            .or(self.status.pause_reason);
+        let repeat_blocks = self.repeat_blocks;
+        self.repeat_blocks = 0;
         let turn = self.turn.take();
         self.dry_run_steps.clear();
         self.active_step = None;
@@ -522,9 +634,9 @@ impl Owner {
                         elapsed_ms: finished.duration_since(turn.started).as_millis() as u64,
                         steps: crate::telemetry::history::HistorySteps::try_from(turn.steps)
                             .expect("monotonic owner history"),
-                        outcome: None,
-                        pause_reason: None,
-                        repeat_blocks: 0,
+                        outcome: Some(outcome),
+                        pause_reason,
+                        repeat_blocks,
                     };
                     if let Err(error) =
                         sink.record(crate::telemetry::TelemetryEvent::History(record))
@@ -534,8 +646,6 @@ impl Owner {
                 }
             });
         }
-        let had_command = self.command_origin.take().is_some();
-        let outcome = std::mem::replace(&mut self.turn_outcome, CommandOutcome::Completed);
         if let Some((reply, outcome)) = self.terminal.take() {
             self.overlay.set_companion_outcome(outcome);
             let _ = reply.send(Ok(outcome));

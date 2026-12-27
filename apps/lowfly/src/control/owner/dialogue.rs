@@ -1173,6 +1173,10 @@ impl Owner {
             }
             return;
         }
+        self.last_pause = None;
+        self.status.pause_reason = None;
+        self.repeat_blocks = 0;
+        self.overlay.set_pause_notice(None, None);
         if let Some(intent) = RememberIntent::parse(&text) {
             let temporary = origin == CommandOrigin::CommittedSpeech
                 && self.voice_grant.is_none()
@@ -1206,7 +1210,7 @@ impl Owner {
                     if let Some(reply) = reply {
                         reply.reject(error)
                     } else {
-                        self.report_error(error)
+                        self.notify_error(error)
                     }
                 }
             }
@@ -1410,7 +1414,7 @@ impl Owner {
         if let Some(audio) = &self.audio
             && let Err(error) = audio.flush_playback().await
         {
-            self.report_error(error);
+            self.notify_error(error);
         }
     }
 
@@ -1431,6 +1435,9 @@ impl Owner {
 
     async fn barge_in(&mut self) {
         self.record_heard_prefix();
+        if let Some(brain) = &mut self.dialogue {
+            brain.pending_audio.clear();
+        }
         if let Some(pending) = &mut self.pending {
             if pending.withdraw(None) {
                 self.record_outcome(CommandOutcome::Cancelled);
@@ -1458,6 +1465,29 @@ impl Owner {
             brain.finishing = 0;
             let voice = self.voice_grant.is_some();
             if self.interrupt(Running).await.is_ok() {
+                if self.status.observation_id.is_none()
+                    || self.last.as_ref().is_none_or(|frame| {
+                        frame.captured_at.elapsed() > Duration::from_millis(400)
+                    })
+                {
+                    let mut work = self.work();
+                    match work.capture(self.capture_request.clone()).await {
+                        Ok(frame) => {
+                            self.status.observation_id = Some(frame.observation_id);
+                            self.capture_request = work.capture_request;
+                            self.last = Some(frame.clone());
+                            if brain.epoch.is_some() {
+                                brain
+                                    .frames
+                                    .begin_epoch(Some(&frame), self.status.scene_revision);
+                            }
+                        }
+                        Err(error) => {
+                            self.pause_with_error(error).await;
+                            return;
+                        }
+                    }
+                }
                 if voice && let Err(error) = self.acquire_voice_grant() {
                     self.pause_with_error(error).await;
                     return;
@@ -1561,7 +1591,7 @@ impl Owner {
             if let Some(caller) = reply.command_reply {
                 let _ = caller.send(outcome);
             } else if let Err(error) = outcome {
-                self.report_error(error);
+                self.notify_error(error);
             }
         }
     }
@@ -1572,7 +1602,7 @@ impl Owner {
             self.record_outcome(CommandOutcome::Failed);
             self.dialogue = None;
             self.stop_playback().await;
-            self.report_error(error);
+            self.notify_error(error);
         } else {
             self.pause_with_error(error).await;
         }
@@ -1588,7 +1618,7 @@ impl Owner {
                     self.stop_playback().await;
                 } else {
                     let _ = self
-                        .interrupt_with(Paused, ModelError::Cancelled.into())
+                        .interrupt_with_pause_reason(PauseReason::ModelCancelled, None)
                         .await;
                 }
                 return;
@@ -1783,12 +1813,11 @@ impl Owner {
                     if stop_audio {
                         self.clear_playback();
                     }
-                    if self
+                    if let Err(error) = self
                         .drain_cancelled(stop_audio, ModelError::Cancelled.into())
                         .await
-                        .is_err()
                     {
-                        let _ = self.interrupt(Paused).await;
+                        self.pause_with_error(error).await;
                     } else {
                         self.start_playback();
                         self.feedback().send(HudCueKind::ActionFinished);
@@ -2059,6 +2088,28 @@ impl Owner {
         if matches!(self.status.state, Running | Reviewing)
             && let Some(Ok(speech)) = &event
         {
+            match speech {
+                SpeechEvent::Partial(_) => {
+                    let generation = self.status.generation_id;
+                    let mic = self.speech.as_mut().unwrap();
+                    if *mic.started_in.get_or_insert(generation) != generation {
+                        return;
+                    }
+                }
+                SpeechEvent::Final(_) => {
+                    let generation = self.status.generation_id;
+                    if self
+                        .speech
+                        .as_ref()
+                        .unwrap()
+                        .started_in
+                        .is_some_and(|started| started != generation)
+                    {
+                        return;
+                    }
+                }
+                _ => {}
+            }
             if let SpeechEvent::Partial(text) | SpeechEvent::Final(text) = speech {
                 let lower = addressed(&self.config, text)
                     .filter(|s| !s.is_empty())
@@ -2074,7 +2125,6 @@ impl Owner {
                 match clean {
                     "stop"
                     | "emergency stop"
-                    | "para"
                     | "parar"
                     | "pare"
                     | "parada de emergência"
@@ -2087,9 +2137,15 @@ impl Owner {
                         let _ = self.interrupt(Terminated).await;
                         return;
                     }
+                    "para" if matches!(speech, SpeechEvent::Final(_)) => {
+                        let _ = self.interrupt(Terminated).await;
+                        return;
+                    }
                     "cancel" | "cancelar" | "cancela" | "cancele" | "取消" | "отмена"
                     | "отмени" | "отменить" => {
-                        let _ = self.interrupt(Paused).await;
+                        let _ = self
+                            .interrupt_with_pause_reason(PauseReason::VoiceCancel, None)
+                            .await;
                         return;
                     }
                     _ => {}
@@ -2224,7 +2280,7 @@ impl Owner {
                 self.partial(String::new());
                 if let Some(Err(error)) = event {
                     tracing::warn!("Voice input stopped. {error}");
-                    self.report_error(format!("Voice input stopped: {error}"));
+                    self.notify_error(format!("Voice input stopped: {error}"));
                 }
                 self.speech = None;
                 if self.status.state == Listening {

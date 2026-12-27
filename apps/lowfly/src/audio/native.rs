@@ -19,6 +19,9 @@ use tokio::sync::watch;
 use super::{rate::Converter, *};
 use crate::recording::audio::timestamp_ns;
 
+const CAPTURE_QUEUE_DEPTH: usize = 32;
+const MAX_PLAYBACK_RECOVERIES: usize = 2;
+
 #[cfg(target_os = "windows")]
 #[path = "wasapi.rs"]
 mod wasapi;
@@ -43,6 +46,7 @@ impl CpalAudio {
 #[derive(Default)]
 struct Output {
     generation: u64,
+    next_player_id: u64,
     player: Option<Player>,
     cursor: Option<(PlaybackKey, Arc<AtomicUsize>)>,
 }
@@ -64,11 +68,20 @@ struct Packet {
 }
 
 struct Player {
+    id: u64,
     stream: Stream,
     tx: mpsc::Sender<Packet>,
     error: watch::Receiver<Option<String>>,
     progress: Arc<Progress>,
 }
+
+type PlayerChannel = (
+    u64,
+    mpsc::Sender<Packet>,
+    Arc<Progress>,
+    watch::Receiver<Option<String>>,
+    Option<Arc<AtomicUsize>>,
+);
 
 #[derive(Default)]
 struct Progress {
@@ -99,7 +112,7 @@ macro_rules! build_stream {
 
 impl AudioBackend for CpalAudio {
     fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
-        let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
+        let (tx, rx) = mpsc::channel(CAPTURE_QUEUE_DEPTH);
         let tap = self.tap.clone();
         #[cfg(target_os = "windows")]
         tokio::spawn(wasapi::capture(tx, tap, self.voice_state.clone()));
@@ -182,43 +195,97 @@ impl AudioBackend for CpalAudio {
 }
 
 impl CpalAudio {
+    fn player_channel(
+        &self,
+        generation: u64,
+        failed_player: Option<u64>,
+        key: Option<PlaybackKey>,
+    ) -> Result<Option<PlayerChannel>, AudioError> {
+        let mut output = self.output.lock().unwrap();
+        if generation != output.generation {
+            return Ok(None);
+        }
+        if failed_player
+            .is_some_and(|id| output.player.as_ref().is_some_and(|player| player.id == id))
+        {
+            output.player = None;
+        }
+        if output.player.is_none() {
+            output.next_player_id = output.next_player_id.wrapping_add(1).max(1);
+            output.player = Some(Player::open(output.next_player_id, self.tap.clone())?);
+        }
+        let rendered = output.counter(key);
+        let player = output.player.as_ref().unwrap();
+        Ok(Some((
+            player.id,
+            player.tx.clone(),
+            player.progress.clone(),
+            player.error.clone(),
+            rendered,
+        )))
+    }
+
     fn enqueue(&self, key: Option<PlaybackKey>, pcm: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
         let generation = self.output.lock().unwrap().generation;
         Box::pin(async move {
-            let (tx, progress, mut error, rendered) = {
-                let mut output = self.output.lock().unwrap();
-                if pcm.is_empty() || generation != output.generation {
-                    return Ok(());
-                }
-                if output.player.is_none() {
-                    output.player = Some(Player::open(self.tap.clone())?);
-                }
-                let rendered = output.counter(key);
-                let player = output.player.as_ref().unwrap();
-                (
-                    player.tx.clone(),
-                    player.progress.clone(),
-                    player.error.clone(),
-                    rendered,
-                )
+            if pcm.is_empty() {
+                return Ok(());
+            }
+            let Some(mut channel) = self.player_channel(generation, None, key)? else {
+                return Ok(());
             };
+            let mut recoveries = 0;
             for packet in pcm.chunks(480) {
-                tokio::select! {
-                    biased;
-                    failure = error.wait_for(Option::is_some) => {
-                        // The error sender and data receiver close together on flush.
-                        return match failure {
-                            Ok(message) => Err(AudioError::Playback(message.clone().unwrap())),
-                            Err(_) => Ok(()),
-                        };
-                    }
-                    slot = tx.reserve() => {
-                        let Ok(slot) = slot else { return Ok(()) };
-                        progress.packets.fetch_add(1, Ordering::Release);
-                        slot.send(Packet {
-                            source: packet.to_vec(),
-                            rendered: rendered.clone(),
-                        });
+                loop {
+                    let (player_id, tx, progress, mut error, rendered) = (
+                        channel.0,
+                        channel.1.clone(),
+                        channel.2.clone(),
+                        channel.3.clone(),
+                        channel.4.clone(),
+                    );
+                    tokio::select! {
+                        biased;
+                        failure = error.wait_for(Option::is_some) => {
+                            let message = match failure {
+                                Ok(message) => message.clone().unwrap_or_else(|| "output stream failed".into()),
+                                // Flush closes both sides; stale producers finish quietly.
+                                Err(_) => return Ok(()),
+                            };
+                            if recoveries >= MAX_PLAYBACK_RECOVERIES {
+                                return Err(AudioError::Playback(message));
+                            }
+                            recoveries += 1;
+                            let Some(next) = self.player_channel(generation, Some(player_id), key)? else {
+                                return Ok(());
+                            };
+                            channel = next;
+                        }
+                        slot = tx.reserve() => {
+                            match slot {
+                                Ok(slot) => {
+                                    progress.packets.fetch_add(1, Ordering::Release);
+                                    slot.send(Packet {
+                                        source: packet.to_vec(),
+                                        rendered,
+                                    });
+                                    break;
+                                }
+                                Err(_) => {
+                                    if generation != self.output.lock().unwrap().generation {
+                                        return Ok(());
+                                    }
+                                    if recoveries >= MAX_PLAYBACK_RECOVERIES {
+                                        return Err(AudioError::Playback("output stream closed".into()));
+                                    }
+                                    recoveries += 1;
+                                    let Some(next) = self.player_channel(generation, Some(player_id), key)? else {
+                                        return Ok(());
+                                    };
+                                    channel = next;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -295,6 +362,7 @@ where
 {
     let mut resample = Converter::new(config.sample_rate, TAP_MIC_RATE_HZ);
     let mut packet = Vec::with_capacity(CAPTURE_SAMPLES);
+    let dropped_packets = Arc::new(AtomicU64::new(0));
     let channels = usize::from(config.channels);
     move |data: &[T], info| {
         let observer = tap.as_ref().filter(|tap| tap.is_active());
@@ -315,7 +383,12 @@ where
                         tap.try_push_mic(start_ns, &complete);
                         start_ns += 20_000_000;
                     }
-                    let _ = tx.try_send(Ok(complete));
+                    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(Ok(complete)) {
+                        let dropped = dropped_packets.fetch_add(1, Ordering::Relaxed) + 1;
+                        if dropped == 1 || dropped.is_power_of_two() {
+                            tracing::warn!(dropped = dropped, "Dropped audio capture packets");
+                        }
+                    }
                     if let Some(ready) = ready.take() {
                         let _ = ready.try_send(Ok(()));
                     }
@@ -332,7 +405,7 @@ fn report_capture_error(error: cpal::Error, events: &mpsc::Sender<CaptureEvent>)
 }
 
 impl Player {
-    fn open(tap: Option<Arc<AudioTap>>) -> Result<Self, AudioError> {
+    fn open(id: u64, tap: Option<Arc<AudioTap>>) -> Result<Self, AudioError> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or_else(|| unavailable(std::io::ErrorKind::NotFound))?;
@@ -351,6 +424,7 @@ impl Player {
         .map_err(unavailable)?;
         stream.play().map_err(unavailable)?;
         Ok(Self {
+            id,
             stream,
             tx,
             error,
