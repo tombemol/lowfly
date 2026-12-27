@@ -132,6 +132,9 @@ pub(super) fn evaluate(check: &Check, roi: Option<Rect>) -> Verdict {
 }
 
 fn pixel_change(check: &Check, explicit: Option<Rect>) -> Verdict {
+    // `explicit` is the profile's strict verify_roi. `check.target_roi` is an
+    // implicit hint from the action target; changes outside that hint remain
+    // useful progress evidence but cannot by themselves prove the effect.
     let Some(roi) = explicit.or(check.target_roi) else {
         return unknown();
     };

@@ -66,10 +66,10 @@ impl ProgressGuard {
 }
 
 pub(super) fn progressed_for(is_move: bool, before: &Observation, after: &Observation) -> bool {
-    if is_move
-        && let (Some(prev), Some(next)) = (before.pointer, after.pointer)
-        && (prev.point.x - next.point.x).hypot(prev.point.y - next.point.y) > 1e-3
-    {
+    // A move to a new target is itself progress even when the backend omits
+    // the cursor from the captured frame. Exact repeats are handled by the
+    // separate RepeatGuard, which has access to the submitted coordinates.
+    if is_move {
         return true;
     }
     progressed(before, after)
@@ -599,6 +599,13 @@ pub(super) fn recheck(before: &Observation, after: &Observation) -> Gate {
     if before.frame == after.frame {
         return Gate::Allow;
     }
+    // Peripheral banners can animate while the foreground and UIA control
+    // layout stay stable. Ignore those pixels only when the changed raster
+    // lies outside every stable control; the review owner separately rechecks
+    // the pinned target identity.
+    if peripheral_ui_change(before, after, MAX_CHANNEL_DRIFT) {
+        return Gate::Allow;
+    }
     let (w, h) = before.frame.dimensions();
     let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
     let mut changed = 0u32;
@@ -626,9 +633,82 @@ pub(super) fn recheck(before: &Observation, after: &Observation) -> Gate {
     }
 }
 
+fn peripheral_ui_change(before: &Observation, after: &Observation, max_drift: u8) -> bool {
+    let before_elements = crate::models::som_elements(before);
+    let after_elements = crate::models::som_elements(after);
+    if before_elements.is_empty() || before_elements.len() != after_elements.len() {
+        return false;
+    }
+    let mut controls = Vec::with_capacity(before_elements.len());
+    for element in &before_elements {
+        let Some(same) = after_elements.iter().find(|candidate| {
+            candidate.uia_key == element.uia_key && candidate.bounds == element.bounds
+        }) else {
+            return false;
+        };
+        controls.push(same.bounds);
+    }
+    let Some(raster_controls) = controls
+        .iter()
+        .map(|bounds| raster_bounds(before.bounds, before.frame.dimensions(), *bounds))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+
+    let (w, h) = before.frame.dimensions();
+    let mut changed = false;
+    for row in 0..h {
+        for col in 0..w {
+            let a = before.frame.get_pixel(col, row).0;
+            let b = after.frame.get_pixel(col, row).0;
+            if (0..4).all(|i| a[i].abs_diff(b[i]) <= max_drift) {
+                continue;
+            }
+            changed = true;
+            if raster_controls.iter().any(|(left, top, right, bottom)| {
+                col >= *left && col < *right && row >= *top && row < *bottom
+            }) {
+                return false;
+            }
+        }
+    }
+    changed
+}
+
+fn raster_bounds(screen: Rect, raster: (u32, u32), bounds: Rect) -> Option<(u32, u32, u32, u32)> {
+    if screen.width == 0 || screen.height == 0 {
+        return None;
+    }
+    let left = i64::from(bounds.x).max(i64::from(screen.x));
+    let top = i64::from(bounds.y).max(i64::from(screen.y));
+    let right = (i64::from(bounds.x) + i64::from(bounds.width))
+        .min(i64::from(screen.x) + i64::from(screen.width));
+    let bottom = (i64::from(bounds.y) + i64::from(bounds.height))
+        .min(i64::from(screen.y) + i64::from(screen.height));
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let x0 = left - i64::from(screen.x);
+    let y0 = top - i64::from(screen.y);
+    let x1 = right - i64::from(screen.x);
+    let y1 = bottom - i64::from(screen.y);
+    let width = i64::from(screen.width);
+    let height = i64::from(screen.height);
+    let frame_width = i64::from(raster.0);
+    let frame_height = i64::from(raster.1);
+    Some((
+        (x0 * frame_width / width) as u32,
+        (y0 * frame_height / height) as u32,
+        ((x1 * frame_width + width - 1) / width).min(frame_width) as u32,
+        ((y1 * frame_height + height - 1) / height).min(frame_height) as u32,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::WindowInfo;
 
     fn obs_with(frame: image::RgbaImage) -> Observation {
         Observation {
@@ -680,6 +760,53 @@ mod tests {
     }
 
     #[test]
+    fn recheck_allows_peripheral_animation_outside_stable_controls() {
+        let base = image::RgbaImage::from_pixel(64, 48, image::Rgba([10, 10, 10, 255]));
+        let mut before = obs_with(base.clone());
+        let active = WindowInfo {
+            id: "steam".into(),
+            title: "Steam".into(),
+            app: Some("steam.exe".into()),
+            editable: None,
+            bounds: None,
+            process_id: None,
+            process_start_time: None,
+        };
+        before.active_window = Some(active);
+        before.ui_elements.push(crate::desktop::UiElement {
+            name: Some("Library".into()),
+            automation_id: Some("library".into()),
+            control_type: Some(50000),
+            process_id: Some(7),
+            bounds: Some(Rect {
+                x: 8,
+                y: 8,
+                width: 20,
+                height: 24,
+            }),
+            is_enabled: Some(true),
+            ..Default::default()
+        });
+
+        let mut banner = base;
+        for y in 4..13 {
+            for x in 42..60 {
+                banner.put_pixel(x, y, image::Rgba([240, 240, 240, 255]));
+            }
+        }
+        let mut after = before.clone();
+        after.observation_id = 2;
+        after.frame = Arc::new(banner);
+        assert_eq!(recheck(&before, &after), Gate::Allow);
+
+        after.ui_elements.clear();
+        assert!(matches!(
+            recheck(&before, &after),
+            Gate::Block(reason) if reason == crate::ui_copy::ERR_DRIFT_CANCELLED
+        ));
+    }
+
+    #[test]
     fn progress_counts_a_dot_edit_but_not_a_caret_blink() {
         // The progress guard trusts compare_roi: a 4x4 dot appearing is real
         // progress, a blinking caret is not, and a disconnected glyph edit
@@ -703,6 +830,36 @@ mod tests {
             &paint(&[(50, 40, 2, 2), (50, 44, 2, 10)])
         ));
         assert!(!progressed(&before, &paint(&[(50, 40, 2, 16)])));
+    }
+
+    fn move_to(x: f64, y: f64) -> Update {
+        Update::Ready(Action::Move {
+            target: Target::Point(NormPoint { x, y }),
+        })
+    }
+
+    #[test]
+    fn moves_count_as_progress_without_cursor_pixels_and_repeats_stay_guarded() {
+        let stable = obs_with(image::RgbaImage::from_pixel(
+            64,
+            48,
+            image::Rgba([10, 10, 10, 255]),
+        ));
+        let mut progress = ProgressGuard::default();
+        for _ in 0..4 {
+            assert!(progressed_for(true, &stable, &stable));
+            assert!(!progress.record(ActionProgress::Compared(progressed_for(
+                true, &stable, &stable,
+            ))));
+            assert_eq!(progress.ineffective, 0);
+        }
+
+        let mut repeats = RepeatGuard::default();
+        assert!(!repeats.blocks(&move_to(0.2, 0.3)));
+        assert!(!repeats.blocks(&move_to(0.3, 0.4)));
+        for index in 0..3 {
+            assert_eq!(repeats.blocks(&move_to(0.3, 0.4)), index == 2);
+        }
     }
 
     fn click(x: f64, y: f64, button: MouseButton, count: u8) -> Update {

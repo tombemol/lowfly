@@ -141,6 +141,16 @@ fn summarize_windows(candidates: Option<&[FocusCandidate]>) -> String {
     names.join(", ")
 }
 
+fn active_window_changed(before: &Observation, after: &Observation) -> bool {
+    match (before.active_window.as_ref(), after.active_window.as_ref()) {
+        (Some(before), Some(after)) => {
+            before.id != after.id || before.app != after.app || before.title != after.title
+        }
+        (None, None) => false,
+        _ => true,
+    }
+}
+
 pub(super) struct Work {
     pub ctx: Ctx,
     pub pacing: ActionPacing,
@@ -173,11 +183,56 @@ impl VerifyBudget {
                 verdict: Verdict::Confirmed { .. },
                 ..
             })) => self.misses = 0,
-            Ok(ResultMsg::Verified(_) | ResultMsg::AppliedUnverified { .. }) => self.misses += 1,
+            // A contradiction is hard evidence that the requested effect did
+            // not happen. An uncertain result can still be useful progress,
+            // such as a panel repaint outside an implicit target ROI or a
+            // window that has not finished starting yet, so keep it soft.
+            Ok(ResultMsg::Verified(Evidence {
+                verdict: Verdict::Contradicted { .. },
+                ..
+            }))
+            | Ok(ResultMsg::AppliedUnverified { .. }) => self.misses += 1,
+            Ok(ResultMsg::Verified(Evidence {
+                verdict: Verdict::Uncertain { .. },
+                ..
+            })) => return false,
             _ => return false,
         }
         self.misses >= 3
     }
+}
+
+fn propagate_after_error(error: &ControlError) -> bool {
+    matches!(
+        error,
+        ControlError::Desktop(DesktopError::ElevatedTarget(_))
+            | ControlError::Model(ModelError::Cancelled | ModelError::DeadlineExceeded)
+    )
+}
+
+fn pointer_settle_needed(check: &Check, verdict: &Verdict) -> bool {
+    use crate::frame::{FrameGate, RoiComparison};
+
+    if gate::progressed(&check.before, &check.after) {
+        return false;
+    }
+    if matches!(
+        verdict,
+        Verdict::Contradicted { reason } if reason == "Region did not change"
+    ) {
+        return true;
+    }
+    if !matches!(verdict, Verdict::Uncertain { .. }) {
+        return false;
+    }
+    let Some(roi) = check.target_roi else {
+        return false;
+    };
+    let frames = FrameGate::default();
+    matches!(
+        frames.compare_roi(&check.before, &check.after, roi),
+        RoiComparison::Unchanged | RoiComparison::CursorFlickerOnly
+    )
 }
 
 impl Work {
@@ -245,6 +300,104 @@ impl Work {
             format!("foreground denied: {detail}")
         } else {
             format!("foreground denied: exact window activation was unavailable; {detail}")
+        }))
+    }
+
+    async fn execute_launch(
+        &mut self,
+        intent: &str,
+        target: &str,
+        before: &Observation,
+        started_at: Instant,
+    ) -> Result<ResultMsg, ControlError> {
+        // Take the baseline before invoking the launcher. Some launchers return
+        // before their first window exists, so verification must allow a short,
+        // cancelable startup interval.
+        let windows_before = self.wait(self.desktop.list_windows()).await?;
+        self.wait(native::launch(intent, target)).await?;
+
+        let mut last = before.clone();
+        for delay_ms in [100, 150, 250, 400] {
+            self.wait(async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                Ok::<_, ModelError>(())
+            })
+            .await?;
+
+            let windows = self.wait(self.desktop.list_windows()).await?;
+            let matching = windows.as_deref().and_then(|candidates| {
+                match pick_focus_window(candidates, target) {
+                    FocusMatch::Unique(chosen) => Some(chosen.clone()),
+                    FocusMatch::Ambiguous(_) | FocusMatch::None => None,
+                }
+            });
+            let after = self.capture(self.capture_request.clone()).await?;
+
+            if let Some(chosen) = matching {
+                let was_visible = windows_before.as_ref().is_some_and(|previous| {
+                    previous
+                        .iter()
+                        .any(|window| window.id.eq_ignore_ascii_case(&chosen.id))
+                });
+                let is_active = after
+                    .active_window
+                    .as_ref()
+                    .is_some_and(|active| active.id.eq_ignore_ascii_case(&chosen.id));
+                if !was_visible || is_active {
+                    // Visible new windows and matching windows that became
+                    // active both get an exact-ID activation attempt.
+                    self.wait(self.desktop.focus_window_by_id(&chosen.id))
+                        .await?;
+                    let focused = self.capture(self.capture_request.clone()).await?;
+                    let verdict = native::verify_focused_window_id(&focused, &chosen.id);
+                    if matches!(&verdict, Verdict::Confirmed { .. }) {
+                        return Ok(ResultMsg::Verified(Evidence {
+                            observation_id: focused.observation_id,
+                            verdict,
+                            elapsed: started_at.elapsed(),
+                        }));
+                    }
+                    last = focused;
+                    continue;
+                }
+            }
+
+            if native::focused(&after, target) {
+                return Ok(ResultMsg::Verified(Evidence {
+                    observation_id: after.observation_id,
+                    verdict: Verdict::Confirmed {
+                        reason: "Requested window is focused".into(),
+                    },
+                    elapsed: started_at.elapsed(),
+                }));
+            }
+
+            let changed = active_window_changed(before, &after);
+            if intent == "open_url" && changed && instant::is_browser(after.active_window.as_ref())
+            {
+                // The URL can open in an existing browser window whose ID is
+                // unchanged. A title or active-window change is still useful
+                // evidence that the browser handled the request.
+                return Ok(ResultMsg::Verified(Evidence {
+                    observation_id: after.observation_id,
+                    verdict: Verdict::Confirmed {
+                        reason: "Browser focus or title changed after opening the URL".into(),
+                    },
+                    elapsed: started_at.elapsed(),
+                }));
+            }
+
+            last = after;
+        }
+
+        Ok(ResultMsg::Verified(Evidence {
+            observation_id: last.observation_id,
+            verdict: Verdict::Uncertain {
+                reason: format!(
+                    "{intent} was sent for \"{target}\", but no matching active window appeared during the startup check"
+                ),
+            },
+            elapsed: started_at.elapsed(),
         }))
     }
 
@@ -803,7 +956,7 @@ impl Work {
             None => observe.await,
         };
         // Local playback completion must drain restoration without cancelling the command.
-        let restored = self.overlay.restore_after_capture().await;
+        let restored = self.wait(self.overlay.restore_after_capture()).await;
         match result {
             Ok(observation) => {
                 restored?;
@@ -1165,8 +1318,15 @@ impl Work {
         } else {
             self.before().await?
         };
-        let mut id = before.observation_id;
         let started_at = Instant::now();
+        let settle_pointer_action = matches!(
+            &update,
+            Update::Ready(Action::Click { .. } | Action::Drag { .. } | Action::Scroll { .. })
+        ) || matches!(
+            &update,
+            Update::SemanticAction { intent, .. }
+                if intent.eq_ignore_ascii_case("click") || gate::destructive(intent)
+        );
         let mut predicate = None;
         let mut resolved_window_id: Option<String> = None;
         let mut grounded = false;
@@ -1223,7 +1383,6 @@ impl Work {
                                     {
                                         return Ok(confirmed);
                                     }
-                                    id = before.observation_id;
                                     let activated = self
                                         .wait(self.desktop.focus_window_by_id(&chosen.id))
                                         .await?;
@@ -1277,25 +1436,20 @@ impl Work {
                             {
                                 return Ok(confirmed);
                             }
-                            id = before.observation_id;
                             self.wait(native::launch("focus_window", &target)).await?;
                             predicate = Some(OsPredicate::WindowTitleContains(target));
                         }
                         let receipt = Receipt {
-                            observation_id: id,
+                            observation_id: before.observation_id,
                             started_at,
                             completed_at: Instant::now(),
                         };
                         (receipt, None)
                     }
                     name @ ("open_url" | "launch_app") => {
-                        self.wait(native::launch(name, &target)).await?;
-                        let receipt = Receipt {
-                            observation_id: id,
-                            started_at,
-                            completed_at: Instant::now(),
-                        };
-                        (receipt, None)
+                        return self
+                            .execute_launch(name, &target, &before, started_at)
+                            .await;
                     }
                     name if name == "click" || gate::destructive(name) => {
                         let query = if target.trim().is_empty() {
@@ -1413,20 +1567,25 @@ impl Work {
                 grounded.then(|| receipt.started_at.saturating_duration_since(started_at));
             return Ok(executed(receipt, grounding));
         }
-        let after = match self.after(receipt).await {
+        let mut after = match self.capture(self.capture_request.clone()).await {
             Ok(frame) => frame,
-            Err(failure) => return Ok(failure),
+            Err(error) if propagate_after_error(&error) => return Err(error),
+            Err(error) => {
+                return Ok(ResultMsg::AppliedUnverified {
+                    receipt,
+                    reason: format!("Action executed. Capture failed: {error}"),
+                });
+            }
         };
-        let observation_id = after.observation_id;
-        let check = Check {
+        let mut check = Check {
             target_roi,
             before,
-            after,
+            after: after.clone(),
             expected_effect: effect,
             predicate,
             stop_condition: None,
         };
-        let verdict = if let Some(expected_id) = resolved_window_id.as_deref() {
+        let mut verdict = if let Some(expected_id) = resolved_window_id.as_deref() {
             match native::verify_focused_window_id(&check.after, expected_id) {
                 Verdict::Contradicted { reason } => Verdict::Contradicted {
                     reason: format!("focus_window failed: foreground denied; {reason}"),
@@ -1443,7 +1602,10 @@ impl Work {
                 reason: "Window focused".into(),
             }
         } else {
-            match self.wait(self.verify.assess(self.ctx.clone(), check)).await {
+            match self
+                .wait(self.verify.assess(self.ctx.clone(), check.clone()))
+                .await
+            {
                 Ok(verdict) => verdict,
                 Err(error) => {
                     return Ok(ResultMsg::AppliedUnverified {
@@ -1453,8 +1615,33 @@ impl Work {
                 }
             }
         };
+
+        if settle_pointer_action && pointer_settle_needed(&check, &verdict) {
+            self.wait(async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                Ok::<_, ModelError>(())
+            })
+            .await?;
+            after = self.capture(self.capture_request.clone()).await?;
+            if gate::progressed(&check.before, &after) {
+                check.after = after.clone();
+                verdict = match self
+                    .wait(self.verify.assess(self.ctx.clone(), check.clone()))
+                    .await
+                {
+                    Ok(verdict) => verdict,
+                    Err(error) if propagate_after_error(&error) => return Err(error),
+                    Err(error) => {
+                        return Ok(ResultMsg::AppliedUnverified {
+                            receipt,
+                            reason: format!("Action executed. Verification failed: {error}"),
+                        });
+                    }
+                };
+            }
+        }
         Ok(ResultMsg::Verified(Evidence {
-            observation_id,
+            observation_id: after.observation_id,
             verdict,
             elapsed: started_at.elapsed(),
         }))
@@ -1487,6 +1674,41 @@ fn executed_with_active_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verified(verdict: Verdict) -> Result<ResultMsg, ControlError> {
+        Ok(ResultMsg::Verified(Evidence {
+            observation_id: 1,
+            verdict,
+            elapsed: Duration::ZERO,
+        }))
+    }
+
+    #[test]
+    fn verify_budget_counts_contradictions_but_keeps_uncertainty_soft() {
+        let mut budget = VerifyBudget::default();
+        let contradicted = || {
+            verified(Verdict::Contradicted {
+                reason: "Region did not change".into(),
+            })
+        };
+        let uncertain = || {
+            verified(Verdict::Uncertain {
+                reason: "Screen changed outside the target region".into(),
+            })
+        };
+
+        assert!(!budget.exhausted(&contradicted()));
+        assert!(!budget.exhausted(&uncertain()));
+        assert!(!budget.exhausted(&uncertain()));
+        assert!(!budget.exhausted(&contradicted()));
+        assert!(budget.exhausted(&contradicted()));
+
+        assert!(!budget.exhausted(&uncertain()));
+        assert!(!budget.exhausted(&verified(Verdict::Confirmed {
+            reason: "Region changed".into(),
+        })));
+        assert!(!budget.exhausted(&contradicted()));
+    }
 
     #[test]
     fn executed_key_payload_includes_the_captured_active_window() {

@@ -57,6 +57,8 @@ pub(super) fn goal(action: Action) -> Result<MotorGoal, ControlError> {
 
 pub(super) const FRAME_PERIOD: Duration = Duration::from_nanos(33_333_333);
 const EXPIRE_TOLERANCE: Duration = Duration::from_millis(120);
+const IMPLICIT_TARGET_ROI_WIDTH: u32 = 160;
+const IMPLICIT_TARGET_ROI_HEIGHT: u32 = 120;
 type FrameTimes = Mutex<VecDeque<(u64, Instant)>>;
 
 pub(super) fn needs_continuous_samples(goal: &MotorGoal) -> bool {
@@ -76,7 +78,11 @@ pub(super) fn needs_continuous_samples(goal: &MotorGoal) -> bool {
     }
 }
 
-/// Keep verification in virtual desktop pixels, even on a reduced capture.
+/// Keep target hints in virtual desktop pixels, even on a reduced capture.
+///
+/// UI control bounds are the target-specific hint. A coordinate without such
+/// bounds gets an implicit 160x120 hint. Profile `verify_roi` is carried by the
+/// verifier separately and remains an explicit assertion.
 pub(super) fn target_roi(screen: Rect, start: HudTarget, end: Option<HudTarget>) -> Option<Rect> {
     let area = |target: HudTarget| {
         let (x, y) = target.point;
@@ -93,8 +99,8 @@ pub(super) fn target_roi(screen: Rect, start: HudTarget, end: Option<HudTarget>)
             Rect {
                 x: x.saturating_sub(80),
                 y: y.saturating_sub(60),
-                width: 160,
-                height: 120,
+                width: IMPLICIT_TARGET_ROI_WIDTH,
+                height: IMPLICIT_TARGET_ROI_HEIGHT,
             }
         }
     };

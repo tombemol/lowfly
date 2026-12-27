@@ -239,6 +239,65 @@ async fn unchanged_auto_roi_sends_both_full_frames_but_a_changed_target_resolves
 }
 
 #[tokio::test]
+async fn implicit_target_roi_reports_distant_progress_while_explicit_verify_roi_stays_strict() {
+    let roi = deskdive::desktop::Rect {
+        x: 10,
+        y: 10,
+        width: 160,
+        height: 120,
+    };
+    let implicit = verify::build(&profile("os", None), None).unwrap();
+    let explicit = verify::build_with_roi(&profile("os", None), None, roi).unwrap();
+    let screen = deskdive::desktop::Rect {
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 300,
+    };
+    let expanded = || {
+        let mut input = check(None);
+        input.before.bounds = screen;
+        input.before.frame = Arc::new(image::RgbaImage::from_pixel(
+            200,
+            150,
+            image::Rgba([32, 64, 96, 255]),
+        ));
+        input.after.bounds = screen;
+        input.after.frame = input.before.frame.clone();
+        input.target_roi = Some(roi);
+        input
+    };
+
+    let mut pixels = expanded();
+    image::imageops::replace(
+        Arc::make_mut(&mut pixels.after.frame),
+        &image::RgbaImage::from_pixel(7, 12, image::Rgba([255; 4])),
+        160,
+        135,
+    );
+    assert!(matches!(
+        implicit.assess(ctx(), pixels.clone()).await.unwrap(),
+        Verdict::Uncertain { reason } if reason.contains("outside")
+    ));
+    assert!(matches!(
+        explicit.assess(ctx(), pixels).await.unwrap(),
+        Verdict::Contradicted { .. }
+    ));
+
+    let mut focus = expanded();
+    focus.before.active_window = Some(window("one", "Steam"));
+    focus.after.active_window = Some(window("two", "Steam"));
+    assert!(matches!(
+        implicit.assess(ctx(), focus.clone()).await.unwrap(),
+        Verdict::Uncertain { reason } if reason.contains("Window changed")
+    ));
+    assert!(matches!(
+        explicit.assess(ctx(), focus).await.unwrap(),
+        Verdict::Contradicted { .. }
+    ));
+}
+
+#[tokio::test]
 async fn aggregate_verifies_the_effective_roi_locally_and_forwards_it_only_when_uncertain() {
     use deskdive::models::routing::{RoutingConfig, build_models};
 
