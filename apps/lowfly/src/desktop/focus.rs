@@ -82,6 +82,21 @@ fn app_matches_lower(app_lower: &str, needle: &str) -> bool {
 }
 
 #[cfg(windows)]
+fn elevated_error_for_levels(
+    description: &str,
+    target_level: u32,
+    current_level: u32,
+) -> Option<super::DesktopError> {
+    (target_level > current_level).then(|| {
+        super::DesktopError::ElevatedTarget(format!(
+            "{description} runs at {} integrity while LowFly runs at {}",
+            integrity_name(target_level),
+            integrity_name(current_level)
+        ))
+    })
+}
+
+#[cfg(windows)]
 pub(crate) fn elevated_window(hwnd: HWND, description: &str) -> Option<super::DesktopError> {
     if hwnd.is_null() {
         return None;
@@ -99,13 +114,7 @@ pub(crate) fn elevated_window(hwnd: HWND, description: &str) -> Option<super::De
     unsafe { CloseHandle(process) };
     let target_level = target_level?;
     let current_level = process_integrity(unsafe { GetCurrentProcess() })?;
-    (target_level > current_level).then(|| {
-        super::DesktopError::ElevatedTarget(format!(
-            "{description} runs at {} integrity while LowFly runs at {}",
-            integrity_name(target_level),
-            integrity_name(current_level)
-        ))
-    })
+    elevated_error_for_levels(description, target_level, current_level)
 }
 
 #[cfg(windows)]
@@ -740,5 +749,19 @@ mod tests {
             pick_focus_window(&cyrillic, "заметки"),
             FocusMatch::Unique(&cyrillic[1])
         );
+
+        #[cfg(windows)]
+        {
+            assert!(elevated_window(null_mut(), "foreground window").is_none());
+            assert!(elevated_error_for_levels("foreground window", 0x2000, 0x2000).is_none());
+            let error = elevated_error_for_levels("foreground window", 0x3000, 0x2000)
+                .expect("high-integrity target must yield ElevatedTarget");
+            assert!(matches!(
+                error,
+                crate::desktop::DesktopError::ElevatedTarget(_)
+            ));
+            assert!(error.to_string().contains("high integrity"));
+            assert!(error.to_string().contains("LowFly runs at medium"));
+        }
     }
 }

@@ -170,6 +170,18 @@ fn token_is_elevated(token: HANDLE) -> Option<bool> {
     .map(|()| elevation.TokenIsElevated != 0)
 }
 
+fn integrity_exceeds(
+    target_rid: Option<u32>,
+    current_rid: Option<u32>,
+    target_elevated: Option<bool>,
+    current_elevated: Option<bool>,
+) -> Option<bool> {
+    match (target_rid, current_rid) {
+        (Some(target), Some(current)) => Some(target > current),
+        _ => Some(target_elevated? && !current_elevated?),
+    }
+}
+
 /// Whether `pid` runs at a higher mandatory integrity level than this process.
 /// TokenElevation is used as a fallback on systems where integrity information
 /// cannot be queried from one of the process tokens.
@@ -181,13 +193,12 @@ pub(crate) fn target_exceeds_our_integrity(pid: u32) -> Option<bool> {
     let _process = OwnedHandle(process);
     let target_token = token_for_process(process)?;
     let current_token = token_for_process(unsafe { GetCurrentProcess() })?;
-    match (
+    integrity_exceeds(
         token_integrity_rid(target_token.0),
         token_integrity_rid(current_token.0),
-    ) {
-        (Some(target), Some(current)) => Some(target > current),
-        _ => Some(token_is_elevated(target_token.0)? && !token_is_elevated(current_token.0)?),
-    }
+        token_is_elevated(target_token.0),
+        token_is_elevated(current_token.0),
+    )
 }
 
 fn class_name(hwnd: HWND) -> String {
@@ -391,8 +402,25 @@ mod tests {
 
     #[test]
     fn current_process_is_not_above_its_own_integrity_level() {
+        assert_eq!(target_exceeds_our_integrity(0), None);
         assert_eq!(
             target_exceeds_our_integrity(std::process::id()),
+            Some(false)
+        );
+        assert_eq!(
+            integrity_exceeds(Some(0x3000), Some(0x2000), None, None),
+            Some(true)
+        );
+        assert_eq!(
+            integrity_exceeds(Some(0x2000), Some(0x2000), None, None),
+            Some(false)
+        );
+        assert_eq!(
+            integrity_exceeds(None, Some(0x2000), Some(true), Some(false)),
+            Some(true)
+        );
+        assert_eq!(
+            integrity_exceeds(None, None, Some(true), Some(true)),
             Some(false)
         );
     }

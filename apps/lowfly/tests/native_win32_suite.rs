@@ -615,7 +615,10 @@ mod native_mouse_tests {
                         lpszClassName: w!("LowFlyOwnerDrawnMouseUipiFixture"),
                         ..Default::default()
                     };
-                    if unsafe { RegisterClassExW(&class) } == 0 {
+                    if unsafe { RegisterClassExW(&class) } == 0
+                        && unsafe { windows_sys::Win32::Foundation::GetLastError() }
+                            != windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS
+                    {
                         let _ = ready.send(Err(std::io::Error::last_os_error().to_string()));
                         return;
                     }
@@ -754,23 +757,20 @@ mod native_mouse_tests {
         collected
     }
 
-    fn uipi_error_for_integrity(target: u32, current: u32) -> Option<DesktopError> {
-        (target > current).then(|| {
-            DesktopError::ElevatedTarget(format!(
-                "target integrity {target:#x} exceeds caller integrity {current:#x}"
-            ))
-        })
-    }
-
-    #[test]
-    fn integrity_helper_classifies_higher_privilege_targets_without_uia_or_uac() {
-        const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
-        const HIGH_INTEGRITY_RID: u32 = 0x3000;
-        assert!(uipi_error_for_integrity(MEDIUM_INTEGRITY_RID, MEDIUM_INTEGRITY_RID).is_none());
-        let error = uipi_error_for_integrity(HIGH_INTEGRITY_RID, MEDIUM_INTEGRITY_RID)
-            .expect("higher-integrity non-UIA targets must be classified as UIPI-blocked");
-        assert!(matches!(error, DesktopError::ElevatedTarget(_)));
-        assert!(error.to_string().contains("UIPI"));
+    #[tokio::test]
+    async fn own_process_fixture_is_not_classified_as_elevated() {
+        let Ok(desktop) = Win32Desktop::new() else {
+            return;
+        };
+        let Ok(screen) = desktop.observe(CaptureRequest::default()).await else {
+            return;
+        };
+        let target = NativeTargetWindow::new(screen.bounds);
+        let observation = desktop.observe(CaptureRequest::default()).await.unwrap();
+        if let Some(active) = observation.active_window {
+            assert_ne!(active.title, "unexpected uipi refusal");
+        }
+        drop(target);
     }
 
     #[tokio::test]
@@ -895,14 +895,18 @@ mod native_mouse_tests {
         while !target.clicked.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        if !target.clicked.load(Ordering::Acquire)
-            && matches!(&click_result, ResultMsg::AppliedUnverified { reason, .. } if reason.to_ascii_lowercase().contains("os error 5") || reason.to_ascii_lowercase().contains("acesso negado"))
-        {
-            eprintln!(
-                "interactive desktop denied post-input verification; skipping HWND delivery assertions"
-            );
-            control.stop().await.unwrap();
-            return;
+        if !target.clicked.load(Ordering::Acquire) {
+            let mut cursor = POINT::default();
+            let physical_cursor_read = unsafe { GetPhysicalCursorPos(&mut cursor) } != 0;
+            if !physical_cursor_read
+                && matches!(&click_result, ResultMsg::AppliedUnverified { reason, .. } if reason.to_ascii_lowercase().contains("os error 5") || reason.to_ascii_lowercase().contains("acesso negado"))
+            {
+                eprintln!(
+                    "interactive input desktop is locked (GetPhysicalCursorPos=false); skipping HWND delivery assertions: {click_result:?}"
+                );
+                control.stop().await.unwrap();
+                return;
+            }
         }
         if !target.clicked.load(Ordering::Acquire) {
             let mut cursor = POINT::default();

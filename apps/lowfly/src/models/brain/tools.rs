@@ -517,7 +517,7 @@ fn descriptive_query(value: &Value) -> bool {
             .filter(|fields| fields.len() == 1)
             .and_then(|_| value["query"].as_str())
     });
-    query.is_some_and(|query| !crate::models::motor::is_explicit_query(query))
+    query.is_some()
 }
 
 fn check_block_mode(motor: super::MotorMode, steps: &Value) -> Result<(), ToolError> {

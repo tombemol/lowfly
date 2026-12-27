@@ -398,7 +398,7 @@ fn compare(before: &RgbaImage, after: &RgbaImage) -> Verdict {
     );
     // A real UI change is usually localized. Require a substantial changed
     // region instead of an almost impossible full-frame luminance average.
-    if changed >= 64 && region_width >= 8 && region_height >= 8 && changed_mean >= 16.0 {
+    if changed >= 64 && region_width >= 8 && region_height >= 8 && changed_mean >= 40.0 {
         Verdict::Confirmed { reason }
     } else if changed == 0 {
         Verdict::Contradicted { reason }
@@ -414,8 +414,39 @@ pub(crate) fn element_context(id: u32, elements: &[crate::som::SomElement]) -> O
         .map(|element| format!("{} {}", element.role, element.name))
 }
 
+fn normalized_identifier(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut prev_lower_or_digit = false;
+    let mut prev_upper = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if !ch.is_alphanumeric() {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            prev_lower_or_digit = false;
+            prev_upper = false;
+            continue;
+        }
+        let next_is_lower = chars.peek().is_some_and(|next| next.is_lowercase());
+        if ch.is_uppercase()
+            && !out.is_empty()
+            && !out.ends_with(' ')
+            && (prev_lower_or_digit || (prev_upper && next_is_lower))
+        {
+            out.push(' ');
+        }
+        for lower in ch.to_lowercase() {
+            out.push(lower);
+        }
+        prev_lower_or_digit = ch.is_lowercase() || ch.is_numeric();
+        prev_upper = ch.is_uppercase();
+    }
+    out.trim().to_owned()
+}
+
 fn sensitive(text: &str) -> bool {
-    let text = normalized(text);
+    let text = normalized_identifier(text);
     let terms = [
         "delete",
         "del",
@@ -709,5 +740,16 @@ mod safety_regression_tests {
             compare(&before, &after),
             Verdict::Confirmed { .. }
         ));
+    }
+
+    #[test]
+    fn sensitive_detects_camel_case_and_uppercase_acronym_identifiers() {
+        assert!(sensitive("BuyNowButton"));
+        assert!(sensitive("DeleteAccount"));
+        assert!(sensitive("URLDeleteAccount"));
+        assert!(sensitive("UIAPasswordField"));
+        assert!(sensitive("HTTPSendRequest"));
+        assert!(!sensitive("OpenLibraryTab"));
+        assert!(!sensitive("URLAddressBar"));
     }
 }

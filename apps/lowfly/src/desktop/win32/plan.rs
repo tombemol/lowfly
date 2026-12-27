@@ -108,6 +108,19 @@ impl<T: Copy> Keys<T> {
         self.0.iter().flat_map(|(_, strokes)| strokes)
     }
 
+    pub fn take(&mut self, key: &str) -> Option<Vec<T>> {
+        self.0
+            .iter()
+            .position(|(name, _)| name == key)
+            .map(|index| self.0.remove(index).1)
+    }
+
+    pub fn record(&mut self, key: &str, strokes: Vec<T>) {
+        if !strokes.is_empty() {
+            self.0.push((key.to_owned(), strokes));
+        }
+    }
+
     pub fn press<E>(
         &mut self,
         key: &str,

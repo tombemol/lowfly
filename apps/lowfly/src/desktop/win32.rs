@@ -29,7 +29,9 @@ use windows_sys::{
 
 use super::*;
 use gdi::{Dib, PhysicalPixels};
-pub(crate) use input::{is_own_input, take_overlay_press};
+pub(crate) use input::{
+    clear_overlay_window, is_own_input, sync_overlay_window, take_overlay_press,
+};
 
 pub(crate) const PILL_PROPERTY: PCWSTR = w!("LowFly.Pill");
 // Keep every HUD HWND registered from its creation until it is destroyed.
@@ -341,6 +343,9 @@ impl Driver for Win32Desktop {
             ));
         }
         drop(windows);
+        // Re-scan only password controls after capture so late-appearing fields cannot slip into OCR.
+        let (_, post_redactions) = uia::inspect(bounds, false, request.target_process)?;
+        redacted_regions.extend(post_redactions);
         let mut seen = HashSet::new();
         redacted_regions.retain(|region| {
             seen.insert((
@@ -437,7 +442,7 @@ impl Driver for Win32Desktop {
     }
 
     fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
-        self.keys.lock().unwrap().set(key, pressed)
+        input::set_key(&self.keys, key, pressed)
     }
 
     fn key_needs_release(&self, key: &str) -> bool {

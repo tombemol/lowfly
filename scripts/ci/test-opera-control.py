@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -284,6 +285,210 @@ def _tools_from_request(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return tools
 
 
+def _decode_jpeg_windows(image: bytes) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    class _GdiplusStartupInput(ctypes.Structure):
+        _fields_ = [
+            ("GdiplusVersion", wintypes.UINT),
+            ("DebugEventCallback", ctypes.c_void_p),
+            ("SuppressBackgroundThread", wintypes.BOOL),
+            ("SuppressExternalCodecs", wintypes.BOOL),
+        ]
+
+    class _Guid(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    jpeg_guid = b"\xae\x3c\x6b\xb9\x28\x07\xd3\x11\x9d\x7b\x00\x00\xf8\x1e\xf3\x2e"
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    gdiplus = ctypes.WinDLL("gdiplus", use_last_error=True)
+
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    ole32.CreateStreamOnHGlobal.argtypes = [
+        wintypes.HGLOBAL,
+        wintypes.BOOL,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CreateStreamOnHGlobal.restype = ctypes.c_long
+    gdiplus.GdiplusStartup.argtypes = [
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(_GdiplusStartupInput),
+        ctypes.c_void_p,
+    ]
+    gdiplus.GdiplusShutdown.argtypes = [ctypes.c_size_t]
+    gdiplus.GdipCreateBitmapFromStream.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    gdiplus.GdipDisposeImage.argtypes = [ctypes.c_void_p]
+    gdiplus.GdipGetImageRawFormat.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Guid)]
+    gdiplus.GdipGetImageWidth.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.UINT)]
+    gdiplus.GdipGetImageHeight.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.UINT)]
+    gdiplus.GdipBitmapGetPixel.argtypes = [
+        ctypes.c_void_p,
+        wintypes.INT,
+        wintypes.INT,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+
+    token = ctypes.c_size_t(0)
+    startup = _GdiplusStartupInput(1, None, False, False)
+    if gdiplus.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup), None) != 0:
+        return False
+    stream = ctypes.c_void_p()
+    bitmap = ctypes.c_void_p()
+    handle = kernel32.GlobalAlloc(0x0002, len(image))
+    if not handle:
+        gdiplus.GdiplusShutdown(token)
+        return False
+    try:
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            kernel32.GlobalFree(handle)
+            return False
+        ctypes.memmove(ptr, image, len(image))
+        kernel32.GlobalUnlock(handle)
+        if ole32.CreateStreamOnHGlobal(handle, True, ctypes.byref(stream)) != 0 or not stream.value:
+            kernel32.GlobalFree(handle)
+            return False
+        handle = None
+        if gdiplus.GdipCreateBitmapFromStream(stream, ctypes.byref(bitmap)) != 0 or not bitmap.value:
+            return False
+        fmt = _Guid()
+        width = wintypes.UINT(0)
+        height = wintypes.UINT(0)
+        pixel = wintypes.DWORD(0)
+        if (
+            gdiplus.GdipGetImageRawFormat(bitmap, ctypes.byref(fmt)) != 0
+            or ctypes.string_at(ctypes.byref(fmt), 16) != jpeg_guid
+            or gdiplus.GdipGetImageWidth(bitmap, ctypes.byref(width)) != 0
+            or gdiplus.GdipGetImageHeight(bitmap, ctypes.byref(height)) != 0
+            or width.value == 0
+            or height.value == 0
+        ):
+            return False
+        return (
+            gdiplus.GdipBitmapGetPixel(bitmap, 0, 0, ctypes.byref(pixel)) == 0
+            and gdiplus.GdipBitmapGetPixel(bitmap, width.value - 1, height.value - 1, ctypes.byref(pixel)) == 0
+        )
+    finally:
+        if bitmap.value:
+            gdiplus.GdipDisposeImage(bitmap)
+        if stream.value:
+            vtable = ctypes.cast(stream.value, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            release = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vtable[2])
+            release(stream)
+        gdiplus.GdiplusShutdown(token)
+
+
+def _is_decodable_jpeg(image: bytes) -> bool:
+    if not (image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9")):
+        return False
+    try:
+        from PIL import Image
+    except ImportError:
+        if sys.platform == "win32":
+            return _decode_jpeg_windows(image)
+        return _has_jpeg_frame_and_scan(image)
+    try:
+        with Image.open(io.BytesIO(image)) as verified:
+            if verified.format != "JPEG":
+                return False
+            verified.verify()
+        with Image.open(io.BytesIO(image)) as loaded:
+            loaded.load()
+            width, height = loaded.size
+            return width > 0 and height > 0
+    except Exception:
+        return False
+
+
+def _has_jpeg_frame_and_scan(image: bytes) -> bool:
+    index = 2
+    limit = len(image) - 2
+    saw_dqt = False
+    saw_sof = False
+    while index < limit:
+        if image[index] != 0xFF:
+            return False
+        while index < limit and image[index] == 0xFF:
+            index += 1
+        if index >= limit:
+            return False
+        marker = image[index]
+        index += 1
+        if marker in (0x00, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker == 0xD9:
+            return False
+        if index + 2 > limit:
+            return False
+        segment_len = int.from_bytes(image[index : index + 2], "big")
+        if segment_len < 2 or index + segment_len > limit:
+            return False
+        if marker == 0xDB:
+            saw_dqt = True
+        if marker in (0xC0, 0xC1, 0xC2):
+            if segment_len < 7:
+                return False
+            height = int.from_bytes(image[index + 3 : index + 5], "big")
+            width = int.from_bytes(image[index + 5 : index + 7], "big")
+            components = image[index + 7]
+            saw_sof = width > 0 and height > 0 and components in (1, 3, 4)
+        if marker == 0xDA:
+            if not (saw_dqt and saw_sof):
+                return False
+            scan = image[index + segment_len : limit]
+            if not scan:
+                return False
+            pos = 0
+            while pos < len(scan):
+                if scan[pos] == 0xFF:
+                    if pos + 1 >= len(scan):
+                        return False
+                    stuffed = scan[pos + 1]
+                    if stuffed != 0x00 and not (0xD0 <= stuffed <= 0xD7):
+                        return False
+                    pos += 2
+                else:
+                    pos += 1
+            return True
+        index += segment_len
+    return False
+
+
+def _sample_valid_jpeg() -> bytes:
+    try:
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 4), (40, 120, 210)).save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+    except ImportError:
+        return (
+            b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+            b"\xff\xdb\x00C\x00\x03\x02\x02\x03\x02\x02\x03\x03\x03\x03\x04\x03\x03\x04\x05"
+            b"\x08\x05\x05\x04\x04\x05\n\x07\x07\x06\x08\x0c\n\x0c\x0c\x0b\n\x0b\x0b\r\x0e"
+            b"\x12\x10\r\x0e\x11\x0e\x0b\x0b\x10\x16\x10\x11\x13\x14\x15\x15\x15\x0c\x0f\x17"
+            b"\x18\x16\x14\x18\x12\x14\x15\x14"
+            b"\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+            b"\xff\xc4\x00\x14\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\t"
+            b"\xff\xc4\x00\x14\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            b"\xff\xda\x00\x08\x01\x01\x00\x00?\x00\xd2\xcf \xff\xd9"
+        )
+
+
 def _image_counts(payload: dict[str, Any]) -> tuple[int, int]:
     total = 0
     valid_jpeg = 0
@@ -302,7 +507,7 @@ def _image_counts(payload: dict[str, Any]) -> tuple[int, int]:
                 image = base64.b64decode(url.partition(",")[2], validate=True)
             except (ValueError, base64.binascii.Error):
                 continue
-            if image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9"):
+            if _is_decodable_jpeg(image):
                 valid_jpeg += 1
     return total, valid_jpeg
 
@@ -808,8 +1013,20 @@ class HarnessUnitTests(unittest.TestCase):
         self.assertEqual([action.function for action in actions], ["move", "click", "move", "click"])
 
         state = MockState(actions)
-        tiny_jpeg = b"\xff\xd8\xff\xe0\x00\x02\xff\xd9"
-        image = "data:image/jpeg;base64," + base64.b64encode(tiny_jpeg).decode("ascii")
+        valid_jpeg = _sample_valid_jpeg()
+        image = "data:image/jpeg;base64," + base64.b64encode(valid_jpeg).decode("ascii")
+        stub_jpeg = b"\xff\xd8\xff\xe0\x00\x02\xff\xd9"
+        corrupt_scan = bytearray(valid_jpeg)
+        corrupt_scan[-4] = 0xFF
+        corrupt_scan[-3] = 0x10
+        self.assertFalse(_is_decodable_jpeg(stub_jpeg))
+        self.assertFalse(_has_jpeg_frame_and_scan(stub_jpeg))
+        self.assertFalse(_has_jpeg_frame_and_scan(bytes(corrupt_scan)))
+        self.assertTrue(_is_decodable_jpeg(valid_jpeg))
+        self.assertTrue(_has_jpeg_frame_and_scan(valid_jpeg))
+        if sys.platform == "win32":
+            self.assertFalse(_decode_jpeg_windows(stub_jpeg))
+            self.assertTrue(_decode_jpeg_windows(valid_jpeg))
         with running_server(state) as server:
             for expected in actions:
                 payload = {
@@ -1354,7 +1571,8 @@ class TestWindow:
             )
         if self.process is not None and self.process.poll() is None:
             _stop_process(self.process)
-        _wait_until(lambda: not _windows_with_title(self.token), timeout=5)
+        if not _wait_until(lambda: not _windows_with_title(self.token), timeout=5):
+            raise AssertionError("controlled fixture window survived cleanup")
 
 
 def _browser_action_arguments(
@@ -1581,8 +1799,15 @@ def run_binary(
                     raise AssertionError("LowFly action requests must use the streaming tool-call path")
                 if any(request["canary_in_body"] for request in requests):
                     raise AssertionError("fixture canary appeared in a Brain request")
-                if custom_canvas and not any(request["valid_image_count"] >= 1 for request in requests):
-                    raise AssertionError("custom UI screenshot was not delivered as a valid JPEG frame")
+                if custom_canvas:
+                    if any(request["image_count"] != request["valid_image_count"] for request in requests):
+                        raise AssertionError("custom UI request contained an undecodable JPEG frame")
+                    if not all(
+                        request["valid_image_count"] >= 1
+                        for request in requests
+                        if request["action"]
+                    ):
+                        raise AssertionError("custom UI screenshot was not delivered as a valid JPEG frame")
                 if state.snapshot("errors"):
                     raise AssertionError("MockBrain rejected a request")
                 served = state.snapshot("served_actions")

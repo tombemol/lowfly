@@ -66,10 +66,13 @@ impl ProgressGuard {
 }
 
 pub(super) fn progressed_for(is_move: bool, before: &Observation, after: &Observation) -> bool {
-    // A move to a new target is itself progress even when the backend omits
-    // the cursor from the captured frame. Exact repeats are handled by the
-    // separate RepeatGuard, which has access to the submitted coordinates.
+    // Moving to a different point counts as progress even when the backend
+    // omits the cursor from captured pixels, but repeated identical moves
+    // with an unchanged known pointer position do not reset ProgressGuard.
     if is_move {
+        if let (Some(prev), Some(next)) = (before.pointer, after.pointer) {
+            return (prev.point.x - next.point.x).hypot(prev.point.y - next.point.y) > 1e-3;
+        }
         return true;
     }
     progressed(before, after)
@@ -195,6 +198,40 @@ fn shell(text: &str) -> bool {
         })
 }
 
+fn split_risk_words(label: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower_or_digit = false;
+    let mut prev_upper = false;
+    let mut chars = label.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if !ch.is_alphanumeric() || matches!(ch, '\u{3400}'..='\u{9fff}') {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            prev_lower_or_digit = false;
+            prev_upper = false;
+            continue;
+        }
+        let next_is_lower = chars.peek().is_some_and(|next| next.is_lowercase());
+        if ch.is_uppercase()
+            && !current.is_empty()
+            && (prev_lower_or_digit || (prev_upper && next_is_lower))
+        {
+            words.push(std::mem::take(&mut current));
+        }
+        for lower in ch.to_lowercase() {
+            current.push(lower);
+        }
+        prev_lower_or_digit = ch.is_lowercase() || ch.is_numeric();
+        prev_upper = ch.is_uppercase();
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
 pub(super) fn destructive(label: &str) -> bool {
     // These labels are often embedded in unsegmented button text.
     if [
@@ -207,64 +244,61 @@ pub(super) fn destructive(label: &str) -> bool {
     {
         return true;
     }
-    label
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric() || matches!(c, '\u{3400}'..='\u{9fff}'))
-        .any(|word| {
-            matches!(
-                word,
-                "delete"
-                    | "eliminar"
-                    | "borrar"
-                    | "enviar"
-                    | "pagar"
-                    | "comprar"
-                    | "supprimer"
-                    | "effacer"
-                    | "envoyer"
-                    | "payer"
-                    | "acheter"
-                    | "löschen"
-                    | "senden"
-                    | "bezahlen"
-                    | "kaufen"
-                    | "excluir"
-                    | "apagar"
-                    | "удалить"
-                    | "отправить"
-                    | "оплатить"
-                    | "очистить"
-                    | "купить"
-                    | "подтвердить"
-                    | "разрешить"
-                    | "перевести"
-                    | "опубликовать"
-                    | "перезаписать"
-                    | "remove"
-                    | "trash"
-                    | "erase"
-                    | "send"
-                    | "submit"
-                    | "purchase"
-                    | "buy"
-                    | "pay"
-                    | "checkout"
-                    | "publish"
-                    | "grant"
-                    | "revoke"
-                    | "permissions"
-                    | "permission"
-                    | "approve"
-                    | "allow"
-                    | "filedelete"
-                    | "externalsend"
-                    | "terminalexec"
-                    | "exec"
-                    | "execute"
-                    | "shell"
-                    | "terminal"
-            )
-        })
+    split_risk_words(label).into_iter().any(|word| {
+        matches!(
+            word.as_str(),
+            "delete"
+                | "eliminar"
+                | "borrar"
+                | "enviar"
+                | "pagar"
+                | "comprar"
+                | "supprimer"
+                | "effacer"
+                | "envoyer"
+                | "payer"
+                | "acheter"
+                | "löschen"
+                | "senden"
+                | "bezahlen"
+                | "kaufen"
+                | "excluir"
+                | "apagar"
+                | "удалить"
+                | "отправить"
+                | "оплатить"
+                | "очистить"
+                | "купить"
+                | "подтвердить"
+                | "разрешить"
+                | "перевести"
+                | "опубликовать"
+                | "перезаписать"
+                | "remove"
+                | "trash"
+                | "erase"
+                | "send"
+                | "submit"
+                | "purchase"
+                | "buy"
+                | "pay"
+                | "checkout"
+                | "publish"
+                | "grant"
+                | "revoke"
+                | "permissions"
+                | "permission"
+                | "approve"
+                | "allow"
+                | "filedelete"
+                | "externalsend"
+                | "terminalexec"
+                | "exec"
+                | "execute"
+                | "shell"
+                | "terminal"
+        )
+    })
 }
 
 fn destructive_target_hint(target: &Target) -> bool {
@@ -930,5 +964,16 @@ mod tests {
             assert!(!guard.blocks(&different));
             assert!(!guard.blocks(&original));
         }
+    }
+
+    #[test]
+    fn destructive_splits_camel_case_and_uppercase_acronym_identifiers() {
+        assert!(destructive("BuyNowButton"));
+        assert!(destructive("DeleteAccount"));
+        assert!(destructive("URLDeleteAccount"));
+        assert!(destructive("UIAPayButton"));
+        assert!(destructive("HTTPSendRequest"));
+        assert!(!destructive("OpenLibraryButton"));
+        assert!(!destructive("URLNavigationBar"));
     }
 }

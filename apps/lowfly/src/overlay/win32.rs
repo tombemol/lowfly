@@ -378,6 +378,7 @@ impl Layer {
 
 impl Drop for Layer {
     fn drop(&mut self) {
+        crate::desktop::win32::clear_overlay_window(self.hwnd);
         destroy_hud_window(self.hwnd, || unsafe {
             RemovePropW(self.hwnd, PILL_PROPERTY);
             DestroyWindow(self.hwnd);
@@ -441,6 +442,22 @@ impl Windows {
             target: None,
             pixels,
         })
+    }
+
+    fn sync_hit_caches(&self, pill_interactive: bool, panel_interactive: bool) {
+        use crate::desktop::win32::sync_overlay_window;
+        sync_overlay_window(
+            self.pill.hwnd,
+            (self.visible && pill_interactive)
+                .then_some(self.pill.bounds)
+                .flatten(),
+        );
+        sync_overlay_window(
+            self.panel.hwnd,
+            (self.visible && self.panel_visible && panel_interactive)
+                .then_some(self.panel.bounds)
+                .flatten(),
+        );
     }
 
     fn focus_editor(&self) -> Result<(), OverlayError> {
@@ -546,6 +563,7 @@ impl Surfaces for Windows {
             s.panel_region = u.panel_input;
             s.face = Some(u.face);
         });
+        self.sync_hit_caches(u.pill_input.is_some(), u.panel_input.is_some());
         super::hud_snapshot::update(
             u.workspace,
             self.excluded,
@@ -583,7 +601,11 @@ impl Surfaces for Windows {
         if let Some(image) = canvas {
             self.canvas.draw(image, workspace, None)?;
         }
-        self.pill.draw(pill, pill_bounds, None)
+        self.pill.draw(pill, pill_bounds, None)?;
+        let (pill_interactive, panel_interactive) =
+            PENDING.with_borrow(|s| (s.region.is_some(), s.panel_region.is_some()));
+        self.sync_hit_caches(pill_interactive, panel_interactive);
+        Ok(())
     }
 
     fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
@@ -607,6 +629,9 @@ impl Surfaces for Windows {
             }
         }
         self.visible = visible;
+        let (pill_interactive, panel_interactive) =
+            PENDING.with_borrow(|s| (s.region.is_some(), s.panel_region.is_some()));
+        self.sync_hit_caches(pill_interactive, panel_interactive);
         if !visible {
             super::hud_snapshot::clear();
         }

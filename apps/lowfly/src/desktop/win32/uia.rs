@@ -409,7 +409,7 @@ fn candidate_matches_and_actuate(
     {
         return Ok(None);
     }
-    if !can_actuate(item)? {
+    if !can_actuate(item, key.process_id, &target.name)? {
         return Ok(None);
     }
     let (Ok(id), Ok(name)) = (unsafe { item.CurrentAutomationId() }, unsafe {
@@ -432,7 +432,7 @@ fn candidate_matches_and_actuate(
             .ok()
             .and_then(rect_from_raw)
             != Some(target.bounds)
-        || !can_actuate(item)?
+        || !can_actuate(item, key.process_id, &target.name)?
     {
         return Ok(Some(false));
     }
@@ -515,6 +515,9 @@ pub(super) async fn actuate_ui_element(target: ElementActuation) -> Result<bool,
                     "refusing to actuate a password manager".into(),
                 ));
             }
+            if probe::target_exceeds_our_integrity(window.process_id) == Some(true) {
+                return Err(DesktopError::ElevatedTarget(target.name.clone()));
+            }
         }
         // O(1) hit-test avoids deep subtree walks on large Chromium/desktop trees.
         if let Some(outcome) =
@@ -535,13 +538,27 @@ pub(super) async fn actuate_ui_element(target: ElementActuation) -> Result<bool,
             if (action.expired)() {
                 break;
             }
-            let Ok(root) = (unsafe { automation.ElementFromHandle(window.root) }) else {
-                continue;
+            let root = match unsafe { automation.ElementFromHandle(window.root) } {
+                Ok(root) => root,
+                Err(error)
+                    if error.code().0 == E_ACCESSDENIED
+                        && probe::target_exceeds_our_integrity(window.process_id) == Some(true) =>
+                {
+                    return Err(DesktopError::ElevatedTarget(target.name.clone()));
+                }
+                Err(_) => continue,
             };
-            let Ok(candidates) =
-                (unsafe { root.FindAllBuildCache(TreeScope_Subtree, &condition, &cache) })
-            else {
-                continue;
+            let candidates = match unsafe {
+                root.FindAllBuildCache(TreeScope_Subtree, &condition, &cache)
+            } {
+                Ok(candidates) => candidates,
+                Err(error)
+                    if error.code().0 == E_ACCESSDENIED
+                        && probe::target_exceeds_our_integrity(window.process_id) == Some(true) =>
+                {
+                    return Err(DesktopError::ElevatedTarget(target.name.clone()));
+                }
+                Err(_) => continue,
             };
             for ordinal in 0..unsafe { candidates.Length() }.unwrap_or(0) {
                 if (action.expired)() {
@@ -573,13 +590,27 @@ pub(super) async fn actuate_ui_element(target: ElementActuation) -> Result<bool,
     .await
 }
 
-fn can_actuate(item: &IUIAutomationElement) -> Result<bool, DesktopError> {
+fn can_actuate(item: &IUIAutomationElement, pid: u32, label: &str) -> Result<bool, DesktopError> {
     // Do not even read identifying strings unless the provider can rule out
     // password input. A refusal must not trigger a visual typing fallback.
-    if !unsafe { item.CurrentIsPassword() }.is_ok_and(|value| !value.as_bool()) {
-        return Err(DesktopError::InvalidInput(
-            "refusing to actuate a password or unverified control".into(),
-        ));
+    match unsafe { item.CurrentIsPassword() } {
+        Ok(value) if !value.as_bool() => {}
+        Ok(_) => {
+            return Err(DesktopError::InvalidInput(
+                "refusing to actuate a password or unverified control".into(),
+            ));
+        }
+        Err(error)
+            if error.code().0 == E_ACCESSDENIED
+                && probe::target_exceeds_our_integrity(pid) == Some(true) =>
+        {
+            return Err(DesktopError::ElevatedTarget(label.to_owned()));
+        }
+        Err(_) => {
+            return Err(DesktopError::InvalidInput(
+                "refusing to actuate a password or unverified control".into(),
+            ));
+        }
     }
     Ok(
         unsafe { item.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
@@ -715,6 +746,12 @@ pub(super) async fn select_browser_tab(
 ) -> Result<bool, DesktopError> {
     let title = title.map(str::to_owned);
     run_action(move |automation, action| {
+        let pid = probe::owner_of(HWND(raw_hwnd as *mut _)).0;
+        if pid != 0 && probe::target_exceeds_our_integrity(pid) == Some(true) {
+            return Err(DesktopError::ElevatedTarget(
+                title.unwrap_or_else(|| "browser tab".into()),
+            ));
+        }
         let mut selected = Ok(false);
         let _ = visit_browser_tabs(
             automation,
@@ -724,7 +761,12 @@ pub(super) async fn select_browser_tab(
                 if !tab_matches(index, title.as_deref(), ordinal, &name) {
                     return false;
                 }
-                selected = can_actuate(item).map(|enabled| enabled && select_item(item, action));
+                let item_pid = unsafe { item.CurrentProcessId() }
+                    .ok()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .unwrap_or(pid);
+                selected = can_actuate(item, item_pid, &name)
+                    .map(|enabled| enabled && select_item(item, action));
                 true
             },
         );
@@ -1526,6 +1568,10 @@ mod tests {
         assert_eq!(TEST_WORKERS.load(Ordering::Acquire), 1);
         release.send(()).unwrap();
         finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while TEST_WORKERS.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
         assert_eq!(TEST_WORKERS.load(Ordering::Acquire), 0);
     }
 

@@ -183,22 +183,25 @@ impl VerifyBudget {
                 verdict: Verdict::Confirmed { .. },
                 ..
             })) => self.misses = 0,
-            // A contradiction is hard evidence that the requested effect did
-            // not happen. An uncertain result can still be useful progress,
-            // such as a panel repaint outside an implicit target ROI or a
-            // window that has not finished starting yet, so keep it soft.
+            // Hard contradictions count for three misses and soft uncertainties
+            // count for one, so two contradictions plus two uncertains stay
+            // below threshold while endless uncertain loops still terminate.
             Ok(ResultMsg::Verified(Evidence {
                 verdict: Verdict::Contradicted { .. },
                 ..
             }))
-            | Ok(ResultMsg::AppliedUnverified { .. }) => self.misses += 1,
+            | Ok(ResultMsg::AppliedUnverified { .. }) => self.misses += 3,
             Ok(ResultMsg::Verified(Evidence {
                 verdict: Verdict::Uncertain { .. },
                 ..
-            })) => return false,
+            })) => self.misses += 1,
             _ => return false,
         }
-        self.misses >= 3
+        if self.misses >= 9 {
+            self.misses = 0;
+            return true;
+        }
+        false
     }
 }
 
@@ -206,7 +209,6 @@ fn propagate_after_error(error: &ControlError) -> bool {
     matches!(
         error,
         ControlError::Desktop(DesktopError::ElevatedTarget(_))
-            | ControlError::Model(ModelError::Cancelled | ModelError::DeadlineExceeded)
     )
 }
 
@@ -956,7 +958,15 @@ impl Work {
             None => observe.await,
         };
         // Local playback completion must drain restoration without cancelling the command.
-        let restored = self.wait(self.overlay.restore_after_capture()).await;
+        let restored = match tokio::time::timeout(
+            Duration::from_secs(2),
+            self.overlay.restore_after_capture(),
+        )
+        .await
+        {
+            Ok(result) => result.map_err(ControlError::from),
+            Err(_) => Err(DesktopError::Unavailable("Overlay restore timed out".into()).into()),
+        };
         match result {
             Ok(observation) => {
                 restored?;
@@ -1567,6 +1577,7 @@ impl Work {
                 grounded.then(|| receipt.started_at.saturating_duration_since(started_at));
             return Ok(executed(receipt, grounding));
         }
+        self.last = None;
         let mut after = match self.capture(self.capture_request.clone()).await {
             Ok(frame) => frame,
             Err(error) if propagate_after_error(&error) => return Err(error),
@@ -1617,12 +1628,32 @@ impl Work {
         };
 
         if settle_pointer_action && pointer_settle_needed(&check, &verdict) {
-            self.wait(async {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                Ok::<_, ModelError>(())
-            })
-            .await?;
-            after = self.capture(self.capture_request.clone()).await?;
+            if let Err(error) = self
+                .wait(async {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    Ok::<_, ModelError>(())
+                })
+                .await
+            {
+                if propagate_after_error(&error) {
+                    return Err(error);
+                }
+                return Ok(ResultMsg::AppliedUnverified {
+                    receipt,
+                    reason: format!("Action executed. Verification interrupted: {error}"),
+                });
+            }
+            self.last = None;
+            after = match self.capture(self.capture_request.clone()).await {
+                Ok(frame) => frame,
+                Err(error) if propagate_after_error(&error) => return Err(error),
+                Err(error) => {
+                    return Ok(ResultMsg::AppliedUnverified {
+                        receipt,
+                        reason: format!("Action executed. Capture failed: {error}"),
+                    });
+                }
+            };
             if gate::progressed(&check.before, &after) {
                 check.after = after.clone();
                 verdict = match self
@@ -1708,6 +1739,12 @@ mod tests {
             reason: "Region changed".into(),
         })));
         assert!(!budget.exhausted(&contradicted()));
+
+        let mut uncertain_only = VerifyBudget::default();
+        for _ in 0..8 {
+            assert!(!uncertain_only.exhausted(&uncertain()));
+        }
+        assert!(uncertain_only.exhausted(&uncertain()));
     }
 
     #[test]

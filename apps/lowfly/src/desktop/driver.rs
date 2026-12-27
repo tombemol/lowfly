@@ -572,27 +572,12 @@ impl<D: Driver> Action<'_, D> {
                     self.wait_until(next_press).await?;
                     self.resolve_current(id)?;
                     if self.pacing == ActionPacing::Calm
-                        && let Some((x, y, ..)) = self.driver.pointer()?
+                        && !self.driver.pointer()?.is_some_and(|(x, y, ..)| {
+                            f64::from(x.abs_diff(target.0)).hypot(f64::from(y.abs_diff(target.1)))
+                                < 3.0
+                        })
                     {
-                        let distance = |point: (i32, i32)| {
-                            f64::from(point.0.abs_diff(target.0))
-                                .hypot(f64::from(point.1.abs_diff(target.1)))
-                        };
-                        let mut error = Some(distance((x, y)));
-                        // SendInput's 16-bit absolute coordinate and monitor
-                        // DPI seams can leave a small quantization error.
-                        if error.is_some_and(|error| error > 6.0 && error <= 16.0) {
-                            self.motion(target)?;
-                            error = self.driver.pointer()?.map(|(x, y, ..)| distance((x, y)));
-                        }
-                        if let Some(error) = error.filter(|error| *error > 6.0) {
-                            if let Some(elevated) = foreground_integrity_error() {
-                                return Err(elevated);
-                            }
-                            return Err(DesktopError::Backend(format!(
-                                "Pointer did not reach the target region ({error:.1}px away)"
-                            )));
-                        }
+                        return Err(DesktopError::Cancelled);
                     }
                     self.driver.click_count(i);
                     self.set(Held::Button(*button), true)?;
@@ -728,7 +713,6 @@ impl<D: Driver> DesktopBackend for D {
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
         Box::pin(async move {
             std::mem::take(&mut *self.core().interrupt.lock().unwrap()).cancel();
-            let _serial = self.core().actions.lock().await;
             self.core().release(self)
         })
     }

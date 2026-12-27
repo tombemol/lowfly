@@ -1465,29 +1465,6 @@ impl Owner {
             brain.finishing = 0;
             let voice = self.voice_grant.is_some();
             if self.interrupt(Running).await.is_ok() {
-                if self.status.observation_id.is_none()
-                    || self.last.as_ref().is_none_or(|frame| {
-                        frame.captured_at.elapsed() > Duration::from_millis(400)
-                    })
-                {
-                    let mut work = self.work();
-                    match work.capture(self.capture_request.clone()).await {
-                        Ok(frame) => {
-                            self.status.observation_id = Some(frame.observation_id);
-                            self.capture_request = work.capture_request;
-                            self.last = Some(frame.clone());
-                            if brain.epoch.is_some() {
-                                brain
-                                    .frames
-                                    .begin_epoch(Some(&frame), self.status.scene_revision);
-                            }
-                        }
-                        Err(error) => {
-                            self.pause_with_error(error).await;
-                            return;
-                        }
-                    }
-                }
                 if voice && let Err(error) = self.acquire_voice_grant() {
                     self.pause_with_error(error).await;
                     return;

@@ -856,11 +856,12 @@ impl Owner {
             hud_style: self.local_style,
             muted: self.muted,
         };
-        let panel = crate::overlay::panel::QuickPanel {
+        let mut panel = crate::overlay::panel::QuickPanel {
             session_state: Some(self.status.state),
             settings,
             ..Default::default()
         };
+        panel.set_pause_reason(self.last_pause.as_ref().map(|(reason, _)| *reason));
         if let Some(tray) = &self.runtime.tray {
             let _ = tray.update(panel.clone());
         }

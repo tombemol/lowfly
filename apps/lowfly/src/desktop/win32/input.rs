@@ -8,7 +8,9 @@ use windows_sys::Win32::{
     Foundation::{HWND, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::Input::KeyboardAndMouse::*,
-    UI::WindowsAndMessaging::{EnumWindows, GetWindowRect},
+    UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, IsWindowVisible, WS_EX_TRANSPARENT,
+    },
 };
 
 use super::*;
@@ -23,11 +25,77 @@ const MARKER: usize = 0x4444_5645;
 // A later mouse-down must not overwrite an earlier Stop or Cancel
 // while the HUD thread is still waiting to dispatch its messages.
 static OVERLAY_PRESSES: Mutex<VecDeque<OverlayPress>> = Mutex::new(VecDeque::new());
-static OVERLAY_WINDOW: AtomicUsize = AtomicUsize::new(0);
-static OVERLAY_LEFT: AtomicI32 = AtomicI32::new(0);
-static OVERLAY_TOP: AtomicI32 = AtomicI32::new(0);
-static OVERLAY_RIGHT: AtomicI32 = AtomicI32::new(0);
-static OVERLAY_BOTTOM: AtomicI32 = AtomicI32::new(0);
+
+const MAX_CACHED_OVERLAY_WINDOWS: usize = 4;
+
+struct OverlaySlot {
+    seq: AtomicU64,
+    hwnd: AtomicUsize,
+    left: AtomicI32,
+    top: AtomicI32,
+    right: AtomicI32,
+    bottom: AtomicI32,
+}
+
+impl OverlaySlot {
+    const fn empty() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            hwnd: AtomicUsize::new(0),
+            left: AtomicI32::new(0),
+            top: AtomicI32::new(0),
+            right: AtomicI32::new(0),
+            bottom: AtomicI32::new(0),
+        }
+    }
+
+    fn write(&self, hwnd: usize, left: i32, top: i32, right: i32, bottom: i32) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        self.hwnd.store(hwnd, Ordering::Relaxed);
+        self.left.store(left, Ordering::Relaxed);
+        self.top.store(top, Ordering::Relaxed);
+        self.right.store(right, Ordering::Relaxed);
+        self.bottom.store(bottom, Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    fn clear(&self) {
+        self.write(0, 0, 0, 0, 0);
+    }
+
+    fn contains(&self, point: POINT) -> Option<HWND> {
+        loop {
+            let start = self.seq.load(Ordering::Acquire);
+            if start & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let hwnd = self.hwnd.load(Ordering::Relaxed);
+            let left = self.left.load(Ordering::Relaxed);
+            let top = self.top.load(Ordering::Relaxed);
+            let right = self.right.load(Ordering::Relaxed);
+            let bottom = self.bottom.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == start {
+                return (hwnd != 0
+                    && point.x >= left
+                    && point.x < right
+                    && point.y >= top
+                    && point.y < bottom)
+                    .then_some(hwnd as HWND);
+            }
+        }
+    }
+}
+
+static OVERLAY_SLOTS: [OverlaySlot; MAX_CACHED_OVERLAY_WINDOWS] = [
+    OverlaySlot::empty(),
+    OverlaySlot::empty(),
+    OverlaySlot::empty(),
+    OverlaySlot::empty(),
+];
+static OVERLAY_WRITE: Mutex<()> = Mutex::new(());
 
 pub(crate) fn take_overlay_press(hwnd: HWND, x: i32, y: i32) -> Option<Instant> {
     let mut point = POINT { x, y };
@@ -287,25 +355,64 @@ impl Keys {
         })
     }
 
-    pub(super) fn set(&mut self, key: &str, pressed: bool) -> Result<(), DesktopError> {
-        let invalid = || DesktopError::InvalidInput(key.to_owned());
-        if !pressed {
-            if !self.held(key) {
-                return Err(invalid());
-            }
-            return self.0.release(key, |stroke| stroke.send(false));
-        }
-        let layout = unsafe {
-            let thread = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
-            GetKeyboardLayout(thread)
-        };
-        let keys = self.resolve(key, layout).ok_or_else(invalid)?;
-        let strokes = keys.into_iter().map(|vk| Stroke {
-            vk,
-            scan: unsafe { MapVirtualKeyExW(vk.into(), MAPVK_VK_TO_VSC_EX, layout) },
-        });
-        self.0.press(key, strokes, Stroke::send)
+    fn resolve_strokes(&self, key: &str, layout: HKL) -> Option<Vec<Stroke>> {
+        let keys = self.resolve(key, layout)?;
+        Some(
+            keys.into_iter()
+                .map(|vk| Stroke {
+                    vk,
+                    scan: unsafe { MapVirtualKeyExW(vk.into(), MAPVK_VK_TO_VSC_EX, layout) },
+                })
+                .collect(),
+        )
     }
+}
+
+// Keep mutex guards off SendInput calls so physical queries or release checks never stall.
+pub(super) fn set_key(keys: &Mutex<Keys>, key: &str, pressed: bool) -> Result<(), DesktopError> {
+    let invalid = || DesktopError::InvalidInput(key.to_owned());
+    if !pressed {
+        let mut strokes = keys.lock().unwrap().0.take(key).ok_or_else(invalid)?;
+        let mut result = Ok(());
+        for index in (0..strokes.len()).rev() {
+            match strokes[index].send(false) {
+                Ok(()) => {
+                    strokes.remove(index);
+                }
+                Err(error) => result = Err(error),
+            }
+        }
+        if !strokes.is_empty() {
+            keys.lock().unwrap().0.record(key, strokes);
+        }
+        return result;
+    }
+    let layout = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
+        GetKeyboardLayout(thread)
+    };
+    let strokes = keys
+        .lock()
+        .unwrap()
+        .resolve_strokes(key, layout)
+        .ok_or_else(invalid)?;
+    let mut held: Vec<Stroke> = Vec::with_capacity(strokes.len());
+    for stroke in strokes {
+        if let Err(error) = stroke.send(true) {
+            for index in (0..held.len()).rev() {
+                if held[index].send(false).is_ok() {
+                    held.remove(index);
+                }
+            }
+            if !held.is_empty() {
+                keys.lock().unwrap().0.record(key, held);
+            }
+            return Err(error);
+        }
+        held.push(stroke);
+    }
+    keys.lock().unwrap().0.record(key, held);
+    Ok(())
 }
 
 pub(super) fn type_char(ch: char) -> Result<(), DesktopError> {
@@ -438,8 +545,53 @@ fn unpack_point(packed: u64) -> POINT {
     }
 }
 
+pub(crate) fn clear_overlay_window(hwnd: HWND) {
+    sync_overlay_window(hwnd, None);
+}
+
+pub(crate) fn sync_overlay_window(hwnd: HWND, bounds: Option<Rect>) {
+    let raw = hwnd as usize;
+    if raw == 0 {
+        return;
+    }
+    let rect = bounds.filter(|b| b.width > 0 && b.height > 0);
+    let _guard = OVERLAY_WRITE.lock().unwrap();
+    if let Some(bounds) = rect {
+        let right = bounds.x.saturating_add_unsigned(bounds.width);
+        let bottom = bounds.y.saturating_add_unsigned(bounds.height);
+        if let Some(slot) = OVERLAY_SLOTS
+            .iter()
+            .find(|slot| slot.hwnd.load(Ordering::Relaxed) == raw)
+            .or_else(|| {
+                OVERLAY_SLOTS
+                    .iter()
+                    .find(|slot| slot.hwnd.load(Ordering::Relaxed) == 0)
+            })
+        {
+            slot.write(raw, bounds.x, bounds.y, right, bottom);
+        }
+    } else {
+        for slot in &OVERLAY_SLOTS {
+            if slot.hwnd.load(Ordering::Relaxed) == raw {
+                slot.clear();
+            }
+        }
+    }
+}
+
+fn is_overlay_interactive(hwnd: HWND) -> bool {
+    unsafe {
+        IsWindowVisible(hwnd) != 0
+            && (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT) == 0
+    }
+}
+
 fn cache_overlay_window(hwnd: HWND) {
     if hwnd.is_null() {
+        return;
+    }
+    if !is_overlay_interactive(hwnd) {
+        clear_overlay_window(hwnd);
         return;
     }
     let mut bounds = RECT::default();
@@ -447,13 +599,10 @@ fn cache_overlay_window(hwnd: HWND) {
         || bounds.right <= bounds.left
         || bounds.bottom <= bounds.top
     {
+        clear_overlay_window(hwnd);
         return;
     }
-    OVERLAY_LEFT.store(bounds.left, Ordering::Relaxed);
-    OVERLAY_TOP.store(bounds.top, Ordering::Relaxed);
-    OVERLAY_RIGHT.store(bounds.right, Ordering::Relaxed);
-    OVERLAY_BOTTOM.store(bounds.bottom, Ordering::Relaxed);
-    OVERLAY_WINDOW.store(hwnd as usize, Ordering::Release);
+    sync_overlay_window(hwnd, Some(super::rect(bounds)));
 }
 
 fn refresh_overlay_cache() {
@@ -461,36 +610,38 @@ fn refresh_overlay_cache() {
         Ok(pixels) => pixels,
         Err(_) => return,
     };
-    unsafe extern "system" fn find(hwnd: HWND, data: isize) -> i32 {
+    unsafe extern "system" fn collect(hwnd: HWND, data: isize) -> i32 {
         unsafe {
-            if GetPropW(hwnd, PILL_PROPERTY).is_null() {
+            if GetPropW(hwnd, PILL_PROPERTY).is_null() || !is_overlay_interactive(hwnd) {
                 return 1;
             }
-            cache_overlay_window(hwnd);
-            *(data as *mut bool) = true;
-            0
+            let mut bounds = RECT::default();
+            if GetWindowRect(hwnd, &mut bounds) != 0
+                && bounds.right > bounds.left
+                && bounds.bottom > bounds.top
+            {
+                let found = &mut *(data as *mut Vec<(usize, RECT)>);
+                if found.len() < MAX_CACHED_OVERLAY_WINDOWS {
+                    found.push((hwnd as usize, bounds));
+                }
+            }
+            1
         }
     }
-    let mut found = false;
-    unsafe { EnumWindows(Some(find), (&raw mut found) as isize) };
-    if !found {
-        OVERLAY_WINDOW.store(0, Ordering::Release);
+    let mut found: Vec<(usize, RECT)> = Vec::with_capacity(MAX_CACHED_OVERLAY_WINDOWS);
+    unsafe { EnumWindows(Some(collect), (&raw mut found) as isize) };
+    let _guard = OVERLAY_WRITE.lock().unwrap();
+    for (index, slot) in OVERLAY_SLOTS.iter().enumerate() {
+        if let Some((hwnd, bounds)) = found.get(index) {
+            slot.write(*hwnd, bounds.left, bounds.top, bounds.right, bounds.bottom);
+        } else {
+            slot.clear();
+        }
     }
 }
 
 fn cached_overlay_at(point: POINT) -> Option<HWND> {
-    let hwnd = OVERLAY_WINDOW.load(Ordering::Acquire);
-    if hwnd == 0 {
-        return None;
-    }
-    let (left, top, right, bottom) = (
-        OVERLAY_LEFT.load(Ordering::Relaxed),
-        OVERLAY_TOP.load(Ordering::Relaxed),
-        OVERLAY_RIGHT.load(Ordering::Relaxed),
-        OVERLAY_BOTTOM.load(Ordering::Relaxed),
-    );
-    (point.x >= left && point.x < right && point.y >= top && point.y < bottom)
-        .then_some(hwnd as HWND)
+    OVERLAY_SLOTS.iter().find_map(|slot| slot.contains(point))
 }
 
 fn resync_cursor(cursor: &AtomicU64, skipped: u64) {

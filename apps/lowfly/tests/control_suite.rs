@@ -1892,10 +1892,7 @@ async fn brain_barge_in_keeps_both_halves_of_the_utterance_on_one_dialogue() {
     assert!(events.try_recv().is_err());
     assert!(!ctx.cancellation_token.is_cancelled());
     assert!(after.generation_id > before.generation_id);
-    let fresh_observation = after
-        .observation_id
-        .expect("barge-in captures a fresh frame");
-    assert!(Some(fresh_observation) > before.observation_id);
+    assert_eq!(after.observation_id, None);
     assert!(io.trace.lock().unwrap().contains(&"release"));
     assert!(!io.speech_tokens.lock().unwrap()[0].is_cancelled());
     mic.unbounded_send(vec![7]).unwrap();
@@ -1908,33 +1905,12 @@ async fn brain_barge_in_keeps_both_halves_of_the_utterance_on_one_dialogue() {
         control
             .submit(
                 envelope(&before),
-                Update::Ready(Action::Click {
-                    target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
-                    button: MouseButton::Left,
-                    count: 1,
-                })
+                Update::Ready(Action::Text("late".into()))
             )
             .await,
         Ok(ResultMsg::Nack { .. })
     ));
-    let fresh_click = brain_submit(
-        &io,
-        &control,
-        Update::Ready(Action::Click {
-            target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
-            button: MouseButton::Left,
-            count: 1,
-        }),
-    )
-    .await;
-    assert!(matches!(fresh_click, ResultMsg::Verified(_)));
-    assert!(
-        io.applied
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(observation_id, _)| *observation_id == fresh_observation)
-    );
+    assert!(io.applied.lock().unwrap().is_empty());
     io.physical(key("Key"));
     until_state(&control, SessionState::Paused).await;
     assert!(ctx.cancellation_token.is_cancelled());
@@ -7759,12 +7735,16 @@ async fn progress_stall_pause_reason_is_saved_to_status_and_history() {
     let io = Arc::new(Harness::default());
     let history = Arc::new(CapturedHistory::default());
     let control = start_with_history(&io, io.clone(), io.clone(), history.clone()).await;
-    let move_action = Update::Ready(Action::Move {
-        target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
-    });
-
-    for _ in 0..3 {
-        let _ = submit(&control, move_action.clone()).await;
+    for step in 0..3 {
+        let click = Update::Ready(Action::Click {
+            target: Target::Point(NormPoint {
+                x: 0.2 + 0.2 * f64::from(step),
+                y: 0.5,
+            }),
+            button: MouseButton::Left,
+            count: 1,
+        });
+        let _ = submit(&control, click).await;
     }
 
     let paused = until_state(&control, SessionState::Paused).await;
@@ -7781,27 +7761,30 @@ async fn verify_exhaustion_pause_reason_is_saved_to_status_and_history() {
     let history = Arc::new(CapturedHistory::default());
     let control =
         start_with_history(&io, desktop, Arc::new(UncertainVerifier), history.clone()).await;
-    let click = Update::Ready(Action::Click {
-        target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
-        button: MouseButton::Left,
-        count: 1,
-    });
+    let click_at = |x| {
+        Update::Ready(Action::Click {
+            target: Target::Point(NormPoint { x, y: 0.5 }),
+            button: MouseButton::Left,
+            count: 1,
+        })
+    };
     control
-        .command("click the target three times".into())
+        .command("click the target until verification exhausts".into())
         .await
         .unwrap();
     until_inputs(&io, 2).await;
 
-    for _ in 0..2 {
+    for step in 0..8 {
+        let x = if step % 2 == 0 { 0.25 } else { 0.75 };
         assert!(matches!(
-            brain_submit(&io, &control, click.clone()).await,
+            brain_submit(&io, &control, click_at(x)).await,
             ResultMsg::Verified(Evidence {
                 verdict: Verdict::Uncertain { .. },
                 ..
             })
         ));
     }
-    let _ = queue_brain_update(&io, &control, click).await;
+    let _ = queue_brain_update(&io, &control, click_at(0.25)).await;
 
     let paused = until_state(&control, SessionState::Paused).await;
     assert_eq!(paused.pause_reason, Some(PauseReason::VerifyExhausted));
