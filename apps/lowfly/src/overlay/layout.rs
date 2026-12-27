@@ -262,6 +262,24 @@ fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
 }
 
 impl PillLayout {
+    pub fn target_needs_pass_through(state: &PillState, target: HudTarget, bounds: Rect) -> bool {
+        *state == PillState::Running && Self::target_overlaps_bounds(target, bounds)
+    }
+
+    /// Whether a synthetic pointer destination lies over the HUD face.
+    pub fn target_overlaps_bounds(target: HudTarget, bounds: Rect) -> bool {
+        let point_inside = bounds.contains(target.point.0, target.point.1);
+        let bounds_overlap = target.bounds.is_some_and(|target| {
+            let right = |rect: Rect| i64::from(rect.x) + i64::from(rect.width);
+            let bottom = |rect: Rect| i64::from(rect.y) + i64::from(rect.height);
+            i64::from(target.x) < right(bounds)
+                && i64::from(bounds.x) < right(target)
+                && i64::from(target.y) < bottom(bounds)
+                && i64::from(bounds.y) < bottom(target)
+        });
+        point_inside || bounds_overlap
+    }
+
     pub fn new(scene: &Scene, host: Rect) -> Self {
         Self::with_top_offset(scene, host, DEFAULT_TOP_OFFSET)
     }

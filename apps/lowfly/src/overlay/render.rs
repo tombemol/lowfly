@@ -416,6 +416,79 @@ impl Renderer {
         )
     }
 
+    pub(super) fn pause_badge(
+        &mut self,
+        canvas: &mut Pixmap,
+        workspace: Rect,
+        layout: &PillLayout,
+        text: &str,
+    ) {
+        let scale = layout.scale;
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: canvas.width(),
+            height: canvas.height(),
+        };
+        let inset = (8. * scale).round() as u32;
+        let available = area.width.saturating_sub(inset.saturating_mul(4));
+        let (width, height) = label_size(
+            &mut self.fonts,
+            text,
+            scale,
+            Rect {
+                width: available,
+                height: area.height,
+                ..area
+            },
+            false,
+        );
+        let gap = (8. * scale).round() as i32;
+        let x = (area.width.saturating_sub(width) / 2) as i32;
+        let pill_bottom = layout
+            .bounds
+            .y
+            .saturating_sub(workspace.y)
+            .saturating_add_unsigned(layout.bounds.height)
+            .saturating_add(gap);
+        let below_fits = i64::from(pill_bottom) + i64::from(height) <= i64::from(area.height);
+        let y = if below_fits {
+            pill_bottom
+        } else {
+            layout
+                .bounds
+                .y
+                .saturating_sub(workspace.y)
+                .saturating_sub(height as i32)
+                .saturating_sub(gap)
+                .max(0)
+        };
+        let bounds = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        if let Some(path) = rounded(bounds, 9. * scale) {
+            fill(canvas, &path, Color::rgba(32, 29, 27, 250));
+            stroke(canvas, &path, ACCENT, (1. * scale).max(1.));
+            let text_bounds = Rect {
+                x: bounds.x.saturating_add(inset as i32),
+                y: bounds.y,
+                width: bounds.width.saturating_sub(inset.saturating_mul(2)),
+                height: bounds.height,
+            };
+            self.text(
+                canvas,
+                text_bounds,
+                text,
+                AMBER,
+                (13. * scale, Weight::SEMIBOLD, Align::Center),
+                true,
+            );
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn render(
         &mut self,

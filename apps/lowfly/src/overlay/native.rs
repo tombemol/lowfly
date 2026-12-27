@@ -2,8 +2,9 @@
 //! sent only after the platform call completes, including server round trips.
 
 use crate::{
+    control::PauseReason,
     desktop::InputSource,
-    i18n::{I18nCatalog, MsgKey},
+    i18n::{I18nCatalog, MsgKey, catalog::pause_reason_text},
 };
 use std::{
     sync::{
@@ -32,6 +33,7 @@ use animation::{Canvas, FRAME, FeedbackInbox, MotionTrail, VisualReplay};
 
 const LAYOUT_SETTLE: Duration = Duration::from_millis(250);
 const SPEECH_EXPANSION: Duration = Duration::from_millis(160);
+const PAUSE_BADGE_TTL: Duration = Duration::from_secs(5);
 
 pub(super) use super::{DrawUpdate, Surfaces};
 
@@ -115,6 +117,8 @@ enum Command {
     Reserved(PresentationTicket, Scene, HudContext),
     Finish(Scene, HudContext),
     Wake,
+    PauseNotice(Option<PauseReason>),
+    ActiveTarget(Option<HudTarget>),
     SkinReady,
     TogglePanel,
     Locale(Locale),
@@ -384,6 +388,14 @@ impl Overlay for NativeOverlay {
     fn set_companion_outcome(&self, v: CommandOutcome) {
         self.notify(Command::Outcome(v))
     }
+    fn set_pause_notice(&self, reason: Option<PauseReason>, _detail: Option<&str>) {
+        self.notify(Command::PauseNotice(
+            reason.filter(|reason| reason.is_fault()),
+        ))
+    }
+    fn set_active_target(&self, target: Option<HudTarget>) {
+        self.notify(Command::ActiveTarget(target))
+    }
     fn panel_actions(&self) -> BoxStream<'static, PanelAction> {
         self.shared.actions.stream()
     }
@@ -521,6 +533,8 @@ struct Hud<S> {
     shared: Shared,
     context: HudContext,
     animation: Animation,
+    pause_badge: Option<(PauseReason, Instant)>,
+    active_target: Option<HudTarget>,
     expanding_since: Option<Instant>,
     replay: Option<VisualReplay>,
     fading: bool,
@@ -595,6 +609,8 @@ impl<S: Surfaces> Hud<S> {
             shared,
             context: HudContext::default(),
             animation: Animation::default(),
+            pause_badge: None,
+            active_target: None,
             expanding_since: None,
             replay: None,
             fading: false,
@@ -612,6 +628,12 @@ impl<S: Surfaces> Hud<S> {
     }
 
     fn present_context(&mut self, scene: Scene, context: Option<HudContext>) -> ResultOf<()> {
+        if scene.pill != PillState::Running {
+            self.active_target = None;
+        }
+        if scene.pill != PillState::Paused {
+            self.pause_badge = None;
+        }
         let live = context.is_some();
         let context = context.unwrap_or_default();
         if matches!(context.presentation, HudPresentation::Trusted(_))
@@ -674,9 +696,63 @@ impl<S: Surfaces> Hud<S> {
         Ok(())
     }
 
+    fn target_overlaps_pill(&self) -> bool {
+        self.scene
+            .as_ref()
+            .is_some_and(|scene| scene.pill == PillState::Running)
+            && self.layout.as_ref().is_some_and(|layout| {
+                self.active_target
+                    .is_some_and(|target| PillLayout::target_overlaps_bounds(target, layout.bounds))
+            })
+    }
+
+    fn reset_canvas(&mut self) -> ResultOf<()> {
+        let (Some(scene), Some(layout)) = (self.scene.clone(), self.layout.as_ref()) else {
+            return Ok(());
+        };
+        let workspace = self.workspace;
+        let presentation = self.canvas_presentation.clone();
+        let scale = layout.scale;
+        let base = self
+            .renderer
+            .annotations(&scene, workspace, &presentation, scale)?;
+        self.canvas = Some(Canvas::new(base));
+        Ok(())
+    }
+
     fn request(&mut self, command: Command) -> ResultOf<()> {
         match command {
             Command::Wake => Ok(()),
+            Command::PauseNotice(reason) => {
+                if self.pause_badge.map(|(current, _)| current) == reason {
+                    return Ok(());
+                }
+                self.pause_badge = reason.map(|reason| (reason, Instant::now() + PAUSE_BADGE_TTL));
+                self.reset_canvas()?;
+                if self.hidden > 0 {
+                    self.deferred = true;
+                    Ok(())
+                } else {
+                    self.paint(Instant::now(), true, true)
+                }
+            }
+            Command::ActiveTarget(target) => {
+                let before = self.target_overlaps_pill();
+                self.active_target = target.filter(|_| {
+                    self.scene
+                        .as_ref()
+                        .is_some_and(|scene| scene.pill == PillState::Running)
+                });
+                if before == self.target_overlaps_pill() {
+                    return Ok(());
+                }
+                if self.hidden > 0 {
+                    self.deferred = true;
+                    Ok(())
+                } else {
+                    self.paint(Instant::now(), true, false)
+                }
+            }
             Command::SkinReady => {
                 if self.chrome.loaded() {
                     self.redraw_chrome()?;
@@ -993,6 +1069,11 @@ impl<S: Surfaces> Hud<S> {
         // Expire transient marks against the current clock while still
         // unmapped. Canvas::update repairs only the affected regions.
         let now = Instant::now();
+        let badge_expired = self.pause_badge.is_some_and(|(_, expires)| now >= expires);
+        if badge_expired {
+            self.pause_badge = None;
+            self.reset_canvas()?;
+        }
         let full = self.deferred;
         let retired = self.retire_cues();
         let changed = self.live && !self.retired && self.accept_pending(self.context.generation_id);
@@ -1005,9 +1086,14 @@ impl<S: Surfaces> Hud<S> {
             || self.fading
             || retired
             || due
+            || badge_expired
         {
             self.deferred = true;
-            self.paint(now, full || changed || retired || due, full)?;
+            self.paint(
+                now,
+                full || changed || retired || due || badge_expired,
+                full || badge_expired,
+            )?;
         }
         self.deferred = false;
         self.set_mapped(true)?;
@@ -1042,7 +1128,17 @@ impl<S: Surfaces> Hud<S> {
                     }
                     true
                 }
-                HudCueKind::Phase(_) | HudCueKind::ActionFinished => true,
+                HudCueKind::Target(target) if scene.pill == PillState::Running => {
+                    let changed = self.active_target != Some(*target);
+                    self.active_target = Some(*target);
+                    changed
+                }
+                HudCueKind::Target(_) => false,
+                HudCueKind::Phase(_) => true,
+                HudCueKind::ActionFinished => {
+                    self.active_target = None;
+                    true
+                }
                 _ => false,
             };
             self.animation.accept(
@@ -1295,6 +1391,20 @@ impl<S: Surfaces> Hud<S> {
             layout,
             &self.chrome,
         );
+        if *state == PillState::Paused
+            && let Some((reason, expires)) = self.pause_badge
+            && now < expires
+        {
+            self.renderer.pause_badge(
+                &mut canvas.pixels,
+                self.workspace,
+                layout,
+                pause_reason_text(self.options.locale, reason),
+            );
+        }
+        let pass_through = self.active_target.is_some_and(|target| {
+            PillLayout::target_needs_pass_through(state, target, layout.bounds)
+        });
         let pill = self.pill.as_ref().unwrap();
         let panel_dirty = self.last_panel_gen != Some(self.chrome.panel_gen);
         if full || repaint || panel_dirty || !damage.is_empty() {
@@ -1311,6 +1421,7 @@ impl<S: Surfaces> Hud<S> {
                 .chrome
                 .input(layout)
                 .filter(|_| *state != PillState::Terminated)
+                .filter(|_| !pass_through)
                 .map(|rect| InputShape {
                     rect,
                     radius_px: if compact { 0 } else { layout.radius() },
@@ -1716,6 +1827,11 @@ impl<S: Surfaces> Hud<S> {
             );
         }
         if self.hidden == 0 {
+            if let Some((_, expires)) = self.pause_badge
+                && expires > now
+            {
+                until(expires);
+            }
             if self.pending_remap || self.deferred {
                 until(now + FRAME);
             }
@@ -1747,6 +1863,12 @@ impl<S: Surfaces> Hud<S> {
         countdown: Option<String>,
         mut repaint: bool,
     ) -> ResultOf<()> {
+        if self.pause_badge.is_some_and(|(_, expires)| now >= expires) {
+            self.pause_badge = None;
+            self.reset_canvas()?;
+            self.deferred = true;
+            repaint = true;
+        }
         let partial = self.windows.supports_partial_canvas_updates();
         let live = self.live && !self.retired;
         let pending = live && self.shared.feedback.lock().unwrap().has_pending();
@@ -1764,14 +1886,16 @@ impl<S: Surfaces> Hud<S> {
             if tick {
                 self.next_frame = now + FRAME;
             }
+            let pass_through_before = self.target_overlaps_pill();
             let changed = self.accept_pending(self.context.generation_id);
+            let pass_through_changed = pass_through_before != self.target_overlaps_pill();
             if changed
                 && self.chrome.compact
                 && matches!(state, PillState::Running | PillState::Listening)
             {
                 self.chrome.motion.request_frame(now);
             }
-            repaint |= expanding || (changed && !self.chrome.compact);
+            repaint |= expanding || (changed && !self.chrome.compact) || pass_through_changed;
         }
         if self.chrome.compact {
             if let Ok(Some(p)) = self.windows.pointer_position() {

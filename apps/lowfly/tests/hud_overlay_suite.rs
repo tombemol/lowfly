@@ -1616,3 +1616,104 @@ async fn standalone_pill_keeps_the_sheet_during_an_ordinary_refresh() {
     hud.toggle_quick_panel();
     assert!(hud.panel_targets().is_empty());
 }
+
+#[test]
+fn running_target_at_top_center_marks_the_pill_as_pass_through() {
+    let host = Rect {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 800,
+    };
+    let scene = Scene {
+        revision: 1,
+        bounds: host,
+        shapes: vec![],
+        pill: PillState::Running,
+    };
+    let layout = PillLayout::new(&scene, host);
+    let target = HudTarget {
+        point: (
+            layout.bounds.x + (layout.bounds.width / 2) as i32,
+            layout.bounds.y + (layout.bounds.height / 2) as i32,
+        ),
+        bounds: None,
+    };
+    assert!(PillLayout::target_needs_pass_through(
+        &PillState::Running,
+        target,
+        layout.bounds
+    ));
+    assert!(!PillLayout::target_needs_pass_through(
+        &PillState::Paused,
+        target,
+        layout.bounds
+    ));
+
+    let surrounding_target = HudTarget {
+        point: (host.width as i32 / 2, 200),
+        bounds: Some(Rect {
+            x: layout.bounds.x,
+            y: layout.bounds.y,
+            width: layout.bounds.width,
+            height: layout.bounds.height,
+        }),
+    };
+    assert!(PillLayout::target_needs_pass_through(
+        &PillState::Running,
+        surrounding_target,
+        layout.bounds
+    ));
+}
+
+#[test]
+fn pause_notice_and_badge_text_are_fault_only_and_localized() {
+    use panel::QuickPanel;
+
+    let mut model = QuickPanel {
+        session_state: Some(SessionState::Paused),
+        ..Default::default()
+    };
+    for reason in [
+        PauseReason::UserEscape,
+        PauseReason::PhysicalTakeover,
+        PauseReason::VoiceCancel,
+        PauseReason::OperatorPaused,
+    ] {
+        model.set_pause_reason(Some(reason));
+        assert!(model.pause_notice.is_none());
+    }
+
+    let host = Rect {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 800,
+    };
+    let scene = Scene {
+        revision: 1,
+        bounds: host,
+        shapes: vec![],
+        pill: PillState::Paused,
+    };
+    let anchor = PillLayout::new(&scene, host).bounds;
+    let mut fonts = cosmic_text::FontSystem::new();
+    let quiet = panel::render(&model, Locale::En, anchor, host, 1., &mut fonts).unwrap();
+
+    model.set_pause_reason(Some(PauseReason::TransportError));
+    assert_eq!(
+        model.pause_notice.as_deref(),
+        Some("Model connection failed")
+    );
+    let fault = panel::render(&model, Locale::En, anchor, host, 1., &mut fonts).unwrap();
+    assert_ne!(quiet.pixels.data(), fault.pixels.data());
+
+    model.session_state = Some(SessionState::Ready);
+    model.set_pause_reason(Some(PauseReason::TransportError));
+    assert!(model.pause_notice.is_none());
+
+    for locale in Locale::ALL {
+        let text = deskdive::i18n::catalog::pause_reason_text(locale, PauseReason::TransportError);
+        assert!(!text.is_empty());
+    }
+}

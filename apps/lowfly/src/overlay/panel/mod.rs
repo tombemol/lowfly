@@ -1,10 +1,10 @@
 //! The local panel and tray may reveal a pending card, never authorize it.
 use crate::{
     config::{HudAnchor, HudStyle, SkinId},
-    control::{ActionPacing, ExecutionMode, SessionState},
+    control::{ActionPacing, ExecutionMode, PauseReason, SessionState},
     daemon::RuntimeSettings,
     desktop::Rect,
-    i18n::{I18nCatalog, Locale, MsgKey},
+    i18n::{I18nCatalog, Locale, MsgKey, catalog::pause_reason_text},
 };
 
 mod render;
@@ -49,9 +49,20 @@ pub struct QuickPanel {
     pub recording: crate::recording::RecordingStatus,
     pub watch: crate::daemon::WatchStatus,
     pub uplink_progress: Option<String>,
+    pub pause_notice: Option<String>,
 }
 
 impl QuickPanel {
+    pub fn set_pause_reason(&mut self, reason: Option<PauseReason>) {
+        self.pause_notice = if self.state() == SessionState::Paused {
+            reason
+                .filter(|reason| reason.is_fault())
+                .map(|reason| pause_reason_text(self.settings.locale, reason).to_owned())
+        } else {
+            None
+        };
+    }
+
     fn state(&self) -> SessionState {
         self.session_state.unwrap_or(SessionState::Ready)
     }

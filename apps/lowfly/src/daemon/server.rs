@@ -5,11 +5,12 @@ use crate::{
         persist::save_runtime_settings_patch,
     },
     control::{
-        CommandOrigin, ControlError, ControlHandle, DesktopClaim, ExecutionMode,
+        CommandOrigin, ControlError, ControlHandle, DesktopClaim, ExecutionMode, PauseReason,
         SessionResetOutcome, SessionResetReason, SessionState,
     },
     desktop::DesktopBackend,
     host::{Host, HostError, HostObservation, LocalHost, ObserveResult},
+    i18n::catalog::pause_reason_text,
     models::{BrainPlan, Catalog, RoutePlan},
     overlay::{
         HudOptions, Overlay,
@@ -382,6 +383,25 @@ impl DaemonServer {
                             }
                             server.refresh_panel().await;
                         }
+                        Ok(crate::control::SessionEvent::Error(err)) => {
+                            tracing::warn!(error = %err, "Control session error");
+                            if let Ok(status) = server.control().status().await {
+                                if status.state == SessionState::Paused {
+                                    let reason = status.pause_reason.unwrap_or(PauseReason::OtherError);
+                                    server.0.overlay.set_pause_notice(Some(reason), Some(&err));
+                                    {
+                                        let mut panel = server.0.panel.lock().unwrap();
+                                        panel.session_state = Some(SessionState::Paused);
+                                        panel.set_pause_reason(Some(reason));
+                                    }
+                                    server.publish_panel(None);
+                                    server.refresh_panel().await;
+                                } else {
+                                    server.0.overlay.set_pause_notice(None, None);
+                                    server.refresh_panel().await;
+                                }
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => server.0.cancel.cancel(),
                         _ => {}
                     }
@@ -465,6 +485,23 @@ impl DaemonServer {
                 tracing::error!(%e, "Panel refresh aborted");
                 Default::default()
             });
+            let pause_notice =
+                if s.session.state != SessionState::Paused {
+                    self.0.overlay.set_pause_notice(None, None);
+                    None
+                } else if let Some(reason) = s.session.pause_reason {
+                    if reason.is_fault() {
+                        self.0.overlay.set_pause_notice(Some(reason), None);
+                        Some(pause_reason_text(s.settings.locale, reason).to_owned())
+                    } else {
+                        self.0.overlay.set_pause_notice(None, None);
+                        None
+                    }
+                } else {
+                    self.0.panel.lock().unwrap().pause_notice.as_ref().map(|_| {
+                        pause_reason_text(s.settings.locale, PauseReason::OtherError).into()
+                    })
+                };
             self.publish_panel(Some(QuickPanel {
                 active_route: s.active_route,
                 active_jobs: s.active_jobs,
@@ -476,6 +513,7 @@ impl DaemonServer {
                 recording: s.recording,
                 watch: s.watch,
                 uplink_progress: None,
+                pause_notice,
             }));
         }
     }

@@ -261,6 +261,14 @@ impl Sheet<'_> {
         let bottom = self.y + route.height;
         self.text(route, 38., self.y, SECONDARY);
         self.y = bottom + 8.;
+        if panel.state() == SessionState::Paused
+            && let Some(notice) = panel.pause_notice.as_deref()
+        {
+            let notice = self.label(notice, Type::Hint, right - 38.);
+            let notice_height = notice.height;
+            self.text(notice, 38., self.y, PAUSE);
+            self.y += notice_height + 4.;
+        }
     }
 
     fn immediate(&mut self, panel: &QuickPanel, labels: [Label; 3]) {

@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -1246,24 +1246,90 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
         writeln!(stdout)?;
         return Ok(());
     }
-    // Keep both the JSON-RPC channel and third-party protocol payloads out of logs.
-    tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")))
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
-                .with_ansi(false)
-                .without_time()
-                .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
-                    meta.target().starts_with("deskdive")
-                })),
-        )
-        .init();
+    init_tracing(&cli);
     #[cfg(target_os = "macos")]
     if needs_appkit(&cli) {
         return deskdive::overlay::run_with_appkit(move || start(cli))?;
     }
     start(cli)
+}
+
+fn init_tracing(cli: &Cli) {
+    let runtime_command = matches!(
+        &cli.command,
+        Some(
+            Command::Run { .. }
+                | Command::Ui
+                | Command::Daemon(DaemonCommand::Run)
+                | Command::Mcp { .. }
+        )
+    );
+    if !runtime_command {
+        return;
+    }
+
+    let stderr_enabled =
+        !matches!(&cli.command, Some(Command::Mcp { .. })) && io::stderr().is_terminal();
+    let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let target_filter = || {
+        tracing_subscriber::filter::filter_fn(|meta| {
+            meta.target().starts_with("deskdive") || meta.target().starts_with("lowfly")
+        })
+    };
+
+    let log_file = default_config_dir().and_then(|root| {
+        (|| {
+            let run = root.join("run");
+            std::fs::create_dir_all(&run)?;
+            let path = run.join("daemon.log");
+            let truncate = std::fs::metadata(&path)
+                .map(|metadata| metadata.len() >= 1_048_576)
+                .unwrap_or(false);
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(!truncate)
+                .truncate(truncate)
+                .open(path)
+        })()
+        .ok()
+    });
+
+    if let Some(file) = log_file {
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_writer(file)
+            .with_ansi(false)
+            .with_filter(target_filter());
+        if stderr_enabled {
+            tracing_subscriber::registry()
+                .with(filter())
+                .with(file_layer)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(io::stderr)
+                        .with_ansi(false)
+                        .with_filter(target_filter()),
+                )
+                .init();
+        } else {
+            tracing_subscriber::registry()
+                .with(filter())
+                .with(file_layer)
+                .init();
+        }
+    } else {
+        if stderr_enabled {
+            tracing_subscriber::registry()
+                .with(filter())
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(io::stderr)
+                        .with_ansi(false)
+                        .with_filter(target_filter()),
+                )
+                .init();
+        }
+    }
 }
 
 fn main() -> ExitCode {

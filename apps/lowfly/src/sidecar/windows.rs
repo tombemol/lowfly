@@ -1,4 +1,5 @@
 use std::{
+    fs,
     io::{Read, Write},
     net::{IpAddr, SocketAddr, TcpStream},
     os::windows::{io::AsRawHandle, process::CommandExt},
@@ -16,7 +17,10 @@ use windows::Win32::{
     },
 };
 
-use crate::{config::AppConfig, models::ModelError};
+use crate::{
+    config::{AppConfig, default_config_dir},
+    models::ModelError,
+};
 
 use super::{
     SidecarKind, SidecarPlan, SidecarSettings, available_port, command_args, health_is_ready,
@@ -232,13 +236,40 @@ impl SidecarSupervisor {
             .model
             .parent()
             .ok_or_else(|| ModelError::Config("Sidecar model needs a parent directory".into()))?;
+        let log_root = default_config_dir()
+            .ok_or_else(|| {
+                ModelError::Config("Home directory unavailable for sidecar logs".into())
+            })?
+            .join("run");
+        fs::create_dir_all(&log_root).map_err(|error| {
+            ModelError::Unavailable(format!("Could not create sidecar log directory: {error}"))
+        })?;
+        let log_path = log_root.join(match plan.kind {
+            SidecarKind::Whisper => "whisper-sidecar.log",
+            SidecarKind::Llama => "llama-sidecar.log",
+        });
+        let truncate_log = fs::metadata(&log_path)
+            .map(|metadata| metadata.len() >= 1_048_576)
+            .unwrap_or(false);
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(!truncate_log)
+            .truncate(truncate_log)
+            .open(&log_path)
+            .map_err(|error| {
+                ModelError::Unavailable(format!("Could not open sidecar log: {error}"))
+            })?;
+        let stdout = log.try_clone().map_err(|error| {
+            ModelError::Unavailable(format!("Could not duplicate sidecar log: {error}"))
+        })?;
         let mut command = Command::new(&plan.executable);
         command
             .args(args)
             .current_dir(model_dir)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(log))
             .creation_flags(CREATE_NO_WINDOW);
         let mut child = command.spawn().map_err(|error| {
             ModelError::Unavailable(format!("Could not start local sidecar: {error}"))
@@ -1027,22 +1058,28 @@ fn main() {
             llama.model.file_name().unwrap(),
             "Qwen3VL-2B-Instruct-Q4_K_M.gguf"
         );
-        let args: Vec<String> = super::whisper_auto_args(
-            whisper,
-            8080,
-            Some("pt"),
-            "/v1/audio/transcriptions",
-        )
-            .into_iter()
-            .map(|item| item.to_string_lossy().into_owned())
-            .collect();
-        assert!(args.windows(2).any(|pair| pair == ["-m", "ggml-small-q5_1.bin"]));
-        assert!(args.windows(2).any(|pair| pair == ["--inference-path", "/v1/audio/transcriptions"]));
+        let args: Vec<String> =
+            super::whisper_auto_args(whisper, 8080, Some("pt"), "/v1/audio/transcriptions")
+                .into_iter()
+                .map(|item| item.to_string_lossy().into_owned())
+                .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-m", "ggml-small-q5_1.bin"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--inference-path", "/v1/audio/transcriptions"])
+        );
         let llama_args: Vec<String> = super::llama_auto_args(llama, 8081, None)
             .into_iter()
             .map(|item| item.to_string_lossy().into_owned())
             .collect();
-        assert!(llama_args.windows(2).any(|pair| pair == ["--mmproj", "mmproj-Qwen3VL-2B-Instruct-F16.gguf"]));
+        assert!(
+            llama_args
+                .windows(2)
+                .any(|pair| pair == ["--mmproj", "mmproj-Qwen3VL-2B-Instruct-F16.gguf"])
+        );
         assert!(llama_args.windows(2).any(|pair| pair == ["-ngl", "99"]));
     }
 }

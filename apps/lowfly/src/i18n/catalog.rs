@@ -1,4 +1,5 @@
 use super::{Locale, MsgKey};
+use crate::control::PauseReason;
 
 fn col(locale: Locale) -> usize {
     match locale {
@@ -10,6 +11,195 @@ fn col(locale: Locale) -> usize {
         Locale::PtBr => 5,
         Locale::Ru => 6,
     }
+}
+
+/// Localized labels for fault pauses. Kept separate from `MsgKey` because
+/// pause reasons are control protocol values rather than general UI copy.
+pub fn pause_reason_text(locale: Locale, reason: PauseReason) -> &'static str {
+    use PauseReason::*;
+    let rows: [&'static str; 7] = match reason {
+        UserEscape => [
+            "Escape key pause",
+            "按 Escape 键暂停",
+            "Escapeキーによる一時停止",
+            "Escape 키로 일시 중지",
+            "Pausa con Escape",
+            "Pausa por Escape",
+            "Пауза по Escape",
+        ],
+        PhysicalTakeover => [
+            "Paused for physical input",
+            "检测到物理输入后暂停",
+            "物理入力による一時停止",
+            "물리 입력으로 일시 중지",
+            "Pausa por entrada física",
+            "Pausa por entrada física",
+            "Пауза из-за физического ввода",
+        ],
+        VoiceCancel => [
+            "Voice pause requested",
+            "语音请求暂停",
+            "音声による一時停止",
+            "음성으로 일시 중지 요청",
+            "Pausa solicitada por voz",
+            "Pausa solicitada por voz",
+            "Пауза по голосовой команде",
+        ],
+        OperatorPaused => [
+            "Paused by operator",
+            "操作员已暂停",
+            "オペレーターによる一時停止",
+            "운영자가 일시 중지",
+            "Pausa del operador",
+            "Pausa do operador",
+            "Пауза оператором",
+        ],
+        StricterMode => [
+            "Paused by stricter safety mode",
+            "因更严格的安全模式暂停",
+            "より厳しい安全モードにより一時停止",
+            "더 엄격한 안전 모드로 일시 중지",
+            "Pausa por modo de seguridad más estricto",
+            "Pausa por modo de segurança mais rigoroso",
+            "Пауза из-за более строгого режима безопасности",
+        ],
+        ModelCancelled => [
+            "Model cancelled the action",
+            "模型取消了操作",
+            "モデルが操作をキャンセル",
+            "모델이 작업을 취소",
+            "El modelo canceló la acción",
+            "O modelo cancelou a ação",
+            "Модель отменила действие",
+        ],
+        MalformedToolLimit => [
+            "Too many invalid actions",
+            "无效操作次数过多",
+            "無効な操作が多すぎます",
+            "잘못된 작업이 너무 많음",
+            "Demasiadas acciones no válidas",
+            "Muitas ações inválidas",
+            "Слишком много недопустимых действий",
+        ],
+        TransportError => [
+            "Model connection failed",
+            "模型连接失败",
+            "モデルへの接続に失敗",
+            "모델 연결 실패",
+            "Falló la conexión con el modelo",
+            "Falha na conexão com o modelo",
+            "Ошибка соединения с моделью",
+        ],
+        DeadlineExceeded => [
+            "Action timed out",
+            "操作超时",
+            "操作がタイムアウト",
+            "작업 시간 초과",
+            "La acción agotó el tiempo",
+            "A ação excedeu o tempo",
+            "Время действия истекло",
+        ],
+        ProgressStalled => [
+            "Action stopped making progress",
+            "操作进度停滞",
+            "操作の進行が停止",
+            "작업 진행이 멈춤",
+            "La acción dejó de avanzar",
+            "A ação parou de avançar",
+            "Действие перестало продвигаться",
+        ],
+        VerifyExhausted => [
+            "Could not verify the result",
+            "无法验证结果",
+            "結果を確認できません",
+            "결과를 확인할 수 없음",
+            "No se pudo verificar el resultado",
+            "Não foi possível verificar o resultado",
+            "Не удалось проверить результат",
+        ],
+        SpendingLimit => [
+            "Spending limit reached",
+            "已达到支出上限",
+            "支出上限に到達",
+            "지출 한도 도달",
+            "Se alcanzó el límite de gasto",
+            "O limite de gastos foi atingido",
+            "Достигнут лимит расходов",
+        ],
+        MonitorFailed => [
+            "Screen monitor failed",
+            "屏幕监控失败",
+            "画面モニターに失敗",
+            "화면 모니터 오류",
+            "Falló el monitor de pantalla",
+            "Falha no monitor da tela",
+            "Сбой монитора экрана",
+        ],
+        AudioError => [
+            "Audio service failed",
+            "音频服务失败",
+            "オーディオサービスに失敗",
+            "오디오 서비스 오류",
+            "Falló el servicio de audio",
+            "Falha no serviço de áudio",
+            "Сбой аудиослужбы",
+        ],
+        DesktopError => [
+            "Desktop control failed",
+            "桌面控制失败",
+            "デスクトップ制御に失敗",
+            "데스크톱 제어 오류",
+            "Falló el control del escritorio",
+            "Falha no controle da área de trabalho",
+            "Сбой управления рабочим столом",
+        ],
+        ElevatedTarget => [
+            "Elevated target blocked",
+            "高权限目标已阻止",
+            "昇格対象をブロック",
+            "권한 상승 대상 차단",
+            "Se bloqueó un destino con privilegios",
+            "Um destino elevado foi bloqueado",
+            "Заблокирована цель с повышенными правами",
+        ],
+        ReviewTimeout => [
+            "Review timed out",
+            "审核超时",
+            "レビューがタイムアウト",
+            "검토 시간 초과",
+            "La revisión agotó el tiempo",
+            "A revisão excedeu o tempo",
+            "Время проверки истекло",
+        ],
+        ReviewCancelled => [
+            "Review was cancelled",
+            "审核已取消",
+            "レビューがキャンセル",
+            "검토가 취소됨",
+            "La revisión fue cancelada",
+            "A revisão foi cancelada",
+            "Проверка отменена",
+        ],
+        ReviewDrift => [
+            "Screen changed during review",
+            "审核期间屏幕发生变化",
+            "レビュー中に画面が変化",
+            "검토 중 화면이 변경됨",
+            "La pantalla cambió durante la revisión",
+            "A tela mudou durante a revisão",
+            "Экран изменился во время проверки",
+        ],
+        OtherError => [
+            "Control error",
+            "控制错误",
+            "制御エラー",
+            "제어 오류",
+            "Error de control",
+            "Erro de controle",
+            "Ошибка управления",
+        ],
+    };
+    rows[col(locale)]
 }
 
 pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
