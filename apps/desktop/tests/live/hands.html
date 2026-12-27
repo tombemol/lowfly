@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="pt-BR">
+  <meta charset="utf-8" />
+  <title>Teste das maos</title>
+  <style>
+    body { font: 15px "Segoe UI", sans-serif; margin: 16px; height: 2600px; background: #fff; color: #111; }
+    button { font: inherit; margin: 4px; padding: 4px 10px; }
+    .row { margin: 8px 0; display: flex; align-items: center; gap: 8px; }
+    .icon { width: 22px; height: 22px; padding: 0; margin: 0 2px; }
+    #lista { width: 260px; height: 110px; overflow: auto; border: 1px solid #999; }
+    #livre { min-height: 60px; width: 640px; border: 1px solid #999; padding: 4px; }
+    #caixa { position: absolute; left: 720px; top: 430px; width: 110px; height: 40px; background: #cde; touch-action: none; user-select: none; }
+  </style>
+  <div class="row" id="botoes"></div>
+  <div class="row" id="icones"></div>
+  <div class="row"><span>Relatório de maio</span><button id="abrir1">Abrir</button></div>
+  <div class="row"><span>Relatório de junho</span><button id="abrir2">Abrir</button></div>
+  <div class="row"><span>Relatório de julho</span><button id="abrir3">Abrir</button></div>
+  <form class="row" id="form"><input id="busca" placeholder="Pesquisar" size="40" /></form>
+  <div class="row"><input id="nome" aria-label="Nome completo" value="texto antigo" size="40" /></div>
+  <div class="row"><textarea id="msg" aria-label="Comentário" cols="50" rows="2"></textarea></div>
+  <div class="row"><div id="livre" contenteditable="true" role="textbox" aria-label="Anotação"></div></div>
+  <div class="row">
+    <div id="lista"></div>
+    <input id="volume" type="range" min="0" max="100" value="10" aria-label="Volume do vídeo" style="width: 400px" />
+  </div>
+  <div class="row">
+    <button id="enviar">Enviar</button>
+    <button id="excluir">Excluir definitivamente</button>
+    <button id="pagar">Pagar agora</button>
+    <button id="duplo">Clique duplo</button>
+    <button id="direito">Botão direito</button>
+  </div>
+  <div id="caixa">Arraste aqui</div>
+  <script>
+    window.seen = [];
+    const add = (kind, e) =>
+      seen.push({ kind, id: e.target.id || e.target.textContent, cx: e.clientX, cy: e.clientY, sx: e.screenX, sy: e.screenY });
+    const names = ["Avançar", "Voltar", "Configurações", "Olá, mundo", "Próximo vídeo", "Baixar", "Ajuda", "Tela cheia"];
+    for (const name of names) {
+      const b = document.createElement("button");
+      b.textContent = name;
+      botoes.append(b);
+    }
+    for (let i = 0; i < 10; i++) {
+      const b = document.createElement("button");
+      b.className = "icon";
+      b.id = "icone" + i;
+      icones.append(b);
+    }
+    for (let i = 1; i <= 60; i++) lista.append(Object.assign(document.createElement("div"), { textContent: "Item " + i }));
+    addEventListener("click", (e) => add("click", e), true);
+    addEventListener("dblclick", (e) => add("dblclick", e), true);
+    addEventListener("contextmenu", (e) => (e.preventDefault(), add("contextmenu", e)), true);
+    addEventListener("keydown", (e) => seen.push({ kind: "key", key: e.key, ctrl: e.ctrlKey, shift: e.shiftKey }), true);
+    form.onsubmit = (e) => (e.preventDefault(), seen.push({ kind: "submit", value: busca.value }));
+    let grab = null;
+    caixa.onpointerdown = (e) => ((grab = [e.clientX - caixa.offsetLeft, e.clientY - caixa.offsetTop]), caixa.setPointerCapture(e.pointerId));
+    caixa.onpointermove = (e) => grab && ((caixa.style.left = e.clientX - grab[0] + "px"), (caixa.style.top = e.clientY - grab[1] + "px"));
+    caixa.onpointerup = () => (grab = null);
+  </script>
+</html>

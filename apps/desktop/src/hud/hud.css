@@ -1,0 +1,720 @@
+/* HUD pill. Only transform and opacity are animated. Tokens come from shared/theme.css. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+}
+
+body {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  font-family: var(--lf-font-text);
+  font-size: var(--lf-size-m);
+  line-height: 1.3;
+  color: var(--lf-text);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  cursor: default;
+}
+
+/* Plain-browser test backgrounds (never set inside Tauri) */
+body[data-test-bg="light"] {
+  background: #f4f5f7 repeating-linear-gradient(0deg, transparent 0 39px, #dfe2e7 39px 40px);
+}
+body[data-test-bg="dark"] {
+  background: #000 repeating-linear-gradient(0deg, transparent 0 39px, #14161a 39px 40px);
+}
+
+#root {
+  display: flex;
+  justify-content: center;
+  flex: none;
+}
+
+/* The measured box: content plus the room the shadow needs. */
+.hud-stage {
+  flex: none;
+  padding: 8px 22px 26px;
+}
+
+.hud {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  border: 0;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+}
+button:focus-visible,
+input:focus-visible {
+  outline: none;
+  box-shadow: var(--lf-focus-ring);
+}
+
+kbd {
+  font-family: var(--lf-font-text);
+  font-size: var(--lf-size-xs);
+  font-weight: 600;
+  line-height: 1;
+  padding: 3px 5px;
+  border-radius: 4px;
+  color: var(--lf-text-dim);
+  background: var(--lf-ink-3);
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.5), inset 0 0 0 1px var(--lf-line);
+}
+
+/* ------------------------------------------------------------ pill */
+
+.pill {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 44px;
+  border-radius: var(--lf-radius-pill);
+  background: var(--lf-surface-float);
+  box-shadow:
+    inset 0 0 0 1px var(--lf-line-strong),
+    0 0 0 1px var(--lf-line-outer),
+    var(--lf-shadow-2);
+  animation: pill-in var(--lf-dur-slow) var(--lf-ease-spring) both;
+}
+
+@keyframes pill-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.94);
+  }
+}
+
+.pill-off {
+  height: 36px;
+  padding: 0 2px 0 0;
+}
+
+.pill-start {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 6px 0 4px;
+  border-radius: var(--lf-radius-pill);
+  color: var(--lf-text-dim);
+  transition: opacity var(--lf-dur-fast) linear;
+}
+.pill-start:hover {
+  color: var(--lf-text);
+}
+.pill-start:hover .glyph {
+  background: var(--lf-signal);
+  color: var(--lf-signal-ink);
+}
+.pill-start:active .glyph {
+  transform: scale(0.92);
+}
+.pill-name {
+  font-family: var(--lf-font-display);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.keys {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.pill-live {
+  width: 404px;
+  padding: 0 6px;
+  gap: 8px;
+}
+
+.glyph {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: var(--lf-text);
+  background: var(--lf-ink-3);
+  transition: transform var(--lf-dur-fast) var(--lf-ease-out);
+}
+.pill-off .glyph {
+  width: 28px;
+  height: 28px;
+}
+
+/* status: meter + words */
+.status {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  animation: status-in var(--lf-dur-base) var(--lf-ease-out) both;
+}
+@keyframes status-in {
+  from {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+}
+.status-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.status-label {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.status-sub {
+  font-size: var(--lf-size-xs);
+  color: var(--lf-text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pill-buttons {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.icon-button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--lf-hit);
+  height: var(--lf-hit);
+  border-radius: 50%;
+  color: var(--lf-text-dim);
+  transition: transform var(--lf-dur-fast) var(--lf-ease-out);
+}
+.icon-button:hover {
+  color: var(--lf-text);
+  background: var(--lf-ink-3);
+}
+.icon-button:active {
+  transform: scale(0.9);
+  background: var(--lf-ink-4);
+}
+.icon-button[aria-pressed="true"] {
+  color: var(--lf-text);
+  background: var(--lf-ink-4);
+}
+.icon-button.is-warn {
+  color: var(--lf-warn);
+}
+.icon-button.is-stop {
+  color: var(--lf-text);
+  background: var(--lf-ink-3);
+}
+.icon-button.is-stop:hover {
+  color: #fff;
+  background: var(--lf-danger);
+}
+
+/* ------------------------------------------------------------ state shapes */
+
+.viz {
+  flex: none;
+  width: 62px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+}
+
+/* listening: thin trace scrolling by */
+.meter {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.meter i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  transform: scaleY(0.1);
+  will-change: transform;
+}
+.meter-trace i {
+  width: 2px;
+  background: var(--lf-text);
+}
+.viz-muted .meter-trace i {
+  background: var(--lf-text-faint);
+}
+/* speaking: thick signal bars swelling from the centre */
+.meter-voice {
+  justify-content: center;
+  gap: 3px;
+}
+.meter-voice i {
+  width: 5px;
+  border-radius: 3px;
+  background: var(--lf-signal);
+}
+
+/* connecting: a segment running back and forth on a track */
+.viz-sweep {
+  position: relative;
+}
+.viz-sweep::before {
+  content: "";
+  position: absolute;
+  inset: 11px 0;
+  border-radius: 1px;
+  background: var(--lf-line-strong);
+}
+.viz-sweep i {
+  position: absolute;
+  left: 0;
+  top: 10px;
+  width: 16px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--lf-text);
+  animation: sweep 620ms var(--lf-ease-out) infinite alternate;
+}
+@keyframes sweep {
+  to {
+    transform: translateX(46px);
+  }
+}
+
+/* thinking: three blocks stepping up in turn */
+.viz-steps {
+  justify-content: center;
+  gap: 6px;
+}
+.viz-steps i {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--lf-text);
+  opacity: 0.3;
+  animation: step 780ms var(--lf-ease-out) infinite;
+}
+.viz-steps i:nth-child(2) {
+  animation-delay: 130ms;
+}
+.viz-steps i:nth-child(3) {
+  animation-delay: 260ms;
+}
+@keyframes step {
+  0%,
+  60%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+  25% {
+    opacity: 1;
+    transform: translateY(-5px);
+  }
+}
+
+/* acting: signal glyph, signal outline and a runway running under the words */
+.hud[data-phase="acting"] .glyph {
+  background: var(--lf-signal);
+  color: var(--lf-signal-ink);
+}
+.hud[data-phase="acting"] .pill {
+  box-shadow:
+    inset 0 0 0 1.5px var(--lf-signal),
+    0 0 0 1px var(--lf-line-outer),
+    var(--lf-shadow-2);
+}
+.runway {
+  position: absolute;
+  left: 48px;
+  right: 150px;
+  bottom: 6px;
+  height: 2px;
+  overflow: hidden;
+  border-radius: 1px;
+}
+.runway::before {
+  content: "";
+  position: absolute;
+  inset: 0 -24px 0 0;
+  background: repeating-linear-gradient(90deg, var(--lf-signal) 0 12px, transparent 12px 24px);
+  animation: runway 420ms linear infinite;
+}
+@keyframes runway {
+  from {
+    transform: translateX(-24px);
+  }
+}
+.hud[data-phase="acting"] .status {
+  padding-bottom: 5px;
+}
+
+/* yielding: hollow dashed outline, everything at rest */
+.hud[data-phase="yielding"] .pill {
+  background: rgba(13, 16, 20, 0.86);
+  box-shadow: 0 0 0 1px var(--lf-line-outer), var(--lf-shadow-2);
+}
+.hud[data-phase="yielding"] .pill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 1.5px dashed var(--lf-text-dim);
+  pointer-events: none;
+}
+.hud[data-phase="yielding"] .glyph {
+  background: none;
+  box-shadow: inset 0 0 0 1.5px var(--lf-text-dim);
+  color: var(--lf-text-dim);
+  animation: rest 1600ms ease-in-out infinite alternate;
+}
+@keyframes rest {
+  to {
+    opacity: 0.45;
+  }
+}
+
+/* confirming */
+.hud[data-phase="confirming"] .glyph {
+  background: var(--lf-signal-soft);
+  color: var(--lf-signal);
+  box-shadow: inset 0 0 0 1.5px var(--lf-signal);
+}
+
+/* error */
+.hud[data-phase="error"] .pill {
+  box-shadow:
+    inset 0 0 0 1.5px var(--lf-danger),
+    0 0 0 1px var(--lf-line-outer),
+    var(--lf-shadow-2);
+  animation: shake 240ms var(--lf-ease-out) both;
+}
+.hud[data-phase="error"] .glyph {
+  background: var(--lf-danger);
+  color: #fff;
+  border-radius: 10px;
+}
+@keyframes shake {
+  25% {
+    transform: translateX(-5px);
+  }
+  60% {
+    transform: translateX(4px);
+  }
+  85% {
+    transform: translateX(-2px);
+  }
+}
+
+/* ------------------------------------------------------------ typing */
+
+.type-box {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 32px;
+  padding-left: 12px;
+  border-radius: var(--lf-radius-pill);
+  background: var(--lf-ink-2);
+  box-shadow: inset 0 0 0 1px var(--lf-signal-line);
+  animation: status-in var(--lf-dur-base) var(--lf-ease-out) both;
+}
+.type-box input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--lf-text);
+  caret-color: var(--lf-signal);
+  user-select: text;
+}
+.type-box input:focus-visible {
+  box-shadow: none;
+}
+.type-box input::placeholder {
+  color: var(--lf-text-faint);
+}
+
+/* ------------------------------------------------------------ under the pill */
+
+.meta,
+.captions,
+.card {
+  background: var(--lf-surface-float);
+  box-shadow:
+    inset 0 0 0 1px var(--lf-line),
+    0 0 0 1px var(--lf-line-outer),
+    var(--lf-shadow-2);
+  animation: drop-in var(--lf-dur-base) var(--lf-ease-out) both;
+}
+.is-leaving {
+  animation: drop-out var(--lf-dur-fast) var(--lf-ease-in) both;
+}
+.captions.is-leaving {
+  animation-duration: var(--lf-dur-slow);
+}
+@keyframes drop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+@keyframes drop-out {
+  to {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+.meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 24px;
+  padding: 0 11px 0 9px;
+  border-radius: var(--lf-radius-pill);
+  font-size: var(--lf-size-s);
+  color: var(--lf-text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.meta-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 1px;
+  background: var(--lf-signal);
+  transform: rotate(45deg);
+}
+
+.captions {
+  width: 404px;
+  padding: 7px 12px;
+  border-radius: var(--lf-radius-l);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.caption-line {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.caption-who {
+  flex: none;
+  width: 42px;
+  font-size: var(--lf-size-xs);
+  font-weight: 600;
+  color: var(--lf-text-faint);
+}
+.is-model .caption-who {
+  color: var(--lf-signal);
+}
+/* Too long: the box clips on the left, so the newest words stay in view. */
+.caption-clip {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  justify-content: flex-end;
+  overflow: hidden;
+}
+.caption-clip[data-long="true"] {
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 22px);
+  mask-image: linear-gradient(90deg, transparent, #000 22px);
+}
+/* Short text: the auto margin keeps it on the left. Long text: flex-end wins. */
+.caption-text {
+  flex: none;
+  margin-right: auto;
+  white-space: nowrap;
+  color: var(--lf-text-dim);
+}
+.is-model .caption-text {
+  color: var(--lf-text);
+}
+
+.card {
+  width: 404px;
+  padding: 12px;
+  border-radius: var(--lf-radius-l);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.confirm-card {
+  box-shadow:
+    inset 0 0 0 1.5px var(--lf-signal),
+    0 0 0 1px var(--lf-line-outer),
+    var(--lf-shadow-2);
+}
+.card-head {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+.card-glyph {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  color: var(--lf-signal);
+  background: var(--lf-signal-soft);
+}
+.card-glyph.is-danger {
+  border-radius: 10px;
+  color: var(--lf-danger);
+  background: var(--lf-danger-soft);
+}
+.card-copy {
+  min-width: 0;
+  flex: 1;
+  user-select: text;
+}
+.card-copy h2 {
+  margin: 0;
+  font-family: var(--lf-font-display);
+  font-size: var(--lf-size-l);
+  font-weight: 600;
+  line-height: 1.25;
+}
+.card-copy p {
+  margin: 2px 0 0;
+  color: var(--lf-text-dim);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.card-copy .card-message {
+  margin: 0;
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  color: var(--lf-text);
+  -webkit-line-clamp: unset;
+}
+.card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.card-hint {
+  margin-right: auto;
+  font-size: var(--lf-size-s);
+  color: var(--lf-text-faint);
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--lf-hit);
+  padding: 0 14px;
+  border-radius: var(--lf-radius-pill);
+  font-weight: 600;
+  color: var(--lf-text);
+  background: var(--lf-ink-3);
+  box-shadow: inset 0 0 0 1px var(--lf-line);
+  transition: transform var(--lf-dur-fast) var(--lf-ease-out);
+}
+.button:hover {
+  background: var(--lf-ink-4);
+}
+.button:active {
+  transform: scale(0.96);
+}
+.button.is-primary {
+  color: var(--lf-signal-ink);
+  background: var(--lf-signal);
+  box-shadow: none;
+}
+.button.is-primary:hover {
+  background: var(--lf-signal-hover);
+}
+.button kbd {
+  background: var(--lf-ink-1);
+}
+
+.countdown {
+  position: relative;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.countdown svg {
+  position: absolute;
+  inset: 0;
+  transform: rotate(-90deg);
+}
+.countdown circle {
+  fill: none;
+  stroke-width: 3;
+}
+.countdown-track {
+  stroke: var(--lf-ink-4);
+}
+.countdown-arc {
+  stroke: var(--lf-signal);
+  stroke-linecap: round;
+  animation: drain linear both;
+}
+@keyframes drain {
+  from {
+    stroke-dashoffset: var(--from);
+  }
+  to {
+    stroke-dashoffset: var(--to);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .viz-sweep i,
+  .viz-steps i,
+  .runway::before,
+  .hud[data-phase="yielding"] .glyph,
+  .hud[data-phase="error"] .pill,
+  .pill,
+  .status,
+  .type-box {
+    animation: none;
+  }
+  .viz-steps i:nth-child(2) {
+    opacity: 1;
+  }
+}

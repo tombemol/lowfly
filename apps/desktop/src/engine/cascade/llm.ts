@@ -1,0 +1,714 @@
+// One streaming request per model step, for three wire formats:
+// OpenAI chat completions, Anthropic Messages and Gemini generateContent.
+import type { HttpRequest, Net, ProviderId, ToolCall, ToolResult, ToolSpec } from "../../shared/types.ts";
+import { CATALOG } from "../../providers/catalog.ts";
+import { explainHttp, explainThrown, type Explained } from "../../providers/errors.ts";
+
+export type Wire = "openai" | "anthropic" | "gemini";
+
+export function wireOf(provider: ProviderId): Wire {
+  return provider === "anthropic" ? "anthropic" : provider === "gemini" ? "gemini" : "openai";
+}
+
+export type Msg =
+  | { role: "user"; text: string; image: string | null; stale?: boolean }
+  /** raw: the provider's own content blocks/parts, sent back untouched (thinking signatures). */
+  | { role: "assistant"; text: string; calls: ToolCall[]; raw?: unknown[]; edited?: boolean }
+  | { role: "tools"; results: ToolResult[]; image: string | null; stale?: boolean };
+
+export const OLD_SCREEN = "[tela antiga]";
+const SCREEN_NOW = "Tela agora:";
+
+/**
+ * Keeps the newest images and a bounded history, never splitting a tool call from its result.
+ * Every edit of old messages throws away the provider's prompt cache from that point on, so edits
+ * come in batches: nothing changes until the limits are passed by `slack`, then it trims well below.
+ * Assistant messages written before an edit are marked `edited` (Anthropic thinking blocks are
+ * bound to the exact history that produced them).
+ */
+export function trimHistory(history: Msg[], maxMessages = 30, maxImages = 2, slack = 2): void {
+  let changed = false;
+  const total = history.reduce((n, m) => n + (m.role !== "assistant" && m.image ? 1 : 0), 0);
+  let images = 0;
+  for (let i = history.length - 1; i >= 0 && total > maxImages + slack; i--) {
+    const m = history[i];
+    if (!m || m.role === "assistant" || !m.image) continue;
+    images++;
+    if (images > maxImages) {
+      m.image = null;
+      m.stale = true;
+      changed = true;
+    }
+  }
+  const unit = (i: number) => (history[i]?.role === "assistant" && history[i + 1]?.role === "tools" ? 2 : 1);
+  const target = history.length > maxMessages ? maxMessages - Math.min(10, maxMessages >> 1) : maxMessages;
+  const before = history.length;
+  try {
+    trimLength(history, target, unit);
+  } finally {
+    if (history.length !== before) changed = true;
+    if (changed) for (const m of history) if (m.role === "assistant") m.edited = true;
+  }
+}
+
+function trimLength(history: Msg[], maxMessages: number, unit: (i: number) => number): void {
+  while (history.length > maxMessages) {
+    let lastUser = -1;
+    for (let i = history.length - 1; i >= 0; i--) {
+      if (history[i]?.role === "user") {
+        lastUser = i;
+        break;
+      }
+    }
+    if (lastUser > 0) {
+      // Older turns go first, whole, so the history always starts with a user message.
+      do history.splice(0, unit(0));
+      while (history.length > 0 && history[0]?.role !== "user");
+    } else if (lastUser === 0 && history.length > 3) {
+      // One long turn: forget its oldest step (call + result together).
+      history.splice(1, unit(1));
+    } else {
+      break;
+    }
+  }
+}
+
+export interface LlmResult {
+  text: string;
+  calls: ToolCall[];
+  raw?: unknown[];
+  tokens: { input: number; cached: number; output: number };
+  /** Why the model stopped, when it was not a normal end. */
+  stop?: Stop;
+}
+
+export type Stop = "length" | "refusal" | "filter" | "malformed";
+
+export class LlmError extends Error {
+  explained: Explained;
+  constructor(explained: Explained) {
+    super(explained.message);
+    this.explained = explained;
+  }
+}
+
+export class Cancelled extends Error {
+  constructor() {
+    super("cancelled");
+  }
+}
+
+export interface LlmOptions {
+  provider: ProviderId;
+  model: string;
+  /** Base URL, already resolved. */
+  endpoint: string;
+  systemPrompt: string;
+  tools: ToolSpec[];
+  net: Net;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface Llm {
+  run(history: Msg[], onText: (delta: string) => void): { done: Promise<LlmResult>; cancel(): void };
+  /** True once the model said it cannot read images. */
+  readonly textOnly: boolean;
+}
+
+const TEXT_ONLY_NOTE =
+  "\n\nEste modelo não recebe imagens. Você NÃO vê a tela: antes de agir, leia a tela com a ferramenta que lista os itens visíveis e use os nomes e as coordenadas dessa lista.";
+
+// ---------------------------------------------------------------- SSE
+
+/** Feeds raw stream text, calls back once per complete `data:` payload. Chunks may split anywhere. */
+export function createSse(onData: (data: string) => void): (text: string) => void {
+  let buffer = "";
+  return (text: string) => {
+    buffer += text;
+    for (;;) {
+      const match = /\r?\n\r?\n/.exec(buffer);
+      if (!match) break;
+      const block = buffer.slice(0, match.index);
+      buffer = buffer.slice(match.index + match[0].length);
+      const data = block
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).replace(/^ /, ""))
+        .join("\n");
+      if (data && data !== "[DONE]") onData(data);
+    }
+  };
+}
+
+function parseArgs(json: string): Record<string, unknown> {
+  if (!json.trim()) return {};
+  try {
+    const value: unknown = JSON.parse(json);
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+interface Parser {
+  feed(data: string): void;
+  finish(): LlmResult;
+  /** Error reported inside a 200 stream. */
+  error: string | null;
+}
+
+/** True when the text is a complete JSON object (a tool call cut by the token limit is not). */
+function completeArgs(json: string): boolean {
+  if (!json.trim()) return true;
+  try {
+    const value: unknown = JSON.parse(json);
+    return !!value && typeof value === "object" && !Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+function stopError(provider: ProviderId, stop: Stop): Explained {
+  const name = CATALOG[provider].name;
+  if (stop === "length") return { kind: "other", message: `${name} cortou a resposta no meio. Tente de novo com um pedido mais curto.`, fix: "retry", retryable: true };
+  if (stop === "malformed") return { kind: "server", message: `${name} montou um comando com defeito. Tente de novo.`, fix: "retry", retryable: true };
+  return { kind: "other", message: `${name} não quis responder a esse pedido. Tente pedir de outro jeito.`, fix: null, retryable: false };
+}
+
+type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+// ---------------------------------------------------------------- OpenAI chat completions
+
+function openaiParser(onText: (delta: string) => void): Parser {
+  let text = "";
+  const calls: { id: string; name: string; args: string }[] = [];
+  const tokens = { input: 0, cached: 0, output: 0 };
+  let finish = "";
+  /** OpenRouter reasoning items, merged by index. They go back untouched with the tool results. */
+  const reasoning: Json[] = [];
+  const parser: Parser = {
+    error: null,
+    feed(data) {
+      const json = JSON.parse(data) as Json;
+      if (json.error) {
+        parser.error = typeof json.error === "string" ? json.error : (json.error.message ?? "erro");
+        return;
+      }
+      const choice = json.choices?.[0];
+      if (typeof choice?.finish_reason === "string") finish = choice.finish_reason;
+      // Some gateways report a mid-stream failure on the choice itself.
+      if (choice?.error) parser.error = choice.error.message ?? "erro";
+      if (json.usage) {
+        tokens.input = json.usage.prompt_tokens ?? tokens.input;
+        tokens.output = json.usage.completion_tokens ?? tokens.output;
+        tokens.cached = json.usage.prompt_tokens_details?.cached_tokens ?? tokens.cached;
+      }
+      const delta = json.choices?.[0]?.delta;
+      if (!delta) return;
+      if (typeof delta.content === "string" && delta.content) {
+        text += delta.content;
+        onText(delta.content);
+      }
+      // A refusal comes in its own field; it is what the model has to say.
+      if (typeof delta.refusal === "string" && delta.refusal) {
+        text += delta.refusal;
+        onText(delta.refusal);
+      }
+      for (const item of (Array.isArray(delta.reasoning_details) ? delta.reasoning_details : []) as Json[]) {
+        const at = typeof item.index === "number" ? item.index : reasoning.length;
+        const slot = reasoning[at];
+        if (!slot || slot.type !== item.type) {
+          reasoning[at] = { ...item };
+          continue;
+        }
+        for (const [key, value] of Object.entries(item)) {
+          if ((key === "text" || key === "summary" || key === "data") && typeof value === "string" && typeof slot[key] === "string") slot[key] += value;
+          else if (value !== null && value !== undefined) slot[key] = value;
+        }
+      }
+      for (const tc of (delta.tool_calls ?? []) as Json[]) {
+        let slot = typeof tc.index === "number" ? calls[tc.index] : undefined;
+        if (!slot && typeof tc.index !== "number" && !tc.id) slot = calls[calls.length - 1];
+        if (!slot) {
+          slot = { id: "", name: "", args: "" };
+          if (typeof tc.index === "number") calls[tc.index] = slot;
+          else calls.push(slot);
+        }
+        if (tc.id) slot.id = tc.id;
+        if (tc.function?.name) slot.name = tc.function.name;
+        const args = tc.function?.arguments;
+        if (typeof args === "string") slot.args += args;
+        else if (args && typeof args === "object") slot.args = JSON.stringify(args);
+      }
+    },
+    finish() {
+      const cut = finish === "length";
+      const details = reasoning.filter(Boolean);
+      const result: LlmResult = {
+        text,
+        calls: calls
+          // A call cut by the token limit has half its arguments: never run it.
+          .filter((c) => c && c.name && (!cut || completeArgs(c.args)))
+          .map((c, i) => ({ id: c.id || `call_${Date.now().toString(36)}_${i}`, name: c.name, args: parseArgs(c.args) })),
+        tokens,
+      };
+      if (details.length > 0) result.raw = [{ reasoning_details: details }];
+      if (cut) result.stop = "length";
+      else if (finish === "content_filter") result.stop = "filter";
+      return result;
+    },
+  };
+  return parser;
+}
+
+function openaiMessages(system: string, history: Msg[], images: boolean): Json[] {
+  const out: Json[] = [{ role: "system", content: system }];
+  const withImage = (text: string, image: string) => [
+    { type: "text", text },
+    { type: "image_url", image_url: { url: `data:image/jpeg;base64,${image}` } },
+  ];
+  for (const m of history) {
+    if (m.role === "user") {
+      if (m.image && images) out.push({ role: "user", content: withImage(m.text, m.image) });
+      else out.push({ role: "user", content: m.stale && images ? `${m.text}\n${OLD_SCREEN}` : m.text });
+    } else if (m.role === "assistant") {
+      const msg: Json = { role: "assistant", content: m.text || null };
+      if (m.calls.length > 0) {
+        msg.tool_calls = m.calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: JSON.stringify(c.args) } }));
+      }
+      const details = (m.raw?.[0] as Json | undefined)?.reasoning_details;
+      if (Array.isArray(details) && details.length > 0) msg.reasoning_details = details;
+      out.push(msg);
+    } else {
+      for (const r of m.results) out.push({ role: "tool", tool_call_id: r.id, content: JSON.stringify(r.output) });
+      if (m.image && images) out.push({ role: "user", content: withImage(SCREEN_NOW, m.image) });
+      else if (m.stale && images) out.push({ role: "user", content: OLD_SCREEN });
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- Anthropic Messages
+
+function anthropicParser(onText: (delta: string) => void): Parser {
+  const blocks: Json[] = [];
+  const partial: string[] = [];
+  const tokens = { input: 0, cached: 0, output: 0 };
+  let stopReason = "";
+  const parser: Parser = {
+    error: null,
+    feed(data) {
+      const ev = JSON.parse(data) as Json;
+      if (ev.type === "error") {
+        parser.error = ev.error?.message ?? "erro";
+      } else if (ev.type === "message_start") {
+        const u = ev.message?.usage ?? {};
+        tokens.cached = u.cache_read_input_tokens ?? 0;
+        tokens.input = (u.input_tokens ?? 0) + tokens.cached + (u.cache_creation_input_tokens ?? 0);
+        tokens.output = u.output_tokens ?? 0;
+      } else if (ev.type === "content_block_start") {
+        blocks[ev.index] = { ...ev.content_block };
+        partial[ev.index] = "";
+      } else if (ev.type === "content_block_delta") {
+        const block = blocks[ev.index];
+        const d = ev.delta ?? {};
+        if (!block) return;
+        if (d.type === "text_delta") {
+          block.text = (block.text ?? "") + d.text;
+          onText(d.text);
+        } else if (d.type === "input_json_delta") {
+          partial[ev.index] = (partial[ev.index] ?? "") + (d.partial_json ?? "");
+        } else if (d.type === "thinking_delta") {
+          block.thinking = (block.thinking ?? "") + d.thinking;
+        } else if (d.type === "signature_delta") {
+          block.signature = (block.signature ?? "") + d.signature;
+        }
+      } else if (ev.type === "content_block_stop") {
+        const block = blocks[ev.index];
+        if (block?.type === "tool_use") block.input = parseArgs(partial[ev.index] ?? "");
+      } else if (ev.type === "message_delta") {
+        if (ev.usage?.output_tokens !== undefined) tokens.output = ev.usage.output_tokens;
+        if (typeof ev.delta?.stop_reason === "string") stopReason = ev.delta.stop_reason;
+      }
+    },
+    finish() {
+      // Tool calls only count when the model stopped to use them: a cut or refused answer may carry half a call.
+      const runTools = !["max_tokens", "refusal", "schema_enforcement_failed", "model_context_window_exceeded"].includes(stopReason);
+      const raw = blocks.filter((b, i) => b && (b.type !== "tool_use" || (runTools && completeArgs(partial[i] ?? ""))));
+      for (const b of raw) if (b.type === "tool_use" && (!b.input || typeof b.input !== "object")) b.input = {};
+      const result: LlmResult = {
+        text: raw.filter((b) => b.type === "text").map((b) => b.text ?? "").join(""),
+        calls: raw.filter((b) => b.type === "tool_use").map((b) => ({ id: b.id, name: b.name, args: b.input })),
+        raw: raw.filter((b) => b.type !== "text" || b.text),
+        tokens,
+      };
+      if (stopReason === "refusal") result.stop = "refusal";
+      else if (stopReason === "max_tokens" || stopReason === "model_context_window_exceeded") result.stop = "length";
+      else if (stopReason === "schema_enforcement_failed") result.stop = "malformed";
+      return result;
+    },
+  };
+  return parser;
+}
+
+function anthropicMessages(history: Msg[], images: boolean): Json[] {
+  const out: Json[] = [];
+  const picture = (image: string) => ({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: image } });
+  for (const m of history) {
+    if (m.role === "user") {
+      const content: Json[] = [{ type: "text", text: m.stale && images ? `${m.text}\n${OLD_SCREEN}` : m.text }];
+      if (m.image && images) content.push(picture(m.image));
+      out.push({ role: "user", content });
+    } else if (m.role === "assistant") {
+      // Blocks from another wire (a provider switch) are useless here: rebuild from text and calls.
+      const own = Array.isArray(m.raw) && (m.raw as Json[]).every((b) => typeof b?.type === "string") ? (m.raw as Json[]) : null;
+      let content: Json[] = own ?? [
+        ...(m.text ? [{ type: "text", text: m.text }] : []),
+        ...m.calls.map((c) => ({ type: "tool_use", id: c.id, name: c.name, input: c.args })),
+      ];
+      // A thinking block is signed together with everything before it. Once older messages
+      // changed, the API refuses it, so it goes; thinking made after the change stays.
+      if (m.edited) content = content.filter((b) => b.type !== "thinking" && b.type !== "redacted_thinking");
+      if (content.length > 0) out.push({ role: "assistant", content });
+    } else {
+      const content: Json[] = m.results.map((r) => ({ type: "tool_result", tool_use_id: r.id, content: JSON.stringify(r.output) }));
+      if (m.image && images) content.push({ type: "text", text: SCREEN_NOW }, picture(m.image));
+      else if (m.stale && images) content.push({ type: "text", text: OLD_SCREEN });
+      out.push({ role: "user", content });
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- Gemini generateContent
+
+function geminiParser(onText: (delta: string) => void): Parser {
+  const parts: Json[] = [];
+  let text = "";
+  const calls: ToolCall[] = [];
+  const tokens = { input: 0, cached: 0, output: 0 };
+  let finish = "";
+  const parser: Parser = {
+    error: null,
+    feed(data) {
+      const parsed = JSON.parse(data) as Json;
+      const json = (Array.isArray(parsed) ? parsed[0] : parsed) as Json;
+      if (json.error) {
+        parser.error = json.error.message ?? "erro";
+        return;
+      }
+      if (typeof json.promptFeedback?.blockReason === "string") finish = "BLOCKED";
+      if (typeof json.candidates?.[0]?.finishReason === "string") finish = json.candidates[0].finishReason;
+      const u = json.usageMetadata;
+      if (u) {
+        tokens.input = u.promptTokenCount ?? tokens.input;
+        tokens.cached = u.cachedContentTokenCount ?? tokens.cached;
+        tokens.output = (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0);
+      }
+      for (const part of (json.candidates?.[0]?.content?.parts ?? []) as Json[]) {
+        if (part.functionCall) {
+          const fc = part.functionCall;
+          calls.push({ id: fc.id || `${fc.name}_${calls.length}_${Date.now().toString(36)}`, name: fc.name, args: fc.args ?? {} });
+          parts.push(part);
+        } else if (typeof part.text === "string") {
+          if (part.thought) {
+            if (part.thoughtSignature) parts.push(part);
+            continue;
+          }
+          if (part.text) {
+            text += part.text;
+            onText(part.text);
+          }
+          const last = parts[parts.length - 1];
+          if (last && typeof last.text === "string" && !last.thought && !last.thoughtSignature && !part.thoughtSignature) last.text += part.text;
+          else if (part.text || part.thoughtSignature) parts.push({ ...part });
+        } else if (part.thoughtSignature) {
+          parts.push(part);
+        }
+      }
+    },
+    finish() {
+      const result: LlmResult = { text, calls, raw: parts, tokens };
+      if (finish === "MAX_TOKENS") result.stop = "length";
+      else if (finish === "MALFORMED_FUNCTION_CALL" || finish === "UNEXPECTED_TOOL_CALL") result.stop = "malformed";
+      else if (finish && finish !== "STOP" && finish !== "FINISH_REASON_UNSPECIFIED") result.stop = "filter";
+      return result;
+    },
+  };
+  return parser;
+}
+
+/** Gemini's `parameters` takes an OpenAPI subset: drop the JSON Schema keys it rejects. */
+function geminiSchema(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(geminiSchema);
+  if (!schema || typeof schema !== "object") return schema;
+  const out: Json = {};
+  for (const [key, value] of Object.entries(schema as Json)) {
+    if (key === "additionalProperties" || key === "$schema" || key === "$id" || key === "default") continue;
+    out[key] = key === "properties" && value && typeof value === "object"
+      ? Object.fromEntries(Object.entries(value as Json).map(([k, v]) => [k, geminiSchema(v)]))
+      : geminiSchema(value);
+  }
+  return out;
+}
+
+function geminiContents(history: Msg[], images: boolean): Json[] {
+  const out: Json[] = [];
+  const picture = (image: string) => ({ inlineData: { mimeType: "image/jpeg", data: image } });
+  /** id -> the real id Gemini sent, if any (ours are made up and must not be echoed). */
+  const realIds = new Set<string>();
+  for (const m of history) {
+    if (m.role === "user") {
+      const parts: Json[] = [{ text: m.stale && images ? `${m.text}\n${OLD_SCREEN}` : m.text }];
+      if (m.image && images) parts.push(picture(m.image));
+      out.push({ role: "user", parts });
+    } else if (m.role === "assistant") {
+      const own = Array.isArray(m.raw) && (m.raw as Json[]).every((p) => p && typeof p.type !== "string" && !p.reasoning_details) ? (m.raw as Json[]) : null;
+      const parts: Json[] = own ?? [...(m.text ? [{ text: m.text }] : []), ...m.calls.map((c) => ({ functionCall: { name: c.name, args: c.args } }))];
+      for (const p of parts) if (p.functionCall?.id) realIds.add(p.functionCall.id);
+      if (parts.length > 0) out.push({ role: "model", parts });
+    } else {
+      const parts: Json[] = m.results.map((r) => ({
+        functionResponse: { ...(realIds.has(r.id) ? { id: r.id } : {}), name: r.name, response: r.output },
+      }));
+      if (m.image && images) parts.push({ text: SCREEN_NOW }, picture(m.image));
+      else if (m.stale && images) parts.push({ text: OLD_SCREEN });
+      out.push({ role: "user", parts });
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- client
+
+/** Delay the server asked for, in ms, or null when it did not say. */
+export function serverDelayMs(body: string): number | null {
+  const gemini = /"retryDelay"\s*:\s*"([\d.]+)s"/.exec(body);
+  if (gemini?.[1]) return Math.ceil(parseFloat(gemini[1]) * 1000);
+  const openai = /try again in ([\d.]+)\s*(ms|s)\b/i.exec(body);
+  if (openai?.[1]) return Math.ceil(parseFloat(openai[1]) * (openai[2] === "ms" ? 1 : 1000));
+  const header = /retry[-_ ]after["':\s]+([\d.]+)/i.exec(body);
+  if (header?.[1]) return Math.ceil(parseFloat(header[1]) * 1000);
+  return null;
+}
+
+const MAX_SERVER_DELAY_MS = 8000;
+
+export function createLlm(options: LlmOptions): Llm {
+  const { provider, model, net } = options;
+  const wire = wireOf(provider);
+  const base = options.endpoint.replace(/\/+$/, "");
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let textOnly = false;
+
+  // Optional tuning. Anything the server rejects by name is dropped for the rest of the session.
+  const extras: Json = {};
+  if (wire === "openai") {
+    extras.stream_options = { include_usage: true };
+    if (options.tools.length > 0) extras.parallel_tool_calls = true;
+    if (provider === "openai" || provider === "groq" || provider === "ollama") extras.reasoning_effort = "none";
+    if (provider === "openrouter") extras.reasoning = { effort: "minimal" };
+  } else if (wire === "anthropic") {
+    extras.output_config = { effort: "low" };
+    // Caches the conversation so far on top of the system prompt and the tools.
+    extras.cache_control = { type: "ephemeral" };
+  } else {
+    // Verified live on 2026-12-27: gemini-3.8-flash answers 400 to "minimal"; "low" is its lowest.
+    extras.thinkingConfig = { thinkingLevel: /flash-lite/.test(model) ? "minimal" : "low" };
+  }
+
+  function build(history: Msg[]): HttpRequest {
+    const system = options.systemPrompt + (textOnly ? TEXT_ONLY_NOTE : "");
+    if (wire === "openai") {
+      const body: Json = { model, stream: true, messages: openaiMessages(system, history, !textOnly), ...extras };
+      if (options.tools.length > 0) {
+        body.tools = options.tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
+      } else {
+        delete body.parallel_tool_calls;
+      }
+      const headers: Record<string, string> = { "content-type": "application/json", accept: "text/event-stream" };
+      if (CATALOG[provider].needsKey || provider === "custom") headers.authorization = `Bearer {{key:${provider}}}`;
+      if (provider === "openrouter") headers["x-title"] = "LowFly";
+      return { url: `${base}/chat/completions`, method: "POST", headers, body: JSON.stringify(body), timeoutMs: 120000 };
+    }
+    if (wire === "anthropic") {
+      const tools: Json[] = options.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }));
+      const last = tools[tools.length - 1];
+      if (last) last.cache_control = { type: "ephemeral" };
+      const body: Json = {
+        model,
+        // Thinking shares this limit on the models that always think.
+        max_tokens: 16000,
+        stream: true,
+        system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
+        messages: anthropicMessages(history, !textOnly),
+        ...extras,
+      };
+      if (tools.length > 0) body.tools = tools;
+      return {
+        url: `${base}/v1/messages`,
+        method: "POST",
+        headers: { "content-type": "application/json", "x-api-key": "{{key:anthropic}}", "anthropic-version": "2023-06-01" },
+        body: JSON.stringify(body),
+        timeoutMs: 120000,
+      };
+    }
+    const body: Json = {
+      systemInstruction: { parts: [{ text: system }] },
+      contents: geminiContents(history, !textOnly),
+    };
+    if (options.tools.length > 0) {
+      body.tools = [{ functionDeclarations: options.tools.map((t) => ({ name: t.name, description: t.description, parameters: geminiSchema(t.parameters) })) }];
+    }
+    if (extras.thinkingConfig) body.generationConfig = { thinkingConfig: extras.thinkingConfig };
+    return {
+      url: `${base}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`,
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": "{{key:gemini}}" },
+      body: JSON.stringify(body),
+      timeoutMs: 120000,
+    };
+  }
+
+  /** Removes or lowers the optional parameter the server complained about. False: nothing left to try. */
+  function relax(body: string): boolean {
+    const low = body.toLowerCase();
+    const names: [string, RegExp][] = [
+      ["reasoning_effort", /reasoning_effort|reasoning effort/],
+      ["reasoning", /reasoning/],
+      ["cache_control", /cache_control: extra|unexpected.*cache_control|cache_control.*(not permitted|not supported|unknown|unexpected)/],
+      ["output_config", /output_config|effort/],
+      ["thinkingConfig", /thinking/],
+      ["parallel_tool_calls", /parallel_tool_calls/],
+      ["stream_options", /stream_options|include_usage/],
+    ];
+    for (const [key, pattern] of names) {
+      if (!(key in extras) || !pattern.test(low)) continue;
+      // "none"/"minimal" is not accepted by every model: step down to "low" before giving the knob up.
+      if (key === "reasoning_effort" && extras.reasoning_effort === "none") extras.reasoning_effort = "low";
+      else if (key === "thinkingConfig" && extras.thinkingConfig.thinkingLevel === "minimal") extras.thinkingConfig = { thinkingLevel: "low" };
+      else delete extras[key];
+      return true;
+    }
+    // The error names nothing we know: send the plainest request once.
+    const tunable = Object.keys(extras).filter((k) => k !== "stream_options");
+    if (tunable.length === 0) return false;
+    for (const key of tunable) delete extras[key];
+    return true;
+  }
+
+  function run(history: Msg[], onText: (delta: string) => void): { done: Promise<LlmResult>; cancel(): void } {
+    let cancelled = false;
+    let handle: { cancel(): void } | null = null;
+    let abort: (() => void) | null = null;
+
+    function once(parser: Parser): Promise<{ status: number; body: string }> {
+      return new Promise((resolve, reject) => {
+        let status = 0;
+        let errorBody = "";
+        let settled = false;
+        const settle = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          abort = null;
+          fn();
+        };
+        abort = () => settle(() => reject(new Cancelled()));
+        const sse = createSse((data) => {
+          try {
+            parser.feed(data);
+          } catch {
+            // one broken event must not kill the answer
+          }
+        });
+        net
+          .stream(build(history), (chunk) => {
+            if (settled) return;
+            if (chunk.type === "head") status = chunk.status;
+            else if (chunk.type === "chunk") {
+              if (status >= 400) errorBody += chunk.text;
+              else sse(chunk.text);
+            } else if (chunk.type === "end") {
+              sse("\n\n");
+              settle(() => resolve({ status, body: errorBody }));
+            } else {
+              settle(() => reject(new LlmError(explainThrown(provider, chunk.message, base))));
+            }
+          })
+          .then(
+            (h) => {
+              handle = h;
+              if (cancelled) h.cancel();
+            },
+            (error) => settle(() => reject(new LlmError(explainThrown(provider, error, base)))),
+          );
+      });
+    }
+
+    async function attempt(): Promise<LlmResult> {
+      let waited = false;
+      for (let tries = 0; tries < 6; tries++) {
+        if (cancelled) throw new Cancelled();
+        const parser = wire === "openai" ? openaiParser(onText) : wire === "anthropic" ? anthropicParser(onText) : geminiParser(onText);
+        const res = await once(parser);
+        if (res.status < 400) {
+          if (parser.error) {
+            const result = parser.finish();
+            if (!result.text && result.calls.length === 0 && !waited && /overload|unavailable|try again|internal/i.test(parser.error)) {
+              waited = true;
+              await sleep(800);
+              continue;
+            }
+            throw new LlmError({ kind: "server", message: `${CATALOG[provider].name} interrompeu a resposta: ${parser.error}`, fix: "retry", retryable: true });
+          }
+          const result = parser.finish();
+          // Nothing to say and nothing to do: tell the user why instead of going silent.
+          if (result.stop && !result.text.trim() && result.calls.length === 0) throw new LlmError(stopError(provider, result.stop));
+          return result;
+        }
+        const low = res.body.toLowerCase();
+        const client = res.status === 400 || res.status === 422 || res.status === 404 || res.status === 415;
+        if (client && !textOnly && /image|vision|multimodal|multi-modal|modalit/.test(low) && history.some((m) => m.role !== "assistant" && m.image)) {
+          textOnly = true;
+          // The system prompt changes with this, so older thinking blocks no longer match it.
+          for (const m of history) if (m.role === "assistant") m.edited = true;
+          continue;
+        }
+        // Anthropic refused a thinking block as written for another conversation: send the history without them.
+        if (wire === "anthropic" && res.status === 400 && /signature|thinking/.test(low) && history.some((m) => m.role === "assistant" && !m.edited && m.raw)) {
+          for (const m of history) if (m.role === "assistant") m.edited = true;
+          continue;
+        }
+        if ((res.status === 400 || res.status === 422) && relax(res.body)) continue;
+        if ((res.status === 429 || res.status >= 500) && !waited) {
+          const asked = serverDelayMs(res.body);
+          const quota = /insufficient_quota|billing|credit/.test(low);
+          if (!quota && (asked === null || asked <= MAX_SERVER_DELAY_MS)) {
+            waited = true;
+            await sleep(asked ?? (res.status === 429 ? 1500 : 800));
+            continue;
+          }
+        }
+        throw new LlmError(explainHttp(provider, res.status, res.body, model));
+      }
+      throw new LlmError({ kind: "other", message: `${CATALOG[provider].name} recusou o pedido várias vezes. Escolha outro modelo em Configurações.`, fix: "settings", retryable: false });
+    }
+
+    return {
+      done: attempt(),
+      cancel() {
+        if (cancelled) return;
+        cancelled = true;
+        handle?.cancel();
+        abort?.();
+      },
+    };
+  }
+
+  return {
+    run,
+    get textOnly() {
+      return textOnly;
+    },
+  };
+}

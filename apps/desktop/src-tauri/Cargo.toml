@@ -1,23 +1,59 @@
 [package]
 name = "lowfly-desktop"
-version = "0.1.0"
-description = "LowFly Windows Voice & Vision Assistant"
+version = "1.0.0"
+description = "LowFly: voice-controlled computer use for Windows"
 authors = ["LowFly contributors"]
 edition = "2024"
 rust-version = "1.92"
+
+[features]
+default = ["native"]
+native = ["dep:lowfly-hands", "dep:lowfly-eyes"]
 
 [build-dependencies]
 tauri-build = { version = "=2.8.1", features = [] }
 
 [dependencies]
-rusqlite = { version = "=0.44.0", features = ["bundled"] }
+lowfly-hands = { path = "../crates/hands", optional = true }
+lowfly-eyes = { path = "../crates/eyes", optional = true }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
-getrandom = "=0.4.4"
-tauri = { version = "=2.13.1", features = [] }
+tauri = { version = "=2.13.1", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-global-shortcut = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "charset", "http2", "system-proxy", "stream"] }
+futures-util = "0.3"
+base64 = "0.22"
+url = "2"
+windows = { version = "=0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_Security_Cryptography",
+  "Win32_System_Memory",
+  "Win32_System_Registry",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[profile.release]
+opt-level = 2
+strip = true
+panic = "unwind"
+
+# The optimiser needs minutes for lowfly-eyes at level 2, and this crate changes often.
+[profile.dev.package.lowfly-eyes]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [lints.clippy]
 all = "warn"

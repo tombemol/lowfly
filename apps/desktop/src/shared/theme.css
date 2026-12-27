@@ -1,0 +1,87 @@
+/* LowFly design tokens. Shared by the HUD, the overlay and the settings window.
+   Identity: instrument ink + one signal colour (international orange, the paint used on
+   things that must be seen at low altitude). Token names are stable: do not rename. */
+
+:root {
+  color-scheme: dark;
+
+  /* Ink surfaces, darkest to lightest */
+  --lf-ink-0: #07090c; /* window background */
+  --lf-ink-1: #0d1014; /* panels, the pill */
+  --lf-ink-2: #151920; /* cards, inputs */
+  --lf-ink-3: #1e242d; /* hover, raised */
+  --lf-ink-4: #2a323d; /* pressed, selected */
+  /* The pill sits on a transparent window: solid enough for white and black apps */
+  --lf-surface-float: rgba(13, 16, 20, 0.95);
+
+  /* Lines */
+  --lf-line: rgba(255, 255, 255, 0.09);
+  --lf-line-strong: rgba(255, 255, 255, 0.18);
+  --lf-line-outer: rgba(0, 0, 0, 0.55); /* hairline that separates ink from light apps */
+
+  /* Text */
+  --lf-text: #f2f5f8;
+  --lf-text-dim: #a9b3bf;
+  --lf-text-faint: #7d8896;
+
+  /* Signal: the only accent */
+  --lf-signal: #ff5b14;
+  --lf-signal-hover: #ff7032;
+  --lf-signal-press: #e84c08;
+  --lf-signal-ink: #1a0a02; /* text on top of signal */
+  --lf-signal-soft: rgba(255, 91, 20, 0.14);
+  --lf-signal-line: rgba(255, 91, 20, 0.45);
+
+  /* Status (used sparingly, always together with a shape or a word) */
+  --lf-danger: #ff3b57;
+  --lf-danger-soft: rgba(255, 59, 87, 0.14);
+  --lf-warn: #ffc53d;
+  --lf-ok: #3ddc97;
+
+  /* Type */
+  --lf-font-text: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --lf-font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --lf-font-mono: "Cascadia Mono", "Cascadia Code", Consolas, monospace;
+  --lf-size-xs: 11px;
+  --lf-size-s: 12px;
+  --lf-size-m: 13px;
+  --lf-size-l: 15px;
+  --lf-size-xl: 20px;
+  --lf-size-xxl: 28px;
+
+  /* Space */
+  --lf-space-1: 4px;
+  --lf-space-2: 8px;
+  --lf-space-3: 12px;
+  --lf-space-4: 16px;
+  --lf-space-5: 24px;
+  --lf-space-6: 32px;
+
+  /* Shape */
+  --lf-radius-s: 6px;
+  --lf-radius-m: 10px;
+  --lf-radius-l: 16px;
+  --lf-radius-pill: 999px;
+  --lf-hit: 32px; /* smallest click target */
+
+  /* Depth */
+  --lf-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --lf-shadow-2: 0 6px 18px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.4);
+  --lf-focus-ring: 0 0 0 2px var(--lf-ink-1), 0 0 0 4px var(--lf-signal);
+
+  /* Motion: quick and physical */
+  --lf-dur-fast: 120ms;
+  --lf-dur-base: 160ms;
+  --lf-dur-slow: 220ms;
+  --lf-ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --lf-ease-in: cubic-bezier(0.5, 0, 0.9, 0.4);
+  --lf-ease-spring: cubic-bezier(0.3, 1.4, 0.5, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --lf-dur-fast: 1ms;
+    --lf-dur-base: 1ms;
+    --lf-dur-slow: 1ms;
+  }
+}

@@ -1,0 +1,44 @@
+[package]
+name = "lowfly-eyes"
+version = "0.1.0"
+edition = "2024"
+description = "LowFly eyes: capture, UIA, OCR and target resolution for Windows"
+publish = false
+
+[lib]
+name = "lowfly_eyes"
+
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+jpeg-encoder = { version = "0.6", features = ["simd"] }
+fast_image_resize = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+debug = false

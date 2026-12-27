@@ -1,0 +1,290 @@
+/* Screen overlay. Static, pre-rendered layers; only transform and opacity ever change. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  pointer-events: none;
+  user-select: none;
+  font-family: var(--lf-font-text);
+  font-size: var(--lf-size-m);
+  color: var(--lf-text);
+  -webkit-font-smoothing: antialiased;
+}
+
+body[data-test-bg="light"] {
+  background: #f4f5f7 repeating-linear-gradient(0deg, transparent 0 39px, #dfe2e7 39px 40px);
+}
+body[data-test-bg="dark"] {
+  background: #000 repeating-linear-gradient(0deg, transparent 0 39px, #14161a 39px 40px);
+}
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  --glow: 0;
+}
+
+/* ------------------------------------------------------------ edge glow
+   Four thin strips painted once. The phase only changes their opacity. */
+
+.edge {
+  position: absolute;
+  opacity: 0;
+  transition: opacity var(--lf-dur-slow) linear;
+  will-change: opacity;
+}
+.edge-top,
+.edge-bottom {
+  left: 0;
+  right: 0;
+  height: 22px;
+}
+.edge-left,
+.edge-right {
+  top: 0;
+  bottom: 0;
+  width: 22px;
+}
+.edge-top {
+  top: 0;
+  background: linear-gradient(180deg, rgba(255, 91, 20, 0.55), rgba(255, 91, 20, 0.14) 35%, transparent);
+  border-top: 2px solid var(--lf-signal);
+}
+.edge-bottom {
+  bottom: 0;
+  background: linear-gradient(0deg, rgba(255, 91, 20, 0.55), rgba(255, 91, 20, 0.14) 35%, transparent);
+  border-bottom: 2px solid var(--lf-signal);
+}
+.edge-left {
+  left: 0;
+  background: linear-gradient(90deg, rgba(255, 91, 20, 0.55), rgba(255, 91, 20, 0.14) 35%, transparent);
+  border-left: 2px solid var(--lf-signal);
+}
+.edge-right {
+  right: 0;
+  background: linear-gradient(270deg, rgba(255, 91, 20, 0.55), rgba(255, 91, 20, 0.14) 35%, transparent);
+  border-right: 2px solid var(--lf-signal);
+}
+
+.overlay[data-phase="connecting"] .edge,
+.overlay[data-phase="yielding"] .edge {
+  opacity: 0.18;
+}
+.overlay[data-phase="listening"] .edge,
+.overlay[data-phase="thinking"] .edge,
+.overlay[data-phase="speaking"] .edge {
+  opacity: 0.34;
+}
+.overlay[data-phase="confirming"] .edge {
+  opacity: 0.7;
+}
+.overlay[data-phase="acting"] .edge {
+  opacity: 1;
+  animation: edge-live 900ms ease-in-out infinite alternate;
+}
+@keyframes edge-live {
+  from {
+    opacity: 0.6;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* ------------------------------------------------------------ target ring
+   Four corners and four sides, each moved with a transform, so the ring can change
+   size without layout and without its stroke or radius being stretched. */
+
+.ring,
+.chip,
+.note {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+.ring {
+  opacity: 0;
+  transition: opacity var(--lf-dur-base) linear;
+}
+.ring[data-on="true"] {
+  opacity: 1;
+}
+.ring i {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  transition: transform var(--lf-dur-slow) var(--lf-ease-out);
+  will-change: transform;
+}
+.ring[data-jump="true"] i,
+.chip[data-jump="true"] {
+  transition: none;
+}
+.corner {
+  width: 12px;
+  height: 12px;
+  border: 2.5px solid var(--lf-signal);
+}
+.corner.tl {
+  border-right: 0;
+  border-bottom: 0;
+  border-top-left-radius: 9px;
+}
+.corner.tr {
+  border-left: 0;
+  border-bottom: 0;
+  border-top-right-radius: 9px;
+}
+.corner.bl {
+  border-right: 0;
+  border-top: 0;
+  border-bottom-left-radius: 9px;
+}
+.corner.br {
+  border-left: 0;
+  border-top: 0;
+  border-bottom-right-radius: 9px;
+}
+.side {
+  background: var(--lf-signal);
+}
+.side-h {
+  width: 1px;
+  height: 2.5px;
+}
+.side-v {
+  width: 2.5px;
+  height: 1px;
+}
+
+.chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px 0 7px;
+  max-width: 320px;
+  border-radius: var(--lf-radius-s);
+  background: var(--lf-ink-1);
+  box-shadow: 0 0 0 1px var(--lf-line-outer), inset 0 0 0 1px var(--lf-line-strong);
+  font-size: var(--lf-size-s);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0;
+  transition:
+    opacity var(--lf-dur-base) linear,
+    transform var(--lf-dur-slow) var(--lf-ease-out);
+}
+.chip[data-on="true"] {
+  opacity: 1;
+}
+.chip-mark {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 1px;
+  background: var(--lf-signal);
+  transform: rotate(45deg);
+}
+
+/* ------------------------------------------------------------ click ripple */
+
+.ripple {
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  margin: -22px 0 0 -22px;
+  border-radius: 50%;
+  border: 2.5px solid var(--lf-signal);
+  animation: ripple 380ms var(--lf-ease-out) both;
+}
+.ripple::after {
+  content: "";
+  position: absolute;
+  inset: 14px;
+  border-radius: 50%;
+  background: var(--lf-signal);
+}
+@keyframes ripple {
+  from {
+    opacity: 1;
+    transform: scale(0.25);
+  }
+  45% {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+    transform: scale(1);
+  }
+}
+
+/* ------------------------------------------------------------ note bubble */
+
+.note {
+  max-width: 300px;
+  padding: 8px 12px;
+  border-radius: var(--lf-radius-m);
+  background: var(--lf-ink-1);
+  box-shadow: 0 0 0 1px var(--lf-line-outer), inset 0 0 0 1px var(--lf-line-strong), var(--lf-shadow-2);
+  line-height: 1.35;
+  opacity: 0;
+  transition: opacity var(--lf-dur-base) linear;
+}
+.note[data-on="true"] {
+  opacity: 1;
+}
+.note-tip {
+  position: absolute;
+  left: -6px;
+  top: -5px;
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  background: var(--lf-signal);
+  z-index: -1;
+}
+.note[data-side="above"] .note-tip {
+  top: auto;
+  bottom: -5px;
+}
+.note span {
+  position: relative;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .overlay[data-phase="acting"] .edge {
+    animation: none;
+  }
+  .ring i,
+  .chip {
+    transition: none;
+  }
+  /* No growth, but the click still shows: a still circle that fades. */
+  .ripple {
+    animation-name: ripple-fade;
+    animation-duration: 600ms;
+    animation-timing-function: linear;
+  }
+}
+@keyframes ripple-fade {
+  from,
+  50% {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}

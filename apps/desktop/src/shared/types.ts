@@ -1,0 +1,397 @@
+// Contracts shared by the engine, the three windows and the Rust shell.
+// Rust mirrors these with serde(rename_all = "camelCase"). See ARCHITECTURE.md.
+
+// ---------------------------------------------------------------- config
+
+export const PROVIDERS = [
+  "gemini",
+  "openai",
+  "xai",
+  "anthropic",
+  "openrouter",
+  "groq",
+  "ollama",
+  "custom",
+] as const;
+export type ProviderId = (typeof PROVIDERS)[number];
+
+export type Language = "pt-BR" | "en-US" | "es-ES";
+export type Speed = "calm" | "balanced" | "fast";
+/** never: just act. countdown: risky actions wait 3 s and go on. ask: risky actions need a yes. */
+export type ConfirmPolicy = "never" | "countdown" | "ask";
+export type HudPosition = "left" | "center" | "right";
+export type VoiceReplies = "normal" | "short" | "off";
+
+export interface AppConfig {
+  version: 1;
+  /** false until the user finished the first-run screen. */
+  onboarded: boolean;
+  provider: ProviderId;
+  /** Chosen model per provider. Missing means the catalog default. */
+  models: Partial<Record<ProviderId, string>>;
+  voices: Partial<Record<ProviderId, string>>;
+  /** Base URL override. Required for "custom", optional elsewhere. */
+  endpoints: Partial<Record<ProviderId, string>>;
+  /** Cascade only: who turns speech into text. "auto" picks whatever has a key. */
+  stt: "auto" | "gemini" | "openai" | "groq" | "local";
+  /** Cascade only: base URL of a local OpenAI-compatible Whisper server. */
+  sttEndpoint: string;
+  language: Language;
+  speed: Speed;
+  confirm: ConfirmPolicy;
+  voiceReplies: VoiceReplies;
+  micDeviceId: string | null;
+  hotkey: string;
+  autostart: boolean;
+  /** Start a session as soon as the app opens. */
+  startOnLaunch: boolean;
+  /** Free text appended to the system prompt, e.g. "meu navegador é o Opera". */
+  instructions: string;
+  captions: boolean;
+  glow: boolean;
+  /** Where the pill sits on the top edge of the screen. */
+  hudPosition: HudPosition;
+  /** Stop the session after this many minutes without speech or actions. 0 = never. */
+  idleMinutes: number;
+}
+
+export const DEFAULT_CONFIG: AppConfig = {
+  version: 1,
+  onboarded: false,
+  provider: "gemini",
+  models: {},
+  voices: {},
+  endpoints: {},
+  stt: "auto",
+  sttEndpoint: "http://127.0.0.1:8080/v1",
+  language: "pt-BR",
+  speed: "balanced",
+  confirm: "countdown",
+  voiceReplies: "short",
+  micDeviceId: null,
+  hotkey: "Ctrl+Space",
+  autostart: false,
+  startOnLaunch: false,
+  instructions: "",
+  captions: true,
+  glow: true,
+  hudPosition: "center",
+  idleMinutes: 10,
+};
+
+export type SecretStatus = Record<ProviderId, { present: boolean; hint: string }>;
+
+export interface AppInfo {
+  version: string;
+  os: string;
+  elevated: boolean;
+  configPath: string;
+  logPath: string;
+}
+
+// ---------------------------------------------------------------- eyes
+
+export interface ObserveOptions {
+  /** Longest edge of the JPEG. Default 1280. */
+  maxWidth?: number;
+  /** 1..100, default 72. */
+  quality?: number;
+  /** Return jpeg = null when nothing visible changed since the last frame returned. */
+  ifChanged?: boolean;
+  /** Zoom into part of the monitor at native resolution, normalised 0..1000. */
+  region?: { x: number; y: number; width: number; height: number };
+}
+
+export interface Frame {
+  jpeg: string | null;
+  width: number;
+  height: number;
+  monitor: number;
+  changed: boolean;
+}
+
+export interface ScreenItem {
+  name: string;
+  role: string;
+  /** Centre, normalised 0..1000 on the active monitor. */
+  x: number;
+  y: number;
+  editable: boolean;
+  value?: string | null;
+}
+
+export interface DesktopContext {
+  foreground: { title: string; process: string } | null;
+  windows: { title: string; process: string }[];
+  monitor: { width: number; height: number; scale: number };
+  monitorCount: number;
+  browser: string | null;
+  localTime: string;
+}
+
+// ---------------------------------------------------------------- hands
+
+/** Points are normalised 0..1000 on the last frame. target is the visible label of the element. */
+export interface Spot {
+  target?: string;
+  x?: number;
+  y?: number;
+}
+
+export type Action = (
+  | ({ kind: "click"; button?: "left" | "right" | "middle"; count?: number } & Spot)
+  | ({ kind: "hover" } & Spot)
+  | ({ kind: "type"; text: string; clear?: boolean; submit?: boolean } & Spot)
+  | { kind: "key"; keys: string; repeat?: number }
+  | ({ kind: "scroll"; direction: "up" | "down" | "left" | "right"; amount?: number } & Spot)
+  | { kind: "drag"; from: Spot; to: Spot }
+  | { kind: "open_app"; name: string }
+  | { kind: "open_url"; url: string }
+  | {
+      kind: "window";
+      action: "focus" | "close" | "minimize" | "maximize" | "restore" | "snap_left" | "snap_right";
+      title?: string;
+    }
+  | {
+      kind: "system";
+      action:
+        | "volume_set"
+        | "volume_up"
+        | "volume_down"
+        | "mute"
+        | "unmute"
+        | "play_pause"
+        | "next_track"
+        | "previous_track"
+        | "lock"
+        | "show_desktop"
+        | "task_view";
+      value?: number;
+    }
+  /** Point at something without clicking, with an optional note. */
+  | ({ kind: "highlight"; note?: string } & Spot)
+  | { kind: "wait"; ms: number }
+) & {
+  /** Set after the user (or the countdown) approved a risky action. */
+  approved?: boolean;
+};
+
+export interface ActResult {
+  ok: boolean;
+  /** Short plain-English outcome for the model. */
+  detail: string;
+  /** What was really hit, normalised coordinates. */
+  hit?: { name: string; role: string; source: "uia" | "ocr" | "point"; x: number; y: number } | null;
+  /** Foreground window title after the action. */
+  window?: string | null;
+  /** Focused element after the action, e.g. `edit "Pesquisar"`. */
+  focused?: string | null;
+  /** Closest visible labels when the target was not found. */
+  candidates?: string[];
+  /** The hands waited because the user was using the mouse or keyboard. */
+  yielded: boolean;
+  /** The screen looks different from before the action. */
+  changed: boolean;
+  /** Nothing was done: this needs the user's approval first (send, delete, pay). */
+  risk?: { kind: "send" | "delete" | "pay" | "other"; label: string } | null;
+  ms: number;
+}
+
+export type OverlayEvent =
+  /** The pointer is on its way. Logical px inside the overlay window. */
+  | { kind: "target"; x: number; y: number; width: number; height: number; label: string }
+  | { kind: "click"; x: number; y: number }
+  | { kind: "note"; x: number; y: number; text: string }
+  | { kind: "phase"; phase: Phase }
+  | { kind: "clear" };
+
+// ---------------------------------------------------------------- network bridge
+
+export type WsEvent =
+  | { type: "open" }
+  | { type: "message"; text: string }
+  | { type: "closed"; code: number; reason: string }
+  | { type: "error"; message: string; status?: number | null };
+
+export interface HttpRequest {
+  url: string;
+  method?: "GET" | "POST" | "DELETE";
+  headers?: Record<string, string>;
+  body?: string;
+  /** Raw body, used for multipart uploads. Wins over body. */
+  bodyBase64?: string;
+  timeoutMs?: number;
+}
+
+export interface HttpResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
+export type HttpChunk =
+  | { type: "head"; status: number }
+  | { type: "chunk"; text: string }
+  | { type: "end" }
+  | { type: "error"; message: string };
+
+// ---------------------------------------------------------------- engine
+
+export type Phase =
+  | "off"
+  | "connecting"
+  | "listening"
+  | "thinking"
+  | "speaking"
+  | "acting"
+  /** The user is using the mouse or keyboard; the hands wait and resume alone. */
+  | "yielding"
+  | "confirming"
+  | "error";
+
+export interface ConfirmRequest {
+  id: string;
+  kind: "send" | "delete" | "pay" | "other";
+  /** e.g. `Enviar mensagem no WhatsApp` */
+  title: string;
+  detail: string;
+  /** Countdown policy: goes on by itself at this Date.now() value. null = needs a yes. */
+  autoAt: number | null;
+  /** Total countdown length in ms, for the progress ring. */
+  totalMs: number;
+}
+
+export interface EngineError {
+  message: string;
+  /** Button to offer next to the message. */
+  fix: "settings" | "retry" | "microphone" | null;
+}
+
+export interface EngineSnapshot {
+  phase: Phase;
+  provider: ProviderId;
+  providerName: string;
+  model: string;
+  muted: boolean;
+  /** HUD text box is open. */
+  typing: boolean;
+  userText: string;
+  modelText: string;
+  /** What the hands are doing, in the user's language: "Clicando em Biblioteca". */
+  action: string | null;
+  confirm: ConfirmRequest | null;
+  error: EngineError | null;
+  usage: { inputTokens: number; outputTokens: number; usd: number | null; startedAt: number | null };
+}
+
+/** What the HUD renders and calls. Works with useSyncExternalStore. */
+export interface Engine {
+  getSnapshot(): EngineSnapshot;
+  subscribe(listener: () => void): () => void;
+  /** Live audio levels 0..1, read once per animation frame. */
+  readonly levels: { mic: number; out: number };
+  start(): Promise<void>;
+  stop(): void;
+  toggle(): void;
+  setMuted(muted: boolean): void;
+  setTyping(open: boolean): void;
+  sendText(text: string): void;
+  answerConfirm(id: string, ok: boolean): void;
+}
+
+// ---------------------------------------------------------------- brains (one per wire protocol)
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface ToolResult {
+  id: string;
+  name: string;
+  /** Small JSON object the model reads. */
+  output: Record<string, unknown>;
+  /** Screen after the action, JPEG base64. Brains that cannot attach it use the last sendFrame instead. */
+  image?: string;
+}
+
+export interface ToolSpec {
+  name: string;
+  description: string;
+  /** Plain JSON Schema: type object, properties, required. */
+  parameters: Record<string, unknown>;
+}
+
+export interface Usage {
+  inputTokens: number;
+  outputTokens: number;
+  /** Estimated cost of this turn, null when the price is unknown. */
+  usd: number | null;
+}
+
+export interface BrainEvents {
+  /** The session is configured and accepts audio. */
+  ready(): void;
+  /** User speech began (server or local voice detection). */
+  userSpeaking(on: boolean): void;
+  userText(text: string, final: boolean): void;
+  modelText(text: string, final: boolean): void;
+  /** 24 kHz mono PCM16 to play. */
+  audio(pcm: Int16Array): void;
+  /** Local speech synthesis (cascade): speak this instead of audio(). */
+  speak?(text: string): void;
+  /** The user barged in: drop queued playback now. */
+  interrupted(): void;
+  toolCalls(calls: ToolCall[]): void;
+  toolCancelled(ids: string[]): void;
+  turnEnd(): void;
+  usage(usage: Usage): void;
+  /** Terminal. message is ready to show in pt-BR. retryable: reconnecting may help. */
+  failed(message: string, info: { retryable: boolean; fix: EngineError["fix"]; detail?: string }): void;
+}
+
+export interface BrainOptions {
+  model: string;
+  voice: string | null;
+  endpoint: string | null;
+  language: Language;
+  systemPrompt: string;
+  tools: ToolSpec[];
+  events: BrainEvents;
+  /** Opens a socket through Rust (or natively in tests). "{{key:gemini}}" is filled in there. */
+  net: Net;
+  config: AppConfig;
+}
+
+export interface Brain {
+  /** Sample rate the microphone must deliver, mono PCM16. */
+  readonly inputRate: 16000 | 24000;
+  /** true: ToolResult.image is attached to the result. Otherwise it arrives through sendFrame first. */
+  readonly attachesImages?: boolean;
+  connect(): Promise<void>;
+  sendAudio(pcm: Int16Array): void;
+  /** Latest screen, JPEG base64. The brain keeps only what it needs. */
+  sendFrame(jpeg: string): void;
+  sendText(text: string): void;
+  /** The frame showing the result was already sent through sendFrame. */
+  sendToolResults(results: ToolResult[]): void;
+  /** Stop the current answer. */
+  interrupt(): void;
+  close(): void;
+}
+
+export interface SocketHandle {
+  send(text: string): void;
+  close(): void;
+}
+
+export interface Net {
+  socket(
+    url: string,
+    init: { headers?: Record<string, string>; protocols?: string[] },
+    onEvent: (event: WsEvent) => void,
+  ): Promise<SocketHandle>;
+  request(req: HttpRequest): Promise<HttpResponse>;
+  stream(req: HttpRequest, onChunk: (chunk: HttpChunk) => void): Promise<{ cancel(): void }>;
+}

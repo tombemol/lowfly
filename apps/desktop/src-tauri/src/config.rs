@@ -1,0 +1,225 @@
+//! AppConfig, the mirror of src/shared/types.ts, stored in %APPDATA%\LowFly\config.json.
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::{Shell, hotkey, log, paths, win32, windows};
+
+pub const PROVIDERS: [&str; 8] =
+    ["gemini", "openai", "xai", "anthropic", "openrouter", "groq", "ollama", "custom"];
+
+pub fn provider_name(id: &str) -> &str {
+    match id {
+        "gemini" => "Google Gemini",
+        "openai" => "OpenAI",
+        "xai" => "xAI",
+        "anthropic" => "Anthropic",
+        "openrouter" => "OpenRouter",
+        "groq" => "Groq",
+        "ollama" => "Ollama",
+        "custom" => "provedor personalizado",
+        other => other,
+    }
+}
+
+macro_rules! choices {
+    ($name:ident { $($variant:ident = $text:literal),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum $name { $(#[serde(rename = $text)] $variant),+ }
+    };
+}
+
+choices!(Provider {
+    Gemini = "gemini", Openai = "openai", Xai = "xai", Anthropic = "anthropic",
+    Openrouter = "openrouter", Groq = "groq", Ollama = "ollama", Custom = "custom",
+});
+choices!(Stt { Auto = "auto", Gemini = "gemini", Openai = "openai", Groq = "groq", Local = "local" });
+choices!(Language { PtBr = "pt-BR", EnUs = "en-US", EsEs = "es-ES" });
+choices!(Speed { Calm = "calm", Balanced = "balanced", Fast = "fast" });
+choices!(ConfirmPolicy { Never = "never", Countdown = "countdown", Ask = "ask" });
+choices!(HudPosition { Left = "left", Center = "center", Right = "right" });
+choices!(VoiceReplies { Normal = "normal", Short = "short", Off = "off" });
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppConfig {
+    pub version: u32,
+    pub onboarded: bool,
+    pub provider: Provider,
+    pub models: BTreeMap<String, String>,
+    pub voices: BTreeMap<String, String>,
+    pub endpoints: BTreeMap<String, String>,
+    pub stt: Stt,
+    pub stt_endpoint: String,
+    pub language: Language,
+    pub speed: Speed,
+    pub confirm: ConfirmPolicy,
+    pub voice_replies: VoiceReplies,
+    pub mic_device_id: Option<String>,
+    pub hotkey: String,
+    pub autostart: bool,
+    pub start_on_launch: bool,
+    pub instructions: String,
+    pub captions: bool,
+    pub glow: bool,
+    pub hud_position: HudPosition,
+    pub idle_minutes: u32,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            onboarded: false,
+            provider: Provider::Gemini,
+            models: BTreeMap::new(),
+            voices: BTreeMap::new(),
+            endpoints: BTreeMap::new(),
+            stt: Stt::Auto,
+            stt_endpoint: "http://127.0.0.1:8080/v1".into(),
+            language: Language::PtBr,
+            speed: Speed::Balanced,
+            confirm: ConfirmPolicy::Countdown,
+            voice_replies: VoiceReplies::Short,
+            mic_device_id: None,
+            hotkey: "Ctrl+Space".into(),
+            autostart: false,
+            start_on_launch: false,
+            instructions: String::new(),
+            captions: true,
+            glow: true,
+            hud_position: HudPosition::Center,
+            idle_minutes: 10,
+        }
+    }
+}
+
+impl AppConfig {
+    /// `Partial<AppConfig>` semantics: every present field replaces the old one, maps included.
+    pub fn merged(&self, patch: &Map<String, Value>) -> Result<Self, String> {
+        let Ok(Value::Object(mut all)) = serde_json::to_value(self) else {
+            return Err("Configuração interna inválida.".into());
+        };
+        for (key, value) in patch {
+            all.insert(key.clone(), value.clone());
+        }
+        all.insert("version".into(), 1.into());
+        serde_json::from_value(Value::Object(all)).map_err(|e| format!("Configuração inválida: {e}"))
+    }
+}
+
+pub fn path() -> PathBuf {
+    paths::data_dir().join("config.json")
+}
+
+pub fn load(path: &Path) -> AppConfig {
+    let Ok(text) = fs::read_to_string(path) else { return AppConfig::default() };
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+        log::warn("config.json was broken; it was set aside and replaced by the defaults");
+        paths::set_aside(path);
+        let config = AppConfig::default();
+        let _ = save(path, &config);
+        return config;
+    };
+    // Field by field, so one bad value does not throw the rest away.
+    fields.into_iter().fold(AppConfig::default(), |config, (key, value)| {
+        config.merged(&Map::from_iter([(key, value)])).unwrap_or(config)
+    })
+}
+
+pub fn save(path: &Path, config: &AppConfig) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    paths::write_atomic(path, &text).map_err(|e| format!("Não consegui salvar a configuração: {e}"))
+}
+
+/// Merges, saves, applies side effects and tells every window.
+pub fn update(app: &AppHandle, patch: &Map<String, Value>) -> Result<AppConfig, String> {
+    let shell = app.state::<Shell>();
+    let (old, new) = {
+        let mut current = shell.config.lock().unwrap_or_else(|e| e.into_inner());
+        let new = current.merged(patch)?;
+        save(&path(), &new)?;
+        (std::mem::replace(&mut *current, new.clone()), new)
+    };
+    if old.hotkey != new.hotkey {
+        hotkey::apply(app, &new.hotkey);
+    }
+    if old.autostart != new.autostart
+        && let Err(e) = win32::set_autostart(new.autostart)
+    {
+        log::error(format!("autostart: {e}"));
+    }
+    if old.glow != new.glow {
+        windows::sync_overlay(app);
+    }
+    if old.hud_position != new.hud_position {
+        windows::hud_moved(app);
+    }
+    let _ = app.emit("config-changed", &new);
+    Ok(new)
+}
+
+#[tauri::command]
+pub fn config_get(shell: tauri::State<'_, Shell>) -> AppConfig {
+    shell.config()
+}
+
+#[tauri::command]
+pub async fn config_set(app: AppHandle, patch: Map<String, Value>) -> Result<AppConfig, String> {
+    update(&app, &patch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn patch(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn defaults_match_typescript() {
+        let value = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "version": 1, "onboarded": false, "provider": "gemini", "models": {}, "voices": {},
+                "endpoints": {}, "stt": "auto", "sttEndpoint": "http://127.0.0.1:8080/v1",
+                "language": "pt-BR", "speed": "balanced", "confirm": "countdown", "voiceReplies": "short",
+                "micDeviceId": null, "hotkey": "Ctrl+Space", "autostart": false, "startOnLaunch": false,
+                "instructions": "", "captions": true, "glow": true, "hudPosition": "center",
+                "idleMinutes": 10
+            })
+        );
+    }
+
+    #[test]
+    fn merge_is_partial_and_validated() {
+        let base = AppConfig::default();
+        let next = base.merged(&patch(json!({ "provider": "xai", "models": { "xai": "m" }, "future": 3 }))).unwrap();
+        assert_eq!(next.provider, Provider::Xai);
+        assert_eq!(next.models["xai"], "m");
+        assert_eq!(next.hotkey, base.hotkey);
+        assert!(base.merged(&patch(json!({ "speed": "warp" }))).is_err());
+        let cleared = next.merged(&patch(json!({ "models": {} }))).unwrap();
+        assert!(cleared.models.is_empty());
+    }
+
+    #[test]
+    fn load_survives_bad_fields_and_bad_files() {
+        let dir = std::env::temp_dir().join(format!("lowfly-config-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        fs::write(&file, r#"{"speed":"warp","captions":false,"unknown":1}"#).unwrap();
+        let config = load(&file);
+        assert_eq!(config.speed, Speed::Balanced);
+        assert!(!config.captions);
+        fs::write(&file, "{oops").unwrap();
+        assert_eq!(load(&file), AppConfig::default());
+        assert!(dir.join("config.json.broken").exists());
+        assert_eq!(load(&file), AppConfig::default());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

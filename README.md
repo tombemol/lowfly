@@ -1,3 +1,5 @@
+> **O LowFly atual, o aplicativo de voz 1.0 para Windows, está em [apps/desktop](apps/desktop/README.md).** O restante desta página descreve o motor antigo, que fica em `apps/lowfly`.
+
 # LowFly — Skydive para Windows
 
 [![Licença MIT](https://img.shields.io/badge/licen%C3%A7a-MIT-blue)](LICENSE)

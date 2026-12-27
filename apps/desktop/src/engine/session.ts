@@ -1,0 +1,905 @@
+// The live session: connects ears, brain, hands and HUD. One rule above all: it never gets stuck.
+import { activeModel, activeVoice, CATALOG } from "../providers/catalog.ts";
+import type { shell as realShell, on as realOn } from "../shared/bridge.ts";
+import {
+  DEFAULT_CONFIG,
+  type Action,
+  type ActResult,
+  type AppConfig,
+  type Brain,
+  type BrainOptions,
+  type ConfirmRequest,
+  type DesktopContext,
+  type Engine,
+  type EngineSnapshot,
+  type Net,
+  type ObserveOptions,
+  type Phase,
+  type ProviderId,
+  type ToolCall,
+  type ToolResult,
+} from "../shared/types.ts";
+import type { Mic, Player } from "./audio.ts";
+import { systemPrompt } from "./prompt.ts";
+import { describe, toAction, TOOLS } from "./tools.ts";
+
+export interface Deps {
+  shell: typeof realShell;
+  on: typeof realOn;
+  net: Net;
+  openMic(
+    deviceId: string | null,
+    rate: number,
+    onChunk: (pcm: Int16Array, loudness: number) => void,
+    onLost: () => void,
+  ): Promise<Mic>;
+  createPlayer(): Pick<
+    Player,
+    "enqueue" | "speak" | "clear" | "level" | "chime" | "playing" | "speakingLocally" | "onIdle"
+  >;
+  createBrain(options: BrainOptions & { provider: ProviderId }): Brain;
+}
+
+/** Tool calls in a row without a word from the user before LowFly stops and asks. */
+const MAX_STEPS = 60;
+const COUNTDOWN_MS = 3000;
+/** A question nobody answers is dropped, so the session can go idle. */
+const QUESTION_MS = 60000;
+const CONNECT_MS = 15000;
+/** The action label stays this long after a step, so chained steps do not flicker. */
+const LINGER_MS = 1500;
+
+const plain = (text: string) =>
+  text
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}' ]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const NO =
+  /\b(nao|cancela|cancelar|cancele|espera|perai|desiste|stop|cancel|do not|don't|dont|wait)\b|^no$|\bno (don't|stop|wait)\b|\bdeixa (pra la|para la|quieto|isso|assim)\b|^deixa$|^(para|pare|parar)( (tudo|isso|ai|agora|com isso|por favor))?$|\bpara (tudo|isso|ai|agora|com isso)\b/;
+const YES =
+  /\b(sim|pode|confirmo|confirma|confirmar|manda|mandar|envia|enviar|vai|isso|claro|ok|okay|beleza|bora|faz|faca|yes|yeah|yep|sure|go ahead|do it|si|dale)\b/;
+/** Money needs an explicit affirmative, never a question or bare mention of paying. */
+const YES_PAY = /\b(sim|confirmo|confirma|confirmar|pode pagar|yes|confirm|approve|go ahead)\b/;
+
+/** Words that correct the command instead of stopping it. */
+const FIX = /\b(errado|errei|na verdade|quer dizer|melhor nao|volta|corrige|outra coisa|wrong|actually|i mean)\b/;
+
+/** true: what was said over a running action means "stop" or "not that". Room noise and other talk are false. */
+export function wantsStop(text: string): boolean {
+  const said = plain(text);
+  return said !== "" && (NO.test(said) || FIX.test(said));
+}
+
+/** Spoken answer to a confirmation. null = the user is talking about something else. */
+export function spokenAnswer(text: string, kind: ConfirmRequest["kind"] = "other"): boolean | null {
+  const said = plain(text);
+  if (!said) return null;
+  if (NO.test(said)) return false;
+  if (kind === "pay" && text.trim().endsWith("?")) return null;
+  return (kind === "pay" ? YES_PAY : YES).test(said) ? true : null;
+}
+
+interface Pending {
+  request: ConfirmRequest;
+  callId: string;
+  /** The server withdrew the call because the user spoke. We still wait to understand what they said. */
+  withdrawn: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+  settle(ok: boolean): void;
+}
+
+export function createEngineWith(deps: Deps): Engine {
+  const { shell, on, net } = deps;
+  const listeners = new Set<() => void>();
+  let config: AppConfig = DEFAULT_CONFIG;
+  let snapshot: EngineSnapshot = {
+    phase: "off",
+    provider: config.provider,
+    providerName: CATALOG[config.provider].name,
+    model: activeModel(config).id,
+    muted: false,
+    typing: false,
+    userText: "",
+    modelText: "",
+    action: null,
+    confirm: null,
+    error: null,
+    usage: { inputTokens: 0, outputTokens: 0, usd: null, startedAt: null },
+  };
+
+  let player: ReturnType<Deps["createPlayer"]> | null = null;
+  let brain: Brain | null = null;
+  let mic: Mic | null = null;
+  let desktop: DesktopContext | null = null;
+  /** Grows with every start and stop; stale async work compares it and gives up. */
+  let epoch = 0;
+  let ready = false;
+  let micLevel = 0;
+
+  const queue: ToolCall[] = [];
+  const withdrawn = new Set<string>();
+  let working = false;
+  let runningId: string | null = null;
+  let pending: Pending | null = null;
+  let steps = 0;
+  let userActive = false;
+  /** The user just clicked a confirmation button on LowFly itself: not a takeover. */
+  let answeredAt = 0;
+  let lingerUntil = 0;
+  let awaitingUntil = 0;
+  let lastActivity = 0;
+  let phaseTimer: ReturnType<typeof setTimeout> | null = null;
+  /** An action the user approved by voice after the server had withdrawn its call: never do it twice. */
+  let justDone: { key: string; at: number; output: Record<string, unknown> } | null = null;
+  let waitingTexts: string[] = [];
+  /** This session started from typed input, so a missing mic must not abort it even after waitingTexts flushes. */
+  let startedTyped = false;
+  /** The user explicitly rejected a confirmation in the current batch. */
+  let confirmRejected = false;
+  /** What the user said since the running action began. */
+  let saidOver = "";
+  /** The running action was cut by a stop word or a correction. */
+  let stopAsked = false;
+  /** One-shot timers of this session. shutdown() clears them all. */
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const later = (run: () => void, ms: number) => {
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      run();
+    }, ms);
+    timers.add(timer);
+    return timer;
+  };
+
+  // Voice detection only decides when to refresh the screen; the server decides turns.
+  let noise = 0.1;
+  let loudChunks = 0;
+  let quietChunks = 0;
+  let voice = false;
+  let framing = false;
+  let lastFrameAt = 0;
+
+  const set = (patch: Partial<EngineSnapshot>) => {
+    let changed = false;
+    for (const key of Object.keys(patch) as (keyof EngineSnapshot)[]) {
+      if (snapshot[key] !== patch[key]) changed = true;
+    }
+    if (!changed) return;
+    snapshot = { ...snapshot, ...patch };
+    for (const listener of listeners) listener();
+  };
+
+  const log = (level: "info" | "warn" | "error", message: string) => void shell.log(level, message);
+
+  // ------------------------------------------------------------ phase
+
+  function currentPhase(): Phase {
+    if (snapshot.error) return "error";
+    if (!brain) return "off";
+    if (!ready) return "connecting";
+    if (pending) return "confirming";
+    const now = Date.now();
+    if (working || now < lingerUntil) return userActive && working && now > answeredAt + 1500 ? "yielding" : "acting";
+    if (player?.playing) return "speaking";
+    if (now < awaitingUntil) return "thinking";
+    return "listening";
+  }
+
+  function refresh() {
+    const phase = currentPhase();
+    if (phaseTimer) clearTimeout(phaseTimer);
+    phaseTimer = null;
+    const next = Math.max(lingerUntil, awaitingUntil) - Date.now();
+    if (brain && next > 0) phaseTimer = setTimeout(refresh, next + 20);
+    const before = snapshot.phase;
+    set({ phase, action: phase === "acting" || phase === "yielding" ? snapshot.action : null });
+    if (phase !== before) void shell.engineState(phase, snapshot.action ?? "").catch(() => {});
+  }
+
+  // ------------------------------------------------------------ screen
+
+  function frameOptions(): ObserveOptions {
+    const monitor = desktop?.monitor;
+    // Ultrawide screens get a wider picture, otherwise their text shrinks too much.
+    const aspect = monitor ? monitor.width / Math.max(1, monitor.height) : 16 / 9;
+    return { maxWidth: Math.round(Math.min(1680, Math.max(1280, 680 * aspect))), quality: 72 };
+  }
+
+  async function showScreen(force = false) {
+    if (framing || !brain) return;
+    framing = true;
+    const mine = epoch;
+    try {
+      const frame = await shell.observe({ ...frameOptions(), ifChanged: !force });
+      if (mine === epoch && brain && frame.jpeg) {
+        lastFrameAt = Date.now();
+        brain.sendFrame(frame.jpeg);
+      }
+    } catch (error) {
+      log("warn", `observe: ${String(error)}`);
+    } finally {
+      framing = false;
+    }
+  }
+
+  // ------------------------------------------------------------ microphone
+
+  function onChunk(pcm: Int16Array, loudness: number) {
+    if (!brain) return;
+    const deaf = snapshot.muted || player?.speakingLocally;
+    micLevel = snapshot.muted ? 0 : loudness;
+    if (deaf) pcm = new Int16Array(pcm.length);
+    if (ready) brain.sendAudio(pcm);
+    if (deaf) {
+      voice = false;
+      return;
+    }
+    const loud = loudness > noise + 0.14 && loudness > 0.22;
+    if (loud) {
+      loudChunks += 1;
+      quietChunks = 0;
+    } else {
+      noise += (loudness - noise) * (loudness < noise ? 0.2 : 0.01);
+      loudChunks = 0;
+      quietChunks += 1;
+    }
+    if (!voice && loudChunks >= 3) {
+      voice = true;
+      lastActivity = Date.now();
+      // The user started talking: make sure the model sees what they see. Hold a running countdown.
+      if (ready && !working) void showScreen();
+      if (pending?.request.autoAt && !pending.withdrawn) schedule(pending, 2600);
+    } else if (voice && quietChunks >= 14) {
+      voice = false;
+      if (ready && !working && !player?.playing) {
+        awaitingUntil = Date.now() + 4000;
+        refresh();
+      }
+    } else if (voice && ready && !working && Date.now() - lastFrameAt > 1500) void showScreen();
+    // Still talking: the countdown waits for the end of the sentence.
+    if (voice && pending?.request.autoAt && !pending.withdrawn && pending.request.autoAt - Date.now() < 1200)
+      schedule(pending, 2600);
+  }
+
+  // ------------------------------------------------------------ confirmations
+
+  function schedule(item: Pending, ms: number) {
+    if (item.timer) clearTimeout(item.timer);
+    item.request = { ...item.request, autoAt: Date.now() + ms, totalMs: Math.max(ms, item.request.totalMs) };
+    item.timer = setTimeout(() => item.settle(true), ms);
+    set({ confirm: item.request });
+  }
+
+  function confirm(call: ToolCall, risk: NonNullable<ActResult["risk"]>, action: Action): Promise<boolean> {
+    const english = config.language === "en-US";
+    const asks = config.confirm === "ask";
+    const titles = english
+      ? {
+          send: asks ? "Send this?" : "About to send",
+          delete: asks ? "Delete for good?" : "About to delete",
+          pay: "Go ahead with payment?",
+          other: asks ? "Go ahead?" : "About to run",
+        }
+      : {
+          send: asks ? "Posso enviar?" : "Vou enviar",
+          delete: asks ? "Posso apagar de vez?" : "Vou apagar de vez",
+          pay: "Posso pagar?",
+          other: asks ? "Posso continuar?" : "Vou continuar",
+        };
+    const detail = action.kind === "type" && action.text ? `“${action.text.slice(0, 140)}”` : risk.label;
+    return new Promise((resolve) => {
+      const item: Pending = {
+        request: {
+          id: `${call.id}-${Date.now()}`,
+          kind: risk.kind,
+          title: titles[risk.kind],
+          detail,
+          autoAt: null,
+          totalMs: COUNTDOWN_MS,
+        },
+        callId: call.id,
+        withdrawn: false,
+        timer: null,
+        settle(ok) {
+          if (pending !== item) return;
+          if (item.timer) clearTimeout(item.timer);
+          pending = null;
+          set({ confirm: null });
+          refresh();
+          resolve(ok);
+        },
+      };
+      pending?.settle(false);
+      pending = item;
+      // Payments never go ahead by themselves.
+      if (config.confirm === "countdown" && risk.kind !== "pay") schedule(item, COUNTDOWN_MS);
+      else {
+        item.timer = setTimeout(() => item.settle(false), QUESTION_MS);
+        set({ confirm: item.request });
+      }
+      refresh();
+    });
+  }
+
+  // ------------------------------------------------------------ hands
+
+  async function pump() {
+    if (working) return;
+    working = true;
+    const mine = epoch;
+    try {
+      while (queue.length && brain && mine === epoch) {
+        const batch = queue.splice(0);
+        const results: ToolResult[] = [];
+        let batchAborted = false;
+        for (const call of batch) {
+          if (withdrawn.has(call.id) || mine !== epoch) continue;
+          if (batchAborted) {
+            results.push({
+              id: call.id,
+              name: call.name,
+              output: { ok: false, detail: "Skipped because the user cancelled the previous action." },
+            });
+            continue;
+          }
+          runningId = call.id;
+          saidOver = "";
+          stopAsked = false;
+          confirmRejected = false;
+          const result = await perform(call);
+          // Set by tests/live/app.ts only.
+          (globalThis as { lowflyTrace?: unknown[] }).lowflyTrace?.push({ name: call.name, args: call.args, output: result.output });
+          results.push(result);
+          runningId = null;
+          if (confirmRejected) {
+            batchAborted = true;
+            batch.push(...queue.splice(0));
+          }
+        }
+        if (mine !== epoch || !brain) return;
+        const live = results.filter((result) => !withdrawn.has(result.id));
+        const cut = results.filter((result) => withdrawn.has(result.id));
+        if (cut.length) await tellCut(cut, mine);
+        if (mine !== epoch || !brain) return;
+        const last = live.at(-1);
+        if (!last) continue;
+        if (!last.image) {
+          try {
+            const frame = await shell.observe(frameOptions());
+            if (frame.jpeg) last.image = frame.jpeg;
+            lastFrameAt = Date.now();
+          } catch (error) {
+            log("warn", `observe: ${String(error)}`);
+          }
+        }
+        if (mine !== epoch || !brain) return;
+        if (last.image && !brain.attachesImages) brain.sendFrame(last.image);
+        brain.sendToolResults(live.filter((result) => !withdrawn.has(result.id)));
+      }
+    } finally {
+      if (mine === epoch) {
+        working = false;
+        runningId = null;
+        lingerUntil = Date.now() + LINGER_MS;
+        refresh();
+        if (queue.length) void pump();
+      }
+    }
+  }
+
+  /**
+   * The server withdrew these calls (the user or the room spoke over them), but the hands already ran them.
+   * A withdrawn call takes no tool result, so the model hears what happened as plain context.
+   */
+  async function tellCut(cut: ToolResult[], mine: number) {
+    const lines = cut.map((result) => `${result.name}: ${result.output.ok ? "done" : "not done"}. ${String(result.output.detail ?? "")}`);
+    const stopped = stopAsked;
+    try {
+      const frame = await shell.observe(frameOptions());
+      if (mine !== epoch || !brain) return;
+      if (frame.jpeg) {
+        lastFrameAt = Date.now();
+        brain.sendFrame(frame.jpeg);
+      }
+    } catch (error) {
+      log("warn", `observe: ${String(error)}`);
+    }
+    if (mine !== epoch || !brain) return;
+    log("info", `interrupted calls reported as context: ${cut.map((result) => result.name).join(", ")}`);
+    brain.sendText(
+      stopped
+        ? `[LowFly] The user interrupted to stop or correct you. State of the interrupted actions: ${lines.join(" ")} Do not continue the old task. Do what the user says now.`
+        : `[LowFly] You were interrupted by sound while acting, and these actions still ran to the end: ${lines.join(" ")} Do not repeat them. If the user asked for something else, do that. Otherwise continue the task from the current screen.`,
+    );
+  }
+
+  async function perform(call: ToolCall): Promise<ToolResult> {
+    const answer = (output: Record<string, unknown>, image?: string): ToolResult =>
+      image ? { id: call.id, name: call.name, output, image } : { id: call.id, name: call.name, output };
+    steps += 1;
+    lastActivity = Date.now();
+    if (steps > MAX_STEPS)
+      return answer({ ok: false, detail: "Too many steps in a row. Stop now and tell the user in one sentence where you are." });
+
+    const action = toAction(call.name, call.args);
+    if (typeof action === "string") return answer({ ok: false, detail: action });
+    if (action === null) {
+      if (call.name === "end_session") {
+        const mine = epoch;
+        later(() => mine === epoch && stop(), 1800);
+        return answer({ ok: true, detail: "LowFly turns off in a moment. Say goodbye in one or two words." });
+      }
+      return look(call, answer);
+    }
+
+    const key = JSON.stringify(action);
+    if (justDone && justDone.key === key && Date.now() - justDone.at < 12000) {
+      const { output } = justDone;
+      justDone = null;
+      return answer({ ...output, detail: `Already done after the user approved it: ${String(output.detail)}` });
+    }
+
+    set({ action: describe(action, config.language) });
+    refresh();
+    const mine = epoch;
+    try {
+      let result = await shell.act(config.confirm === "never" ? { ...action, approved: true } : action);
+      // The session ended while the hands were busy: never ask or act for a session that is gone.
+      if (mine !== epoch) return answer({ ok: false, detail: "The session ended." });
+      if (result.risk) {
+        // The call was withdrawn before the question came up: nobody is waiting for it, so nothing risky starts.
+        if (withdrawn.has(call.id))
+          return answer({ ok: false, detail: "Not done: it needs the user's approval and you were interrupted first. Ask again if they still want it." });
+        const yes = await confirm(call, result.risk, action);
+        if (!yes) {
+          confirmRejected = true;
+          return answer({ ok: false, detail: "The user cancelled this action. Do not retry it. Wait for what they want next." });
+        }
+        result = await shell.act({ ...action, approved: true });
+        if (result.ok) justDone = { key, at: Date.now(), output: report(result) };
+      }
+      if (action.kind === "system" && action.action === "lock" && result.ok) {
+        later(() => mine === epoch && stop(), 1200);
+      }
+      log("info", `${call.name} ok=${result.ok} source=${result.hit?.source ?? "-"} ms=${result.ms}`);
+      return answer(report(result));
+    } catch (error) {
+      log("error", `${call.name}: ${String(error)}`);
+      return answer({ ok: false, detail: String(error) });
+    }
+  }
+
+  function report(result: ActResult): Record<string, unknown> {
+    const output: Record<string, unknown> = { ok: result.ok, detail: result.detail };
+    if (result.window) output.active_window = result.window;
+    if (result.focused) output.focused = result.focused;
+    if (result.candidates?.length) output.closest_labels = result.candidates;
+    if (result.ok && !result.changed) output.note = "the screen looks the same as before";
+    if (result.yielded) output.user = "the user was using the mouse just now; check the new screen first";
+    return output;
+  }
+
+  async function look(
+    call: ToolCall,
+    answer: (output: Record<string, unknown>, image?: string) => ToolResult,
+  ): Promise<ToolResult> {
+    set({ action: describe("look", config.language) });
+    refresh();
+    const read = (name: string) => {
+      const value = Number(call.args[name] ?? Number.NaN);
+      return Number.isFinite(value) ? value : null;
+    };
+    let x = read("x");
+    let y = read("y");
+    let width = read("width");
+    let height = read("height");
+    if (x !== null && y !== null && width && height && desktop) {
+      // Some models answer in pixels.
+      if (x + width > 1010 || y + height > 1010) {
+        x = (x / desktop.monitor.width) * 1000;
+        width = (width / desktop.monitor.width) * 1000;
+        y = (y / desktop.monitor.height) * 1000;
+        height = (height / desktop.monitor.height) * 1000;
+      }
+    }
+    const zoom = x !== null && y !== null && width && height && (width < 900 || height < 900);
+    try {
+      const [items, frame] = await Promise.all([
+        shell.readScreen(70),
+        shell.observe(
+          zoom ? { region: { x: x!, y: y!, width: width!, height: height! }, maxWidth: 1280, quality: 82 } : frameOptions(),
+        ),
+      ]);
+      return answer(
+        {
+          ok: true,
+          detail: zoom
+            ? "Zoomed image attached. x and y in later calls still refer to the full screen."
+            : "Fresh screen attached.",
+          items: items.map((item) => `${item.role} "${item.name}" (${Math.round(item.x)},${Math.round(item.y)})`),
+        },
+        frame.jpeg ?? undefined,
+      );
+    } catch (error) {
+      return answer({ ok: false, detail: String(error) });
+    }
+  }
+
+  function dropWork() {
+    queue.length = 0;
+    pending?.settle(false);
+    void shell.actCancel().catch(() => {});
+  }
+
+  // ------------------------------------------------------------ life cycle
+
+  function fail(message: string, fix: "settings" | "retry" | "microphone" | null, detail = "") {
+    log("error", `${message}${detail ? ` | ${detail}` : ""}`);
+    shutdown();
+    set({ error: { message, fix } });
+    refresh();
+  }
+
+  function shutdown() {
+    epoch += 1;
+    const wasOn = brain !== null;
+    dropWork();
+    brain?.close();
+    brain = null;
+    mic?.close();
+    mic = null;
+    ready = false;
+    working = false;
+    runningId = null;
+    userActive = false;
+    answeredAt = 0;
+    voice = false;
+    micLevel = 0;
+    lingerUntil = 0;
+    awaitingUntil = 0;
+    waitingTexts = [];
+    startedTyped = false;
+    confirmRejected = false;
+    saidOver = "";
+    stopAsked = false;
+    for (const timer of timers) clearTimeout(timer);
+    timers.clear();
+    if (phaseTimer) clearTimeout(phaseTimer);
+    phaseTimer = null;
+    withdrawn.clear();
+    justDone = null;
+    player?.clear();
+    return wasOn;
+  }
+
+  async function start(): Promise<void> {
+    if (brain) return;
+    const mine = ++epoch;
+    set({ error: null, userText: "", modelText: "", action: null, confirm: null });
+    try {
+      config = await shell.configGet();
+    } catch (error) {
+      log("error", `config: ${String(error)}`);
+    }
+    if (mine !== epoch) return;
+    const provider = config.provider;
+    const model = activeModel(config);
+    desktop = await shell.desktopContext().catch(() => null);
+    if (mine !== epoch) return;
+    player ??= deps.createPlayer();
+    player.onIdle = refresh;
+    steps = 0;
+    lastActivity = Date.now();
+
+    const next = deps.createBrain({
+      provider,
+      model: model.id,
+      voice: activeVoice(config),
+      endpoint: config.endpoints[provider]?.trim() || null,
+      language: config.language,
+      systemPrompt: systemPrompt({
+        config,
+        providerName: CATALOG[provider].name,
+        model: model.label === model.id ? model.id : `${model.label} (${model.id})`,
+        desktop,
+      }),
+      tools: TOOLS,
+      net,
+      config,
+      events: {
+        ready() {
+          if (mine !== epoch) return;
+          const first = !ready;
+          ready = true;
+          log("info", `session ready provider=${provider} model=${model.id}`);
+          if (first) {
+            player?.chime("on");
+            void showScreen(true).then(() => {
+              for (const text of waitingTexts.splice(0)) brain?.sendText(text);
+            });
+          }
+          refresh();
+        },
+        userSpeaking(speaking) {
+          if (mine !== epoch) return;
+          lastActivity = Date.now();
+          if (!speaking) awaitingUntil = Date.now() + 6000;
+          refresh();
+        },
+        userText(text, final) {
+          if (mine !== epoch) return;
+          lastActivity = Date.now();
+          set({ userText: text, modelText: "" });
+          if (runningId && !pending) {
+            saidOver = text;
+            // A stop word or correction over a running action stops the hands right away, even without provider withdrawal.
+            if (!stopAsked && wantsStop(text)) {
+              stopAsked = true;
+              void shell.actCancel().catch(() => {});
+            }
+          }
+          if (pending) {
+            const item = pending;
+            const said = spokenAnswer(text, item.request.kind);
+            if (said === false || (said === true && final)) item.settle(said);
+            else if (said === true && item.request.kind !== "pay") {
+              // "pode..." may still become "pode cancelar"; payments always wait for a final explicit yes.
+              if (item.timer) clearTimeout(item.timer);
+              item.timer = setTimeout(() => item.settle(true), 900);
+            }
+            // Something else was asked: the old action is off the table.
+            else if (final && item.withdrawn) item.settle(false);
+          }
+          if (final) steps = 0;
+        },
+        modelText(text) {
+          if (mine !== epoch) return;
+          awaitingUntil = 0;
+          set({ modelText: text });
+        },
+        audio(pcm) {
+          if (mine !== epoch) return;
+          awaitingUntil = 0;
+          lastActivity = Date.now();
+          if (config.voiceReplies === "off") return;
+          player?.enqueue(pcm);
+          refresh();
+        },
+        speak(text) {
+          if (mine !== epoch) return;
+          awaitingUntil = 0;
+          if (config.voiceReplies !== "off") player?.speak(text, config.language);
+          refresh();
+        },
+        interrupted() {
+          if (mine !== epoch) return;
+          player?.clear();
+          refresh();
+        },
+        toolCalls(calls) {
+          if (mine !== epoch) return;
+          awaitingUntil = 0;
+          // A new call while a confirmation waits means the model moved on.
+          if (pending?.withdrawn) pending.settle(false);
+          queue.push(...calls);
+          void pump();
+          refresh();
+        },
+        toolCancelled(ids) {
+          if (mine !== epoch) return;
+          for (const id of ids) withdrawn.add(id);
+          if (pending && ids.includes(pending.callId)) {
+            // The user spoke over the question. Give the transcript a moment to say yes or no.
+            const item = pending;
+            item.withdrawn = true;
+            item.request = { ...item.request, autoAt: null };
+            set({ confirm: item.request });
+            if (item.timer) clearTimeout(item.timer);
+            item.timer = setTimeout(() => item.settle(false), 3500);
+            return;
+          }
+          // Room noise also interrupts the model. A harmless action that already began runs to the end;
+          // only a stop word or a correction cuts it. The model hears the outcome as context (tellCut).
+          if (runningId && ids.includes(runningId) && !stopAsked && wantsStop(saidOver)) {
+            stopAsked = true;
+            void shell.actCancel().catch(() => {});
+          }
+        },
+        turnEnd() {
+          if (mine !== epoch) return;
+          awaitingUntil = 0;
+          refresh();
+        },
+        usage(usage) {
+          if (mine !== epoch) return;
+          const before = snapshot.usage;
+          set({
+            usage: {
+              ...before,
+              inputTokens: before.inputTokens + usage.inputTokens,
+              outputTokens: before.outputTokens + usage.outputTokens,
+              usd: usage.usd === null ? before.usd : (before.usd ?? 0) + usage.usd,
+            },
+          });
+        },
+        failed(message, info) {
+          if (mine !== epoch) return;
+          fail(message, info.fix, info.detail);
+        },
+      },
+    });
+    brain = next;
+    set({
+      provider,
+      providerName: CATALOG[provider].name,
+      model: model.id,
+      usage: { inputTokens: 0, outputTokens: 0, usd: null, startedAt: Date.now() },
+    });
+    refresh();
+    log("info", `session start provider=${provider} model=${model.id}`);
+
+    void next.connect();
+    later(() => {
+      if (mine === epoch && !ready) fail("O provedor não respondeu. Confira a internet e tente de novo.", "retry");
+    }, CONNECT_MS);
+    try {
+      const opened = await deps.openMic(config.micDeviceId, next.inputRate, onChunk, () => {
+        if (mine === epoch) fail("O microfone foi desconectado.", "microphone");
+      });
+      if (mine !== epoch) opened.close();
+      else mic = opened;
+    } catch (error) {
+      if (mine !== epoch) return;
+      // Typed commands work without a microphone.
+      if (startedTyped || waitingTexts.length || snapshot.typing) log("warn", `mic: ${String(error)}`);
+      else fail(error instanceof Error ? error.message : String(error), "microphone");
+    }
+  }
+
+  function stop() {
+    const wasOn = shutdown();
+    if (wasOn) {
+      player?.chime("off");
+      log("info", "session stop");
+    }
+    set({ error: null, action: null, confirm: null, muted: false });
+    refresh();
+  }
+
+  async function restart() {
+    if (!brain) return;
+    shutdown();
+    await start();
+  }
+
+  // ------------------------------------------------------------ shell events
+
+  void on("hotkey-toggle", () => engine.toggle());
+  void on("escape", () => pending?.settle(false));
+  void on("panic-stop", () => {
+    log("info", "panic stop");
+    stop();
+  });
+  void on("takeover", ({ active }) => {
+    userActive = active;
+    refresh();
+  });
+  void on("secrets-changed", () => {
+    if (snapshot.error?.fix === "settings") {
+      set({ error: null });
+      refresh();
+    }
+  });
+  void on("config-changed", (next) => {
+    const before = config;
+    config = next;
+    if (!brain) {
+      set({ provider: next.provider, providerName: CATALOG[next.provider].name, model: activeModel(next).id });
+      if (snapshot.error?.fix === "settings") {
+        set({ error: null });
+        refresh();
+      }
+      return;
+    }
+    const identity = (c: AppConfig) =>
+      JSON.stringify([
+        c.provider,
+        activeModel(c).id,
+        activeVoice(c),
+        c.endpoints[c.provider] ?? "",
+        c.language,
+        c.voiceReplies,
+        c.micDeviceId,
+        c.stt,
+        c.sttEndpoint,
+      ]);
+    if (identity(before) !== identity(next)) void restart();
+  });
+  void shell
+    .configGet()
+    .then((loaded) => {
+      if (brain) return;
+      config = loaded;
+      set({ provider: loaded.provider, providerName: CATALOG[loaded.provider].name, model: activeModel(loaded).id });
+      if (loaded.startOnLaunch && loaded.onboarded) void start();
+    })
+    .catch(() => {});
+
+  const idle = setInterval(() => {
+    if (!brain || !config.idleMinutes || working || pending) return;
+    if (Date.now() - lastActivity > config.idleMinutes * 60000) {
+      log("info", "idle stop");
+      stop();
+    }
+  }, 5000);
+  // Lets Node finish when tests end.
+  (idle as { unref?: () => void }).unref?.();
+
+  const engine: Engine = {
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    levels: {
+      get mic() {
+        return micLevel;
+      },
+      get out() {
+        return player?.level() ?? 0;
+      },
+    },
+    start,
+    stop,
+    toggle() {
+      if (brain) stop();
+      else void start();
+    },
+    setMuted(muted) {
+      set({ muted });
+    },
+    setTyping(typing) {
+      set({ typing });
+    },
+    sendText(value) {
+      const text = value.trim();
+      if (!text) return;
+      lastActivity = Date.now();
+      steps = 0;
+      if (pending) {
+        const said = spokenAnswer(text, pending.request.kind);
+        if (said !== null) {
+          pending.settle(said);
+          return;
+        }
+        pending.settle(false);
+      }
+      set({ userText: text, modelText: "" });
+      if (!brain || !ready) {
+        waitingTexts.push(text);
+        if (!brain) {
+          startedTyped = true;
+          void start();
+        }
+        // start() clears the captions.
+        set({ userText: text });
+        return;
+      }
+      player?.clear();
+      awaitingUntil = Date.now() + 6000;
+      refresh();
+      void showScreen().then(() => brain?.sendText(text));
+    },
+    answerConfirm(id, ok) {
+      if (pending?.request.id === id) {
+        if (ok) answeredAt = Date.now();
+        pending.settle(ok);
+      }
+    },
+  };
+  return engine;
+}

@@ -1,0 +1,93 @@
+// Typed access to the Rust shell. Every window talks to Rust through this file only.
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  Action,
+  ActResult,
+  AppConfig,
+  AppInfo,
+  DesktopContext,
+  Frame,
+  HttpChunk,
+  HttpRequest,
+  HttpResponse,
+  Net,
+  ObserveOptions,
+  OverlayEvent,
+  Phase,
+  ProviderId,
+  ScreenItem,
+  SecretStatus,
+  WsEvent,
+} from "./types.ts";
+
+export const inTauri = "__TAURI_INTERNALS__" in globalThis;
+
+export const shell = {
+  configGet: () => invoke<AppConfig>("config_get"),
+  configSet: (patch: Partial<AppConfig>) => invoke<AppConfig>("config_set", { patch }),
+  secretSet: (provider: ProviderId, key: string) => invoke<void>("secret_set", { provider, key }),
+  secretDelete: (provider: ProviderId) => invoke<void>("secret_delete", { provider }),
+  secretStatus: () => invoke<SecretStatus>("secret_status"),
+  observe: (opts: ObserveOptions = {}) => invoke<Frame>("observe", { opts }),
+  act: (action: Action) => invoke<ActResult>("act", { action }),
+  actCancel: () => invoke<void>("act_cancel"),
+  readScreen: (maxItems = 80) => invoke<ScreenItem[]>("read_screen", { maxItems }),
+  desktopContext: () => invoke<DesktopContext>("desktop_context"),
+  engineState: (phase: Phase, label: string) => invoke<void>("engine_state", { phase, label }),
+  hudResize: (width: number, height: number) => invoke<void>("hud_resize", { width, height }),
+  hudTyping: (on: boolean) => invoke<void>("hud_typing", { on }),
+  openSettings: (tab?: string) => invoke<void>("open_settings", { tab: tab ?? null }),
+  quit: () => invoke<void>("quit_app"),
+  appInfo: () => invoke<AppInfo>("app_info"),
+  openExternal: (url: string) => invoke<void>("open_external", { url }),
+  log: (level: "info" | "warn" | "error", message: string) =>
+    inTauri ? invoke<void>("log_line", { level, message }).catch(() => {}) : Promise.resolve(),
+};
+
+export interface ShellEvents {
+  "hotkey-toggle": null;
+  "panic-stop": null;
+  /** Esc once, pressed in any window. */
+  escape: null;
+  takeover: { active: boolean };
+  "config-changed": AppConfig;
+  "secrets-changed": SecretStatus;
+  "settings-tab": string;
+  overlay: OverlayEvent;
+}
+
+export function on<K extends keyof ShellEvents>(
+  name: K,
+  handler: (payload: ShellEvents[K]) => void,
+): Promise<UnlistenFn> {
+  if (!inTauri) return Promise.resolve(() => {});
+  return listen<ShellEvents[K]>(name, (event) => handler(event.payload));
+}
+
+export const sendOverlay = (event: OverlayEvent) => emit("overlay", event);
+
+/** Sockets and HTTP go through Rust: custom headers, no CORS, and keys never reach the page. */
+export const net: Net = {
+  async socket(url, init, onEvent) {
+    const channel = new Channel<WsEvent>();
+    channel.onmessage = onEvent;
+    const id = await invoke<number>("ws_open", {
+      url,
+      headers: init.headers ?? {},
+      protocols: init.protocols ?? [],
+      onEvent: channel,
+    });
+    return {
+      send: (text) => void invoke("ws_send", { id, text }).catch(() => {}),
+      close: () => void invoke("ws_close", { id }).catch(() => {}),
+    };
+  },
+  request: (req: HttpRequest) => invoke<HttpResponse>("http_request", { req }),
+  async stream(req, onChunk) {
+    const channel = new Channel<HttpChunk>();
+    channel.onmessage = onChunk;
+    const id = await invoke<number>("http_stream", { req, onChunk: channel });
+    return { cancel: () => void invoke("http_cancel", { id }).catch(() => {}) };
+  },
+};
