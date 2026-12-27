@@ -31,6 +31,26 @@ pub fn build(
     }
 }
 
+fn routine_browser_tab(target: &str) -> bool {
+    let Ok(request) = serde_json::from_str::<serde_json::Value>(target) else {
+        return matches!(
+            target.trim().to_ascii_lowercase().as_str(),
+            "next" | "previous" | "new"
+        );
+    };
+    let Some(action) = request.get("action").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    match action {
+        "next" | "previous" | "new" => request.get("index").is_none_or(serde_json::Value::is_null),
+        "select" => request
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|index| (1..=8).contains(&index)),
+        _ => false,
+    }
+}
+
 impl Decider for CompositeDecider {
     fn addressability(&self, ctx: Ctx, transcript: String) -> Decision<AddressabilityVerdict> {
         self.addressability_with_context(ctx, transcript, Vec::new())
@@ -104,10 +124,26 @@ impl Decider for CompositeDecider {
             if ctx.execution_mode == ExecutionMode::Standard {
                 let routine = match &input.update {
                     Update::Ready(Action::Move { .. } | Action::Scroll { .. }) => true,
+                    Update::Ready(Action::Click {
+                        target: crate::models::Target::Element { .. },
+                        ..
+                    }) => true,
                     Update::Ready(Action::Text(text)) => {
                         editable == Some(true)
                             && !text.is_empty()
                             && !text.chars().any(char::is_control)
+                    }
+                    Update::SemanticAction { intent, .. }
+                        if ["launch_app", "focus_window", "open_url"]
+                            .iter()
+                            .any(|routine| intent.eq_ignore_ascii_case(routine)) =>
+                    {
+                        true
+                    }
+                    Update::SemanticAction { intent, target, .. }
+                        if intent.eq_ignore_ascii_case("browser_tab") =>
+                    {
+                        routine_browser_tab(target)
                     }
                     _ => false,
                 };
@@ -116,7 +152,7 @@ impl Decider for CompositeDecider {
                 }
                 ctx.deadline = ctx
                     .deadline
-                    .min(tokio::time::Instant::now() + Duration::from_millis(250));
+                    .min(tokio::time::Instant::now() + Duration::from_millis(1500));
             }
             let decision = remote.risk_escalation(ctx.clone(), input);
             match cancellable(&ctx, decision).await {

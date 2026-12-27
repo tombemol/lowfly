@@ -358,22 +358,60 @@ fn compare(before: &RgbaImage, after: &RgbaImage) -> Verdict {
     }
     let a = FrameSignature::new(before);
     let b = FrameSignature::new(after);
-    let delta: u64 = a
+    let changes: Vec<u8> = a
         .luma
         .iter()
         .zip(b.luma.iter())
-        .map(|(a, b)| u64::from(a.abs_diff(*b)))
-        .sum();
-    let mean = delta as f64 / a.luma.len() as f64;
-    let reason = format!("Mean luminance change {mean:.2}");
-    // Reserve a positive local verdict for a large transition on the 0..255 scale.
-    if mean >= 96.0 {
+        .map(|(a, b)| a.abs_diff(*b))
+        .collect();
+    let changed = changes.iter().filter(|delta| **delta >= 12).count();
+    let total_change: u64 = changes.iter().map(|delta| u64::from(*delta)).sum();
+    let mean = total_change as f64 / changes.len() as f64;
+    let changed_mean = if changed == 0 {
+        0.0
+    } else {
+        changes
+            .iter()
+            .filter(|delta| **delta >= 12)
+            .map(|delta| f64::from(*delta))
+            .sum::<f64>()
+            / changed as f64
+    };
+    let mut left = 256;
+    let mut top = 160;
+    let mut right = 0;
+    let mut bottom = 0;
+    for (index, delta) in changes.iter().enumerate() {
+        if *delta >= 12 {
+            let x = index % 256;
+            let y = index / 256;
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    let region_width = right.saturating_sub(left);
+    let region_height = bottom.saturating_sub(top);
+    let reason = format!(
+        "Mean luminance change {mean:.2}; {changed} changed cells ({region_width}x{region_height} region)"
+    );
+    // A real UI change is usually localized. Require a substantial changed
+    // region instead of an almost impossible full-frame luminance average.
+    if changed >= 64 && region_width >= 8 && region_height >= 8 && changed_mean >= 16.0 {
         Verdict::Confirmed { reason }
-    } else if delta == 0 {
+    } else if changed == 0 {
         Verdict::Contradicted { reason }
     } else {
         Verdict::Uncertain { reason }
     }
+}
+
+pub(crate) fn element_context(id: u32, elements: &[crate::som::SomElement]) -> Option<String> {
+    elements
+        .iter()
+        .find(|element| element.id == id)
+        .map(|element| format!("{} {}", element.role, element.name))
 }
 
 fn sensitive(text: &str) -> bool {
@@ -469,16 +507,49 @@ fn sensitive(text: &str) -> bool {
         .any(|word| text.contains(word))
 }
 
+pub(crate) fn sensitive_effect(text: &str) -> bool {
+    let text = normalized(text);
+    let filtered = text
+        .split_whitespace()
+        .filter(|word| {
+            !matches!(
+                *word,
+                "confirm" | "confirmar" | "confirma" | "confirme" | "unknown" | "reset"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    sensitive(&filtered)
+}
+
+fn closes_browser_tab(target: &str) -> bool {
+    if target.trim().eq_ignore_ascii_case("close") {
+        return true;
+    }
+    serde_json::from_str::<serde_json::Value>(target)
+        .ok()
+        .and_then(|request| {
+            request
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .is_some_and(|action| action.eq_ignore_ascii_case("close"))
+}
+
 fn risky(input: &RiskInput) -> bool {
     let target_risk = |target: &Target| match target {
         Target::Query(q) => q.trim().is_empty() || sensitive(q),
         Target::Point(p) => !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y),
-        Target::Element { label_hint, .. } => label_hint.as_deref().is_none_or(sensitive),
+        // Admission fills an absent hint from the observed role and name. A
+        // remaining None means the element was unavailable in that frame.
+        Target::Element { label_hint, .. } => label_hint.as_deref().map_or(true, sensitive),
     };
     let blank = || {
         input.frame.as_ref().is_some_and(|frame| {
             let luma = FrameSignature::new(frame).luma;
-            luma.iter().all(|v| *v == luma[0])
+            luma.first()
+                .is_some_and(|first| luma.iter().all(|value| value == first))
         })
     };
     match &input.update {
@@ -487,11 +558,22 @@ fn risky(input: &RiskInput) -> bool {
             target,
             expected_effect,
         } => {
+            let intent_key = intent.to_ascii_lowercase();
+            let expected_effect_is_sensitive = match intent.to_ascii_lowercase().as_str() {
+                "launch_app" | "focus_window" | "open_url" => sensitive_effect(expected_effect),
+                _ => sensitive(expected_effect),
+            };
+            let blank_is_sensitive = !matches!(
+                intent.to_ascii_lowercase().as_str(),
+                "launch_app" | "focus_window" | "open_url"
+            ) && blank();
             target.trim().is_empty()
-                || [intent, target, expected_effect]
-                    .iter()
-                    .any(|s| sensitive(s))
-                || blank()
+                || matches!(intent_key.as_str(), "close_window" | "close_tab")
+                || (intent_key == "browser_tab" && closes_browser_tab(target))
+                || sensitive(intent)
+                || sensitive(target)
+                || expected_effect_is_sensitive
+                || blank_is_sensitive
         }
         Update::Ready(action @ (Action::Move { target } | Action::Scroll { target, .. })) => {
             target_risk(target) || crate::control::ControlValidation::action(action).is_err()
@@ -534,7 +616,10 @@ mod ptbr_tests {
             local.classify("tira print", &[]),
             AddressabilityVerdict::Command
         );
-        assert_eq!(local.classify("Obrigado!", &[]), AddressabilityVerdict::Ignore);
+        assert_eq!(
+            local.classify("Obrigado!", &[]),
+            AddressabilityVerdict::Ignore
+        );
         assert_eq!(local.classify("Olá", &[]), AddressabilityVerdict::Ignore);
         assert!(sensitive("Excluir arquivo"));
         assert!(sensitive("Apague o arquivo"));
@@ -542,5 +627,87 @@ mod ptbr_tests {
         assert!(sensitive("Enviar pagamento"));
         assert!(sensitive("Confirme o pagamento"));
         assert!(sensitive("Envie o e-mail"));
+    }
+}
+
+#[cfg(test)]
+mod safety_regression_tests {
+    use super::*;
+
+    #[test]
+    fn native_navigation_ignores_generic_expected_effect_words_and_loading_splashes() {
+        let splash = Arc::new(RgbaImage::from_pixel(
+            64,
+            48,
+            image::Rgba([32, 32, 32, 255]),
+        ));
+        for (intent, target) in [
+            ("launch_app", "Notepad"),
+            ("focus_window", "Editor"),
+            ("open_url", "https://example.com"),
+        ] {
+            let input = RiskInput {
+                update: Update::SemanticAction {
+                    intent: intent.into(),
+                    target: target.into(),
+                    expected_effect:
+                        "The app may ask to confirm, allow access, reset an unknown setting".into(),
+                },
+                frame: Some(splash.clone()),
+            };
+            assert!(!risky(&input), "{intent}");
+        }
+        for update in [
+            Update::Ready(Action::Move {
+                target: Target::Point(crate::desktop::NormPoint { x: 0.5, y: 0.5 }),
+            }),
+            Update::Ready(Action::Scroll {
+                target: Target::Point(crate::desktop::NormPoint { x: 0.5, y: 0.5 }),
+                delta: 1,
+            }),
+        ] {
+            assert!(!risky(&RiskInput {
+                update,
+                frame: Some(splash.clone()),
+            }));
+        }
+    }
+
+    #[test]
+    fn native_navigation_still_escalates_password_and_destructive_effects() {
+        for effect in [
+            "enter the password",
+            "delete the selected file",
+            "pay the invoice",
+            "send the message",
+            "publish the page",
+        ] {
+            assert!(
+                risky(&RiskInput {
+                    update: Update::SemanticAction {
+                        intent: "launch_app".into(),
+                        target: "Notepad".into(),
+                        expected_effect: effect.into(),
+                    },
+                    frame: None,
+                }),
+                "{effect}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_ui_region_confirms_without_requiring_a_full_frame_luminance_shift() {
+        let before = RgbaImage::from_pixel(640, 480, image::Rgba([0, 0, 0, 255]));
+        let mut after = before.clone();
+        for y in 180..300 {
+            for x in 220..380 {
+                after.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        assert!(matches!(
+            compare(&before, &after),
+            Verdict::Confirmed { .. }
+        ));
     }
 }

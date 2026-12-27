@@ -4,7 +4,10 @@ pub mod support;
 use deskdive::{
     control::*,
     desktop::*,
-    models::{decider::Decision, *},
+    models::{
+        decider::{CompositeDecider, Decision},
+        *,
+    },
     overlay::{OverlayEvent, PillState},
     ui_copy::ERR_DRIFT_CANCELLED,
 };
@@ -679,6 +682,224 @@ impl Decider for EscalateAny {
     fn rerank_candidates(&self, _: Ctx, _: RerankInput) -> Decision<RerankVerdict> {
         unreachable!()
     }
+}
+
+struct RiskDeadlineProbe;
+impl Decider for RiskDeadlineProbe {
+    fn risk_escalation(&self, ctx: Ctx, _: RiskInput) -> Decision<RiskEscalation> {
+        assert!(
+            (Duration::from_secs(1)..=Duration::from_secs(2))
+                .contains(&(ctx.deadline - Instant::now()))
+        );
+        Box::pin(async { Ok(RiskEscalation::Allow) })
+    }
+    fn addressability(&self, _: Ctx, _: String) -> Decision<AddressabilityVerdict> {
+        unreachable!()
+    }
+    fn verify_frames(&self, _: Ctx, _: VerifyFramesInput) -> Decision<Verdict> {
+        unreachable!()
+    }
+    fn rerank_candidates(&self, _: Ctx, _: RerankInput) -> Decision<RerankVerdict> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn composite_risk_escalation_allows_remote_latency_up_to_1500ms() {
+    let decider = CompositeDecider::new(LocalDecider::default(), Some(Arc::new(RiskDeadlineProbe)));
+    let ctx = Ctx {
+        budget: None,
+        memory: Default::default(),
+        execution_mode: ExecutionMode::Standard,
+        command_origin: None,
+        session_id: "risk-deadline".into(),
+        generation_id: 1,
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancellation_token: CancellationToken::new(),
+    };
+    assert_eq!(
+        decider
+            .risk_escalation(
+                ctx,
+                RiskInput {
+                    update: support::query_click("File"),
+                    frame: None,
+                },
+            )
+            .await
+            .unwrap(),
+        RiskEscalation::Allow
+    );
+}
+
+fn element_click() -> Update {
+    Update::Ready(Action::Click {
+        target: Target::Element {
+            id: 1,
+            label_hint: None,
+        },
+        button: MouseButton::Left,
+        count: 1,
+    })
+}
+
+#[tokio::test]
+async fn element_target_risk_distinguishes_safe_and_sensitive_labels_in_standard_mode() {
+    let decider = CompositeDecider::new(LocalDecider::default(), Some(Arc::new(EscalateAny)));
+    let ctx = Ctx {
+        budget: None,
+        memory: Default::default(),
+        execution_mode: ExecutionMode::Standard,
+        command_origin: None,
+        session_id: "element-risk".into(),
+        generation_id: 1,
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancellation_token: CancellationToken::new(),
+    };
+    for label in ["Library", "BIBLIOTECA"] {
+        let update = Update::Ready(Action::Click {
+            target: Target::Element {
+                id: 1,
+                label_hint: Some(format!("button {label}")),
+            },
+            button: MouseButton::Left,
+            count: 1,
+        });
+        assert_eq!(
+            decider
+                .risk_escalation(
+                    ctx.clone(),
+                    RiskInput {
+                        update,
+                        frame: None,
+                    }
+                )
+                .await
+                .unwrap(),
+            RiskEscalation::Allow
+        );
+    }
+    assert_eq!(
+        decider
+            .risk_escalation(
+                ctx.clone(),
+                RiskInput {
+                    update: element_click(),
+                    frame: None,
+                },
+            )
+            .await
+            .unwrap(),
+        RiskEscalation::Review
+    );
+    for label in ["Pay", "Excluir", "Password"] {
+        let update = Update::Ready(Action::Click {
+            target: Target::Element {
+                id: 1,
+                label_hint: Some(label.into()),
+            },
+            button: MouseButton::Left,
+            count: 1,
+        });
+        assert_eq!(
+            decider
+                .risk_escalation(
+                    ctx.clone(),
+                    RiskInput {
+                        update,
+                        frame: None
+                    }
+                )
+                .await
+                .unwrap(),
+            RiskEscalation::Review,
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn locally_safe_semantic_navigation_bypasses_remote_review_but_close_still_escalates() {
+    let decider = CompositeDecider::new(LocalDecider::default(), Some(Arc::new(EscalateAny)));
+    let ctx = Ctx {
+        budget: None,
+        memory: Default::default(),
+        execution_mode: ExecutionMode::Standard,
+        command_origin: None,
+        session_id: "routine-navigation".into(),
+        generation_id: 1,
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancellation_token: CancellationToken::new(),
+    };
+    for update in [
+        Update::SemanticAction {
+            intent: "launch_app".into(),
+            target: "Calculator".into(),
+            expected_effect: "The app may ask to confirm or allow access to unknown settings"
+                .into(),
+        },
+        Update::SemanticAction {
+            intent: "focus_window".into(),
+            target: "Editor".into(),
+            expected_effect: "Window focus confirmed".into(),
+        },
+        Update::SemanticAction {
+            intent: "open_url".into(),
+            target: "https://example.com".into(),
+            expected_effect: "Open and allow the site".into(),
+        },
+        Update::SemanticAction {
+            intent: "browser_tab".into(),
+            target: r#"{"action":"next"}"#.into(),
+            expected_effect: "Switch tab".into(),
+        },
+        Update::SemanticAction {
+            intent: "browser_tab".into(),
+            target: r#"{"action":"previous"}"#.into(),
+            expected_effect: "Switch tab".into(),
+        },
+        Update::SemanticAction {
+            intent: "browser_tab".into(),
+            target: r#"{"action":"new"}"#.into(),
+            expected_effect: "New tab".into(),
+        },
+        Update::SemanticAction {
+            intent: "browser_tab".into(),
+            target: r#"{"action":"select","index":2}"#.into(),
+            expected_effect: "Select tab".into(),
+        },
+    ] {
+        assert_eq!(
+            decider
+                .risk_escalation(
+                    ctx.clone(),
+                    RiskInput {
+                        update,
+                        frame: None
+                    }
+                )
+                .await
+                .unwrap(),
+            RiskEscalation::Allow
+        );
+    }
+    assert_eq!(
+        decider
+            .risk_escalation(
+                ctx,
+                RiskInput {
+                    update: Update::SemanticAction {
+                        intent: "browser_tab".into(),
+                        target: r#"{"action":"close"}"#.into(),
+                        expected_effect: "Close the tab".into(),
+                    },
+                    frame: None,
+                },
+            )
+            .await
+            .unwrap(),
+        RiskEscalation::Review
+    );
 }
 
 #[tokio::test]
