@@ -45,6 +45,39 @@ SAFE_BRAIN_REPLY = "The controlled window sequence completed."
 MODEL_ID = "opera-control-mock"
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+CUSTOM_CANVAS_HTML = """<!doctype html>
+<meta charset="utf-8">
+<title>{token}-TAB-A</title>
+<style>
+  body {{ margin: 32px; font: 16px "Segoe UI", sans-serif; background: #f4f4f4; }}
+  canvas {{ display: block; width: 240px; height: 100px; background: #c00000; }}
+  #fallback {{ box-sizing: border-box; width: 240px; height: 60px; margin-top: 24px;
+    padding: 18px; background: #205080; color: white; outline: 2px solid #102030; }}
+</style>
+<canvas id="canvas-control" tabindex="0" aria-label="visual tile"></canvas>
+<div id="fallback" tabindex="0">Focusable custom control</div>
+<script>
+  const token = "{token}-TAB-A";
+  const canvas = document.getElementById("canvas-control");
+  const context = canvas.getContext("2d");
+  function paintCanvas(color) {{
+    context.fillStyle = color;
+    context.fillRect(0, 0, canvas.width, canvas.height);
+  }}
+  paintCanvas("#c00000");
+  canvas.addEventListener("click", () => {{
+    paintCanvas("#00a040");
+    canvas.dataset.clicked = "true";
+    document.title = token + "-CANVAS-CLICKED";
+  }});
+  const fallback = document.getElementById("fallback");
+  fallback.addEventListener("click", () => {{
+    fallback.style.background = "#00a040";
+    fallback.dataset.clicked = "true";
+    document.title = token + "-CANVAS-CLICKED-DIV-CLICKED";
+  }});
+</script>
+"""
 
 
 @dataclass(frozen=True)
@@ -82,6 +115,26 @@ def self_test_actions() -> list[PlannedAction]:
     ]
 
 
+def custom_canvas_html(token: str) -> str:
+    """Return a browser page with canvas and focusable div controls only."""
+    return CUSTOM_CANVAS_HTML.format(token=token)
+
+
+def custom_canvas_actions(
+    tools: list[dict[str, Any]], fixture: Any
+) -> list[PlannedAction]:
+    names = {tool.get("name") for tool in tools if isinstance(tool, dict)}
+    if not {"move", "click"}.issubset(names):
+        return []
+    canvas, fallback = fixture.custom_targets()
+    return [
+        PlannedAction("canvas_hover", "move", {"target": {"point": {"x": canvas[0], "y": canvas[1]}}}),
+        PlannedAction("canvas_click", "click", {"target": {"point": {"x": canvas[0], "y": canvas[1]}}}),
+        PlannedAction("div_hover", "move", {"target": {"point": {"x": fallback[0], "y": fallback[1]}}}),
+        PlannedAction("div_click", "click", {"target": {"point": {"x": fallback[0], "y": fallback[1]}}}),
+    ]
+
+
 class MockState:
     """Request summaries and deterministic actions; raw bodies and headers stay unrecorded."""
 
@@ -110,7 +163,8 @@ class MockState:
             names = {tool.get("name") for tool in tools}
             if self.action_factory is not None and not self.action_factory_used:
                 if not names.intersection({"semantic_action", "key", "browser_tab", "close_window"}):
-                    return None
+                    if not names.intersection({"move", "click"}):
+                        return None
                 try:
                     self.actions.extend(self.action_factory(tools))
                 except Exception as error:
@@ -228,6 +282,29 @@ def _tools_from_request(payload: dict[str, Any]) -> list[dict[str, Any]]:
         elif isinstance(item.get("name"), str):
             tools.append(item)
     return tools
+
+
+def _image_counts(payload: dict[str, Any]) -> tuple[int, int]:
+    total = 0
+    valid_jpeg = 0
+    for message in payload.get("messages", []):
+        if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+            continue
+        for part in message["content"]:
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            total += 1
+            image_url = part.get("image_url")
+            url = image_url.get("url") if isinstance(image_url, dict) else None
+            if not isinstance(url, str) or not url.startswith("data:image/jpeg;base64,"):
+                continue
+            try:
+                image = base64.b64decode(url.partition(",")[2], validate=True)
+            except (ValueError, base64.binascii.Error):
+                continue
+            if image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9"):
+                valid_jpeg += 1
+    return total, valid_jpeg
 
 
 def _sse_response(action: PlannedAction | None) -> bytes:
@@ -400,6 +477,7 @@ class BrainHandler(QuietHandler):
             if action is not None and action.function not in {tool.get("name") for tool in tools}:
                 self.state.record_error("unsupported_tool")
                 raise ValueError("mock action selected a tool not declared by LowFly")
+            image_count, valid_image_count = _image_counts(payload)
             self.state.record_request(
                 {
                     "path": self.path,
@@ -407,6 +485,8 @@ class BrainHandler(QuietHandler):
                     "stream": payload.get("stream"),
                     "message_count": len(payload["messages"]),
                     "tool_names": [tool["name"] for tool in tools],
+                    "image_count": image_count,
+                    "valid_image_count": valid_image_count,
                     "canary_in_body": CANARY_SECRET.encode("utf-8") in raw_body,
                     "action": action.operation if action else None,
                 }
@@ -706,6 +786,59 @@ class HarnessUnitTests(unittest.TestCase):
         self.assertNotIn(CANARY_SECRET, repr(state.snapshot("brain_requests")))
         self.assertEqual(state.snapshot("errors"), [])
 
+    def test_custom_canvas_and_focusable_div_use_mouse_actions_and_deliver_frames(self) -> None:
+        html = custom_canvas_html("LowFlyCustomUiSelfTest")
+        self.assertIn("<canvas", html.lower())
+        self.assertIn('<div id="fallback" tabindex="0">', html)
+        self.assertNotRegex(html, r"(?i)<\s*button\b")
+
+        class FixtureStub:
+            def custom_targets(self) -> tuple[tuple[float, float], tuple[float, float]]:
+                return (0.42, 0.31), (0.42, 0.48)
+
+        tools = [
+            {"type": "function", "function": {"name": "move"}},
+            {"type": "function", "function": {"name": "click"}},
+        ]
+        actions = custom_canvas_actions(_tools_from_request({"tools": tools}), FixtureStub())
+        self.assertEqual(
+            [action.operation for action in actions],
+            ["canvas_hover", "canvas_click", "div_hover", "div_click"],
+        )
+        self.assertEqual([action.function for action in actions], ["move", "click", "move", "click"])
+
+        state = MockState(actions)
+        tiny_jpeg = b"\xff\xd8\xff\xe0\x00\x02\xff\xd9"
+        image = "data:image/jpeg;base64," + base64.b64encode(tiny_jpeg).decode("ascii")
+        with running_server(state) as server:
+            for expected in actions:
+                payload = {
+                    "model": MODEL_ID,
+                    "stream": True,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "click the visible custom UI fixture"},
+                                {"type": "image_url", "image_url": {"url": image}},
+                            ],
+                        }
+                    ],
+                    "tools": tools,
+                }
+                status, _, response = _http_post(
+                    server.base_url + "/v1/chat/completions",
+                    json.dumps(payload).encode("utf-8"),
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(_sse_tool_call(response)[:2], (expected.function, expected.arguments))
+
+        requests = state.snapshot("brain_requests")
+        self.assertEqual(state.snapshot("served_actions"), [action.operation for action in actions])
+        self.assertTrue(all(request["image_count"] == 1 for request in requests))
+        self.assertTrue(all(request["valid_image_count"] == 1 for request in requests))
+        self.assertEqual(state.snapshot("errors"), [])
+
     def test_openai_mock_answers_nonstreaming_doctor_capability_probes(self) -> None:
         with running_server() as server:
             tools = [{"type": "function", "function": {"name": "ping"}}]
@@ -963,9 +1096,10 @@ def _wait_until(predicate: Callable[[], bool], timeout: float = 12) -> bool:
 class TestWindow:
     """A two-tab Tk fixture or a two-tab browser with a private temporary profile."""
 
-    def __init__(self, browser: str | None, temp_dir: Path) -> None:
+    def __init__(self, browser: str | None, temp_dir: Path, custom_canvas: bool = False) -> None:
         self.token = f"LowFlyControlFixture-{os.getpid()}-{int(time.time() * 1000)}"
         self.requested_browser = browser
+        self.custom_canvas = custom_canvas
         self.browser = browser if browser and _browser_path(browser) is not None else None
         self.browser_fallback = browser is not None and self.browser is None
         self.process: subprocess.Popen[Any] | None = None
@@ -979,10 +1113,12 @@ class TestWindow:
         self.html_dir.mkdir()
         self.tab_a = self.token + "-TAB-A"
         self.tab_b = self.token + "-TAB-B"
-        (self.html_dir / "tab-a.html").write_text(
-            f"<!doctype html><meta charset='utf-8'><title>{self.tab_a}</title><body><h1>{self.tab_a}</h1><p>Local test page A.</p></body>",
-            encoding="utf-8",
+        tab_a_html = (
+            custom_canvas_html(self.token)
+            if custom_canvas
+            else f"<!doctype html><meta charset='utf-8'><title>{self.tab_a}</title><body><h1>{self.tab_a}</h1><p>Local test page A.</p></body>"
         )
+        (self.html_dir / "tab-a.html").write_text(tab_a_html, encoding="utf-8")
         (self.html_dir / "tab-b.html").write_text(
             f"<!doctype html><meta charset='utf-8'><title>{self.tab_b}</title><body><h1>{self.tab_b}</h1><p>Local test page B.</p></body>",
             encoding="utf-8",
@@ -992,6 +1128,8 @@ class TestWindow:
                 executable = _browser_path(self.browser)
                 assert executable is not None
                 self._start_browser(executable)
+                if self.custom_canvas:
+                    self._position_custom_browser()
             else:
                 self._start_tk()
         except BaseException:
@@ -1077,6 +1215,83 @@ class TestWindow:
         if self.process.pid not in existing_pids:
             spawned_pids.add(self.process.pid)
         self.browser_pids = spawned_pids
+
+    def _position_custom_browser(self) -> None:
+        if os.name != "nt":
+            raise RuntimeError("--custom-canvas requires a Windows browser window")
+        windows = _windows_with_title(self.token)
+        if not windows:
+            raise RuntimeError("custom canvas browser window disappeared during setup")
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        hwnd = wintypes.HWND(windows[0][0])
+        if not user32.SetWindowPos(hwnd, None, 70, 70, 760, 560, 0x0040):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def custom_targets(self) -> tuple[tuple[float, float], tuple[float, float]]:
+        if not self.custom_canvas or self.browser is None or os.name != "nt":
+            raise RuntimeError("custom canvas coordinates require the live browser fixture")
+        windows = _windows_with_title(self.token)
+        if not windows:
+            raise RuntimeError("custom canvas browser window is not visible")
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetClientRect.restype = wintypes.BOOL
+        user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        user32.ClientToScreen.restype = wintypes.BOOL
+        user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        user32.GetSystemMetrics.restype = ctypes.c_int
+        hwnd = wintypes.HWND(windows[0][0])
+        client = wintypes.RECT()
+        origin = wintypes.POINT(0, 0)
+        if not user32.GetClientRect(hwnd, ctypes.byref(client)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if client.right - client.left < 350 or client.bottom - client.top < 260:
+            raise RuntimeError("custom canvas browser viewport is too small")
+
+        left = user32.GetSystemMetrics(76)
+        top = user32.GetSystemMetrics(77)
+        width = user32.GetSystemMetrics(78)
+        height = user32.GetSystemMetrics(79)
+        if width <= 1 or height <= 1:
+            raise RuntimeError("virtual desktop bounds are unavailable")
+
+        def normalized(client_x: int, client_y: int) -> tuple[float, float]:
+            screen_x = origin.x + client_x
+            screen_y = origin.y + client_y
+            return (
+                (screen_x - left) / (width - 1),
+                (screen_y - top) / (height - 1),
+            )
+
+        # The fixture stylesheet places the canvas at (32, 32), then the div
+        # 124 pixels below it. These points land well inside both hit regions.
+        canvas = normalized(32 + 120, 32 + 50)
+        fallback = normalized(32 + 120, 32 + 100 + 24 + 30)
+        return canvas, fallback
+
+    def custom_controls_clicked(self) -> bool:
+        if not self.custom_canvas:
+            return False
+        titles = [title for _, title, _ in _windows_with_title(self.token)]
+        return any("-CANVAS-CLICKED-DIV-CLICKED" in title for title in titles)
 
     def pump(self) -> None:
         if self.root is None or self.closed:
@@ -1209,8 +1424,15 @@ def _browser_action_arguments(
     return arguments
 
 
-def binary_actions(tools: list[dict[str, Any]], fixture: TestWindow, live_window: bool) -> list[PlannedAction]:
+def binary_actions(
+    tools: list[dict[str, Any]],
+    fixture: TestWindow,
+    live_window: bool,
+    custom_canvas: bool = False,
+) -> list[PlannedAction]:
     available = {tool.get("name"): tool for tool in tools if isinstance(tool.get("name"), str)}
+    if custom_canvas:
+        return custom_canvas_actions(list(available.values()), fixture)
     if "semantic_action" not in available:
         return []
     actions = [
@@ -1265,7 +1487,13 @@ def _assert_doctor_endpoint(report: dict[str, Any], endpoint: str) -> None:
         raise AssertionError(f"doctor did not confirm loopback Brain origin {origin}")
 
 
-def run_binary(binary: Path, browser: str | None, dry_run: bool, live_window: bool) -> int:
+def run_binary(
+    binary: Path,
+    browser: str | None,
+    dry_run: bool,
+    live_window: bool,
+    custom_canvas: bool = False,
+) -> int:
     if os.name != "nt":
         raise RuntimeError("--binary is a Windows desktop verification mode")
     binary = binary.expanduser().resolve()
@@ -1273,6 +1501,10 @@ def run_binary(binary: Path, browser: str | None, dry_run: bool, live_window: bo
         raise FileNotFoundError(f"LowFly binary not found: {binary}")
     if dry_run and live_window:
         raise ValueError("--dry-run and --live-window cannot be combined")
+    if custom_canvas and (dry_run or live_window):
+        raise ValueError("--custom-canvas cannot be combined with --dry-run or --live-window")
+    if custom_canvas and browser is None:
+        raise ValueError("--custom-canvas requires --browser opera, edge, or chrome")
 
     def _guard_live_action(action: PlannedAction) -> str | None:
         if live_window and action.operation in {"browser_tab", "close_test_tab", "close_window"}:
@@ -1281,17 +1513,19 @@ def run_binary(binary: Path, browser: str | None, dry_run: bool, live_window: bo
         return None
 
     state = MockState(
-        action_factory=lambda tools: binary_actions(tools, fixture, live_window),
+        action_factory=lambda tools: binary_actions(tools, fixture, live_window, custom_canvas),
         action_guard=_guard_live_action,
     )
     with tempfile.TemporaryDirectory(prefix="lowfly-opera-control-") as temp_name:
         temp_dir = Path(temp_name)
         isolated_home = temp_dir / "isolated-home"
         isolated_home.mkdir()
-        fixture = TestWindow(browser, temp_dir)
+        fixture = TestWindow(browser, temp_dir, custom_canvas)
         try:
             if fixture.browser_fallback:
                 print(f"{browser} not found; using a private two-tab Tk test window")
+            if custom_canvas and fixture.browser is None:
+                raise RuntimeError(f"{browser} was not found; a live Chromium browser is required for --custom-canvas")
             mode = "dry_run" if dry_run else "standard"
             with running_server(state) as brain:
                 endpoint = brain.base_url + "/v1"
@@ -1308,10 +1542,16 @@ def run_binary(binary: Path, browser: str | None, dry_run: bool, live_window: bo
                 doctor_report = parse_doctor_json(doctor_output)
                 _assert_doctor_endpoint(doctor_report, endpoint)
 
-                prompt = (
-                    f"Use only the controlled test window {fixture.token}. Focus it. "
-                    + ("Switch to the next test tab, close that test tab, then close the remaining test window." if live_window else "Do not change tabs or close the window.")
-                )
+                if custom_canvas:
+                    prompt = (
+                        f"Use only the custom UI page in {fixture.token}. Move onto the canvas tile and click it, "
+                        "then move onto the focusable div and click it. Do not use keyboard or window controls."
+                    )
+                else:
+                    prompt = (
+                        f"Use only the controlled test window {fixture.token}. Focus it. "
+                        + ("Switch to the next test tab, close that test tab, then close the remaining test window." if live_window else "Do not change tabs or close the window.")
+                    )
                 run_code, run_output = run_child(
                     [
                         str(binary),
@@ -1341,14 +1581,24 @@ def run_binary(binary: Path, browser: str | None, dry_run: bool, live_window: bo
                     raise AssertionError("LowFly action requests must use the streaming tool-call path")
                 if any(request["canary_in_body"] for request in requests):
                     raise AssertionError("fixture canary appeared in a Brain request")
+                if custom_canvas and not any(request["valid_image_count"] >= 1 for request in requests):
+                    raise AssertionError("custom UI screenshot was not delivered as a valid JPEG frame")
                 if state.snapshot("errors"):
                     raise AssertionError("MockBrain rejected a request")
                 served = state.snapshot("served_actions")
-                expected = ["focus_window"] if not live_window else ["focus_window", "browser_tab", "close_test_tab", "close_window"]
+                if custom_canvas:
+                    expected = ["canvas_hover", "canvas_click", "div_hover", "div_click"]
+                else:
+                    expected = ["focus_window"] if not live_window else ["focus_window", "browser_tab", "close_test_tab", "close_window"]
                 if served != expected:
                     raise AssertionError(f"MockBrain action sequence differed: {served!r} != {expected!r}")
 
-                if dry_run:
+                if custom_canvas:
+                    if not _wait_until(fixture.custom_controls_clicked, 6):
+                        raise AssertionError("canvas and focusable div did not both receive their clicks")
+                    print("custom canvas and focusable div: PASS (mouse moves and clicks executed)")
+                    print("desktop capture: PASS (a valid JPEG frame reached MockBrain)")
+                elif dry_run:
                     if not fixture.has_window():
                         raise AssertionError("dry-run unexpectedly closed the controlled fixture")
                     print("doctor --probe --json: PASS (loopback Brain check succeeded)")
@@ -1385,6 +1635,11 @@ def main(argv: list[str] | None = None) -> int:
     action_mode = parser.add_mutually_exclusive_group()
     action_mode.add_argument("--dry-run", action="store_true", help="configure LowFly with execution_mode = dry_run")
     action_mode.add_argument("--live-window", action="store_true", help="switch and close only the fixture's local test tabs")
+    action_mode.add_argument(
+        "--custom-canvas",
+        action="store_true",
+        help="exercise canvas and focusable div controls in a private browser window",
+    )
     args = parser.parse_args(argv)
     if sys.version_info < (3, 11):
         parser.error("Python 3.11 or later is required")
@@ -1393,7 +1648,13 @@ def main(argv: list[str] | None = None) -> int:
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if result.wasSuccessful() else 1
     try:
-        return run_binary(args.binary, args.browser, args.dry_run, args.live_window)
+        return run_binary(
+            args.binary,
+            args.browser,
+            args.dry_run,
+            args.live_window,
+            args.custom_canvas,
+        )
     except Exception as error:
         print(f"Browser/control verification failed: {error}", file=sys.stderr)
         return 1

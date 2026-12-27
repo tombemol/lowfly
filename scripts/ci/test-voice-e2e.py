@@ -33,7 +33,9 @@ import tomllib
 import tkinter as tk
 import unittest
 import wave
+import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -51,6 +53,149 @@ EXPECTED_PROMPT = (
     "Do not interact with it."
 )
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class GeminiLiveToolCall:
+    call_id: str
+    name: str
+    arguments: dict[str, object]
+
+
+@dataclass(frozen=True)
+class HistoryRecordFixture:
+    timestamp_ms: int
+    session_id: str
+    generation_id: int
+    turn_id: int
+    state: str
+    elapsed_ms: int
+    outcome: str | None = None
+    pause_reason: str | None = None
+    repeat_blocks: int = 0
+
+
+def _normalize_live_target(target: object) -> None:
+    if not isinstance(target, dict) or not isinstance(target.get("point"), dict):
+        return
+    point = target["point"]
+    x = point.get("x")
+    y = point.get("y")
+    if (
+        isinstance(x, bool)
+        or isinstance(y, bool)
+        or not isinstance(x, (int, float))
+        or not isinstance(y, (int, float))
+        or not 0 <= x <= 1_000
+        or not 0 <= y <= 1_000
+        or not math.isfinite(x)
+        or not math.isfinite(y)
+    ):
+        raise ValueError("Gemini Live points must use finite coordinates in [0,1000]")
+    point["x"] = x / 1_000
+    point["y"] = y / 1_000
+
+
+def parse_gemini_live_tool_calls(payload: str | dict[str, object]) -> list[GeminiLiveToolCall]:
+    """Parse the Live toolCall envelope and normalize Gemini's [0,1000] points."""
+    value = json.loads(payload) if isinstance(payload, str) else payload
+    tool_call = value.get("toolCall") if isinstance(value, dict) else None
+    calls = tool_call.get("functionCalls") if isinstance(tool_call, dict) else None
+    if not isinstance(calls, list) or not calls:
+        raise ValueError("Gemini Live payload needs a nonempty toolCall.functionCalls list")
+    parsed: list[GeminiLiveToolCall] = []
+    for call in calls:
+        if not isinstance(call, dict) or not isinstance(call.get("name"), str):
+            raise ValueError("Gemini Live function call is missing its name")
+        arguments = call.get("args", {})
+        if not isinstance(arguments, dict):
+            raise ValueError("Gemini Live function call arguments must be an object")
+        arguments = json.loads(json.dumps(arguments))
+
+        def normalize_nested(value: object) -> None:
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    if key in {"target", "from", "to"}:
+                        _normalize_live_target(child)
+                    normalize_nested(child)
+            elif isinstance(value, list):
+                for child in value:
+                    normalize_nested(child)
+
+        normalize_nested(arguments)
+        call_id = call.get("id", "")
+        if not isinstance(call_id, str):
+            raise ValueError("Gemini Live function call id must be a string")
+        parsed.append(GeminiLiveToolCall(call_id, call["name"], arguments))
+    return parsed
+
+
+def parse_history_record(payload: str | dict[str, object]) -> HistoryRecordFixture:
+    """Decode the privacy-safe HistoryRecord fields, including serde defaults."""
+    value = json.loads(payload) if isinstance(payload, str) else payload
+    if not isinstance(value, dict):
+        raise ValueError("HistoryRecord must be a JSON object")
+    fields = {
+        "timestamp_ms",
+        "session_id",
+        "generation_id",
+        "turn_id",
+        "state",
+        "elapsed_ms",
+        "steps",
+        "outcome",
+        "pause_reason",
+        "repeat_blocks",
+    }
+    if set(value) - fields:
+        raise ValueError("HistoryRecord contains unknown fields")
+    required = {"timestamp_ms", "session_id", "generation_id", "turn_id", "state", "elapsed_ms"}
+    if not required.issubset(value):
+        raise ValueError("HistoryRecord is missing required fields")
+    for name in ("timestamp_ms", "generation_id", "turn_id", "elapsed_ms"):
+        if isinstance(value[name], bool) or not isinstance(value[name], int) or value[name] < 0:
+            raise ValueError(f"HistoryRecord {name} must be a nonnegative integer")
+    session_id = value["session_id"]
+    if not isinstance(session_id, str):
+        raise ValueError("HistoryRecord session_id must be a UUID string")
+    try:
+        session_id = str(uuid.UUID(session_id))
+    except ValueError as error:
+        raise ValueError("HistoryRecord session_id must be a UUID string") from error
+    states = {"ready", "listening", "running", "paused", "editing", "reviewing", "terminated"}
+    state = value["state"]
+    if not isinstance(state, str) or state not in states:
+        raise ValueError("HistoryRecord state is invalid")
+    outcomes = {"completed", "planned", "applied_unverified", "cancelled", "failed", "stopped"}
+    outcome = value.get("outcome")
+    if outcome is not None and (not isinstance(outcome, str) or outcome not in outcomes):
+        raise ValueError("HistoryRecord outcome is invalid")
+    pause_reasons = {
+        "user_escape", "physical_takeover", "voice_cancel", "operator_paused", "stricter_mode",
+        "model_cancelled", "malformed_tool_limit", "transport_error", "deadline_exceeded",
+        "progress_stalled", "verify_exhausted", "spending_limit", "monitor_failed", "audio_error",
+        "desktop_error", "elevated_target", "review_timeout", "review_cancelled", "review_drift",
+        "other_error",
+    }
+    pause_reason = value.get("pause_reason")
+    if pause_reason is not None and (not isinstance(pause_reason, str) or pause_reason not in pause_reasons):
+        raise ValueError("HistoryRecord pause_reason is invalid")
+    repeat_blocks = value.get("repeat_blocks", 0)
+    if isinstance(repeat_blocks, bool) or not isinstance(repeat_blocks, int) or not 0 <= repeat_blocks <= 0xFFFF_FFFF:
+        raise ValueError("HistoryRecord repeat_blocks must be a u32")
+    if "steps" in value and not isinstance(value["steps"], list):
+        raise ValueError("HistoryRecord steps must be an array")
+    return HistoryRecordFixture(
+        timestamp_ms=value["timestamp_ms"],
+        session_id=session_id,
+        generation_id=value["generation_id"],
+        turn_id=value["turn_id"],
+        state=state,
+        elapsed_ms=value["elapsed_ms"],
+        outcome=outcome,
+        pause_reason=pause_reason,
+        repeat_blocks=repeat_blocks,
+    )
 
 
 class MockState:
@@ -594,6 +739,56 @@ def _get(url: str) -> tuple[int, bytes]:
 
 
 class HarnessUnitTests(unittest.TestCase):
+    def test_gemini_live_tool_payload_normalizes_1000_points_and_history_defaults(self) -> None:
+        payload = {
+            "toolCall": {
+                "functionCalls": [
+                    {
+                        "id": "live-move-1",
+                        "name": "move",
+                        "args": {"target": {"point": {"x": 500, "y": 250}}},
+                    },
+                    {
+                        "id": "live-click-2",
+                        "name": "click",
+                        "args": {"target": {"point": {"x": 1_000, "y": 0}}},
+                    },
+                ]
+            }
+        }
+        calls = parse_gemini_live_tool_calls(json.dumps(payload))
+        self.assertEqual([call.name for call in calls], ["move", "click"])
+        self.assertEqual(calls[0].arguments["target"]["point"], {"x": 0.5, "y": 0.25})  # type: ignore[index]
+        self.assertEqual(calls[1].arguments["target"]["point"], {"x": 1.0, "y": 0.0})  # type: ignore[index]
+        with self.assertRaises(ValueError):
+            parse_gemini_live_tool_calls(
+                {"toolCall": {"functionCalls": [{"name": "click", "args": {"target": {"point": {"x": 1001, "y": 0}}}}]}}
+            )
+
+        required_record = {
+            "timestamp_ms": 1_800_000_000_000,
+            "session_id": "11111111-2222-4333-8444-555555555555",
+            "generation_id": 7,
+            "turn_id": 3,
+            "state": "paused",
+            "elapsed_ms": 900,
+        }
+        legacy = parse_history_record(required_record)
+        self.assertIsNone(legacy.outcome)
+        self.assertIsNone(legacy.pause_reason)
+        self.assertEqual(legacy.repeat_blocks, 0)
+        extended = parse_history_record(
+            {
+                **required_record,
+                "outcome": "stopped",
+                "pause_reason": "elevated_target",
+                "repeat_blocks": 2,
+            }
+        )
+        self.assertEqual(extended.outcome, "stopped")
+        self.assertEqual(extended.pause_reason, "elevated_target")
+        self.assertEqual(extended.repeat_blocks, 2)
+
     def test_wav_generator_emits_16khz_mono_pcm16(self) -> None:
         payload = make_wav()
         self.assertTrue(payload.startswith(b"RIFF"))

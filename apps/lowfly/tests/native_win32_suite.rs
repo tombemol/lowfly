@@ -379,3 +379,622 @@ fn layered_window_swaps_red_blue_once_and_preserves_coverage() {
     win32_plan::copy_bgra(&mut dst, &[128, 0, 0, 128, 0, 0, 0, 0], 2, rect(0, 0, 2, 1));
     assert_eq!(dst, [0, 0, 128, 128, 0, 0, 0, 0]);
 }
+
+#[test]
+fn elevated_target_error_has_a_stable_uipi_display_and_variant() {
+    use deskdive::desktop::DesktopError;
+
+    let error = DesktopError::ElevatedTarget("window 0x1234".into());
+    assert_eq!(
+        error.to_string(),
+        "Target window requires higher privilege (UIPI): window 0x1234"
+    );
+    assert!(matches!(
+        error,
+        DesktopError::ElevatedTarget(target) if target == "window 0x1234"
+    ));
+}
+
+#[cfg(target_os = "windows")]
+mod native_mouse_tests {
+    use std::{
+        ffi::c_void,
+        mem::size_of,
+        ptr::{null, null_mut},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread::{self, JoinHandle},
+        time::Duration,
+    };
+
+    use deskdive::{
+        control::{Action, ControlConfig, Envelope, ResultMsg, Update, start_control},
+        desktop::{
+            CaptureRequest, DesktopBackend, DesktopError, InputKind, InputSource, MouseButton,
+            NormPoint, Rect, Win32Desktop,
+        },
+        models::{self, RoutingConfig, Target},
+        overlay::NoopOverlay,
+    };
+    use futures::{StreamExt, stream::BoxStream};
+    use windows_sys::{
+        Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+            Graphics::Gdi::{
+                BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect,
+                PAINTSTRUCT, UpdateWindow,
+            },
+            System::LibraryLoader::GetModuleHandleW,
+            UI::HiDpi::{
+                DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                SetThreadDpiAwarenessContext,
+            },
+            UI::WindowsAndMessaging::{
+                CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+                GW_CHILD, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW,
+                GetPhysicalCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, PostMessageW,
+                PostQuitMessage, RegisterClassExW, SW_SHOW, SetForegroundWindow,
+                SetPhysicalCursorPos, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE,
+                WM_DESTROY, WM_LBUTTONDOWN, WM_NCCREATE, WM_PAINT, WNDCLASSEXW, WS_EX_TOPMOST,
+                WS_OVERLAPPEDWINDOW, WindowFromPoint,
+            },
+        },
+        core::w,
+    };
+
+    const TARGET: RECT = RECT {
+        left: 70,
+        top: 70,
+        right: 270,
+        bottom: 180,
+    };
+
+    struct CursorRestore(POINT);
+
+    struct ThreadDpiRestore(DPI_AWARENESS_CONTEXT);
+
+    impl Drop for ThreadDpiRestore {
+        fn drop(&mut self) {
+            unsafe { SetThreadDpiAwarenessContext(self.0) };
+        }
+    }
+
+    impl CursorRestore {
+        fn new() -> Self {
+            let mut point = POINT::default();
+            assert_ne!(
+                unsafe { GetPhysicalCursorPos(&mut point) },
+                0,
+                "GetPhysicalCursorPos failed"
+            );
+            Self(point)
+        }
+    }
+
+    impl Drop for CursorRestore {
+        fn drop(&mut self) {
+            unsafe {
+                SetPhysicalCursorPos(self.0.x, self.0.y);
+            }
+        }
+    }
+
+    struct TargetState {
+        clicked: Arc<AtomicBool>,
+        color_changed: Arc<AtomicBool>,
+        down_received: Arc<AtomicBool>,
+        last_down_x: Arc<std::sync::atomic::AtomicI32>,
+        last_down_y: Arc<std::sync::atomic::AtomicI32>,
+    }
+
+    unsafe extern "system" fn target_window_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match message {
+            WM_NCCREATE => {
+                let create = unsafe { &*(lparam as *const CREATESTRUCTW) };
+                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize) };
+                1
+            }
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
+                let mut client = RECT::default();
+                unsafe { GetClientRect(hwnd, &mut client) };
+                let background = unsafe { CreateSolidBrush(0x00f4_f4f4) };
+                unsafe { FillRect(hdc, &client, background) };
+                unsafe { DeleteObject(background) };
+
+                let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TargetState };
+                if !state.is_null() {
+                    let color = if unsafe { (*state).color_changed.load(Ordering::Acquire) } {
+                        0x0000_c000
+                    } else {
+                        0x0000_00d0
+                    };
+                    let brush = unsafe { CreateSolidBrush(color) };
+                    unsafe { FillRect(hdc, &TARGET, brush) };
+                    unsafe { DeleteObject(brush) };
+                }
+                unsafe { EndPaint(hwnd, &paint) };
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam as u32 & 0xffff) as u16 as i16 as i32;
+                let y = ((lparam as u32 >> 16) & 0xffff) as u16 as i16 as i32;
+                let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TargetState };
+                if !state.is_null() {
+                    unsafe {
+                        (*state).down_received.store(true, Ordering::Release);
+                        (*state).last_down_x.store(x, Ordering::Release);
+                        (*state).last_down_y.store(y, Ordering::Release);
+                    }
+                }
+                if !state.is_null()
+                    && x >= TARGET.left
+                    && x < TARGET.right
+                    && y >= TARGET.top
+                    && y < TARGET.bottom
+                {
+                    unsafe {
+                        (*state).clicked.store(true, Ordering::Release);
+                        (*state).color_changed.store(true, Ordering::Release);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    0
+                } else {
+                    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+                }
+            }
+            WM_CLOSE => {
+                unsafe { DestroyWindow(hwnd) };
+                0
+            }
+            WM_DESTROY => {
+                unsafe { PostQuitMessage(0) };
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        }
+    }
+
+    struct NativeTargetWindow {
+        hwnd: isize,
+        clicked: Arc<AtomicBool>,
+        color_changed: Arc<AtomicBool>,
+        down_received: Arc<AtomicBool>,
+        last_down_x: Arc<std::sync::atomic::AtomicI32>,
+        last_down_y: Arc<std::sync::atomic::AtomicI32>,
+        click_at: (i32, i32),
+        sample_at: (i32, i32),
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl NativeTargetWindow {
+        fn new(screen: Rect) -> Self {
+            let clicked = Arc::new(AtomicBool::new(false));
+            let color_changed = Arc::new(AtomicBool::new(false));
+            let down_received = Arc::new(AtomicBool::new(false));
+            let last_down_x = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+            let last_down_y = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+            let (ready, created) = mpsc::sync_channel(1);
+            let thread_clicked = clicked.clone();
+            let thread_color = color_changed.clone();
+            let thread_down_received = down_received.clone();
+            let thread_last_down_x = last_down_x.clone();
+            let thread_last_down_y = last_down_y.clone();
+            let thread = thread::Builder::new()
+                .name("lowfly-owner-drawn-uipi-test".into())
+                .spawn(move || {
+                    let previous_dpi = unsafe {
+                        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                    };
+                    if previous_dpi.is_null() {
+                        let _ = ready.send(Err(std::io::Error::last_os_error().to_string()));
+                        return;
+                    }
+                    let _restore_dpi = ThreadDpiRestore(previous_dpi);
+                    let mut state = Box::new(TargetState {
+                        clicked: thread_clicked,
+                        color_changed: thread_color,
+                        down_received: thread_down_received,
+                        last_down_x: thread_last_down_x,
+                        last_down_y: thread_last_down_y,
+                    });
+                    let instance = unsafe { GetModuleHandleW(null()) };
+                    let class = WNDCLASSEXW {
+                        cbSize: size_of::<WNDCLASSEXW>() as u32,
+                        hInstance: instance,
+                        lpfnWndProc: Some(target_window_proc),
+                        lpszClassName: w!("LowFlyOwnerDrawnMouseUipiFixture"),
+                        ..Default::default()
+                    };
+                    if unsafe { RegisterClassExW(&class) } == 0 {
+                        let _ = ready.send(Err(std::io::Error::last_os_error().to_string()));
+                        return;
+                    }
+
+                    let x = screen.x + (screen.width as i32 - 420).max(0) / 2;
+                    let y = screen.y + (screen.height as i32 - 300).max(0) / 2;
+                    let hwnd = unsafe {
+                        CreateWindowExW(
+                            WS_EX_TOPMOST,
+                            class.lpszClassName,
+                            w!("LowFly owner-drawn mouse target"),
+                            WS_OVERLAPPEDWINDOW,
+                            x,
+                            y,
+                            420,
+                            300,
+                            null_mut(),
+                            null_mut(),
+                            instance,
+                            (&mut *state as *mut TargetState).cast::<c_void>(),
+                        )
+                    };
+                    if hwnd.is_null() {
+                        let _ = ready.send(Err(std::io::Error::last_os_error().to_string()));
+                        return;
+                    }
+                    unsafe {
+                        ShowWindow(hwnd, SW_SHOW);
+                        UpdateWindow(hwnd);
+                        SetForegroundWindow(hwnd);
+                    }
+                    let mut origin = POINT {
+                        x: (TARGET.left + TARGET.right) / 2,
+                        y: (TARGET.top + TARGET.bottom) / 2,
+                    };
+                    let mut sample = POINT {
+                        x: TARGET.left + 24,
+                        y: TARGET.top + 24,
+                    };
+                    let origin_ok = unsafe {
+                        windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin)
+                    };
+                    let sample_ok = unsafe {
+                        windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut sample)
+                    };
+                    if origin_ok == 0 || sample_ok == 0 {
+                        let _ = ready.send(Err(std::io::Error::last_os_error().to_string()));
+                        unsafe { DestroyWindow(hwnd) };
+                        return;
+                    }
+                    if ready
+                        .send(Ok((
+                            hwnd as isize,
+                            (origin.x, origin.y),
+                            (sample.x, sample.y),
+                        )))
+                        .is_err()
+                    {
+                        unsafe { DestroyWindow(hwnd) };
+                        return;
+                    }
+                    let mut message = windows_sys::Win32::UI::WindowsAndMessaging::MSG::default();
+                    while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
+                        unsafe {
+                            TranslateMessage(&message);
+                            DispatchMessageW(&message);
+                        }
+                    }
+                    drop(state);
+                })
+                .expect("could not create owner-drawn window thread");
+
+            let (hwnd, click_at, sample_at) = created
+                .recv_timeout(Duration::from_secs(5))
+                .expect("owner-drawn window thread did not initialize")
+                .expect("CreateWindowExW failed for owner-drawn target");
+            Self {
+                hwnd,
+                clicked,
+                color_changed,
+                down_received,
+                last_down_x,
+                last_down_y,
+                click_at,
+                sample_at,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for NativeTargetWindow {
+        fn drop(&mut self) {
+            unsafe { PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0) };
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn normalized(bounds: Rect, point: (i32, i32)) -> NormPoint {
+        NormPoint {
+            x: f64::from(point.0 - bounds.x) / f64::from(bounds.width),
+            y: f64::from(point.1 - bounds.y) / f64::from(bounds.height),
+        }
+    }
+
+    fn access_denied(error: &DesktopError) -> bool {
+        let message = error.to_string().to_ascii_lowercase();
+        message.contains("os error 5")
+            || message.contains("access denied")
+            || message.contains("acesso negado")
+    }
+
+    fn envelope(status: &deskdive::control::ControlStatus) -> Envelope {
+        Envelope {
+            session_id: status.session_id.clone(),
+            generation_id: status.generation_id,
+            scene_revision: status.scene_revision,
+            observation_id: status.observation_id,
+            seq: status.next_seq,
+            command_id: format!("native-win32-mouse-{}", status.next_seq),
+        }
+    }
+
+    async fn collect_hook_events(
+        events: &mut BoxStream<'static, Result<deskdive::desktop::InputEvent, DesktopError>>,
+    ) -> Vec<deskdive::desktop::InputEvent> {
+        let mut collected = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_millis(180), events.next()).await {
+                Ok(Some(Ok(event))) => collected.push(event),
+                Ok(Some(Err(error))) => panic!("WH_MOUSE_LL event stream failed: {error}"),
+                Ok(None) | Err(_) => break,
+            }
+        }
+        collected
+    }
+
+    fn uipi_error_for_integrity(target: u32, current: u32) -> Option<DesktopError> {
+        (target > current).then(|| {
+            DesktopError::ElevatedTarget(format!(
+                "target integrity {target:#x} exceeds caller integrity {current:#x}"
+            ))
+        })
+    }
+
+    #[test]
+    fn integrity_helper_classifies_higher_privilege_targets_without_uia_or_uac() {
+        const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
+        const HIGH_INTEGRITY_RID: u32 = 0x3000;
+        assert!(uipi_error_for_integrity(MEDIUM_INTEGRITY_RID, MEDIUM_INTEGRITY_RID).is_none());
+        let error = uipi_error_for_integrity(HIGH_INTEGRITY_RID, MEDIUM_INTEGRITY_RID)
+            .expect("higher-integrity non-UIA targets must be classified as UIPI-blocked");
+        assert!(matches!(error, DesktopError::ElevatedTarget(_)));
+        assert!(error.to_string().contains("UIPI"));
+    }
+
+    #[tokio::test]
+    async fn owner_drawn_hwnd_receives_real_sendinput_mouse_events_without_physical_takeover() {
+        let desktop = match Win32Desktop::new() {
+            Ok(desktop) => desktop,
+            Err(error) => {
+                eprintln!("interactive Windows desktop unavailable: {error}");
+                return;
+            }
+        };
+        if !desktop.capabilities().physical_input_monitoring {
+            eprintln!("WH_MOUSE_LL unavailable; skipping native synthetic-input assertion");
+            return;
+        }
+        let _restore_cursor = CursorRestore::new();
+        let screen = match desktop.observe(CaptureRequest::default()).await {
+            Ok(observation) => observation,
+            Err(error) => {
+                eprintln!("interactive Windows screen capture unavailable: {error}");
+                return;
+            }
+        };
+        let primary = screen
+            .monitors
+            .iter()
+            .find(|monitor| monitor.primary)
+            .or_else(|| screen.monitors.first())
+            .expect("Win32Desktop returned no monitors")
+            .bounds;
+        let target = NativeTargetWindow::new(primary);
+        assert!(
+            unsafe { GetWindow(target.hwnd as HWND, GW_CHILD) }.is_null(),
+            "fixture must be top-level"
+        );
+        assert!(
+            target.click_at.0 >= primary.x && target.click_at.0 < primary.x + primary.width as i32
+        );
+        assert!(
+            target.click_at.1 >= primary.y && target.click_at.1 < primary.y + primary.height as i32
+        );
+
+        let routes: RoutingConfig = toml::from_str(
+            "[routing]\nspeech = 'disabled'\nbrain = 'disabled'\nmotor = 'direct'\nverify = 'os'\n",
+        )
+        .unwrap();
+        let models = models::routing::build_models(&routes).unwrap();
+        let desktop = Arc::new(desktop);
+        let control = start_control(
+            ControlConfig::default(),
+            desktop.clone(),
+            Arc::new(NoopOverlay::new()),
+            None,
+            models,
+        )
+        .await
+        .unwrap();
+        let mut hook_events = desktop.events();
+        let observation = control.observe(CaptureRequest::default()).await.unwrap();
+        let sample = (
+            (target.sample_at.0 - observation.bounds.x) as u32,
+            (target.sample_at.1 - observation.bounds.y) as u32,
+        );
+        assert!(sample.0 < observation.frame.width() && sample.1 < observation.frame.height());
+        let before_pixel = *observation.frame.get_pixel(sample.0, sample.1);
+
+        let move_point = NormPoint { x: 0.86, y: 0.84 };
+        let status = control.status().await.unwrap();
+        let move_result = control
+            .submit(
+                envelope(&status),
+                Update::Ready(Action::Move {
+                    target: Target::Point(move_point),
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !matches!(move_result, ResultMsg::Nack { .. } | ResultMsg::Failed(_)),
+            "Action::Move failed: {move_result:?}"
+        );
+        let status = control.status().await.unwrap();
+        assert_ne!(status.state, deskdive::control::SessionState::Paused);
+        assert_eq!(status.pause_reason, None);
+        let after_move = match desktop.observe(CaptureRequest::default()).await {
+            Ok(observation) => observation,
+            Err(error) if access_denied(&error) => {
+                eprintln!(
+                    "interactive desktop input position is inaccessible; skipping HWND delivery assertions: {error}"
+                );
+                control.stop().await.unwrap();
+                return;
+            }
+            Err(error) => panic!("desktop stopped responding after synthetic move: {error}"),
+        };
+        if after_move.pointer.is_none() {
+            eprintln!(
+                "interactive desktop pointer is unavailable after synthetic move; skipping HWND delivery assertions"
+            );
+            control.stop().await.unwrap();
+            return;
+        }
+
+        let status = control.status().await.unwrap();
+        let click_result = control
+            .submit(
+                envelope(&status),
+                Update::Ready(Action::Click {
+                    target: Target::Point(normalized(observation.bounds, target.click_at)),
+                    button: MouseButton::Left,
+                    count: 1,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !matches!(click_result, ResultMsg::Nack { .. } | ResultMsg::Failed(_)),
+            "Action::Click failed: {click_result:?}"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !target.clicked.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if !target.clicked.load(Ordering::Acquire)
+            && matches!(&click_result, ResultMsg::AppliedUnverified { reason, .. } if reason.to_ascii_lowercase().contains("os error 5") || reason.to_ascii_lowercase().contains("acesso negado"))
+        {
+            eprintln!(
+                "interactive desktop denied post-input verification; skipping HWND delivery assertions"
+            );
+            control.stop().await.unwrap();
+            return;
+        }
+        if !target.clicked.load(Ordering::Acquire) {
+            let mut cursor = POINT::default();
+            let physical_cursor_read = unsafe { GetPhysicalCursorPos(&mut cursor) } != 0;
+            let mut logical_cursor = POINT::default();
+            let logical_cursor_read = unsafe { GetCursorPos(&mut logical_cursor) } != 0;
+            let hit = if physical_cursor_read {
+                Some(unsafe { WindowFromPoint(cursor) })
+            } else if logical_cursor_read {
+                Some(unsafe { WindowFromPoint(logical_cursor) })
+            } else {
+                None
+            };
+            let mut window_rect = RECT::default();
+            let rect_read = unsafe { GetWindowRect(target.hwnd as HWND, &mut window_rect) } != 0;
+            panic!(
+                "owner-drawn HWND did not receive WM_LBUTTONDOWN inside its target rectangle; physical_cursor=({},{}) read={} logical_cursor=({},{}) read={} hit={:?} expected_hwnd={:?} client_click={:?} down_received={} last_down=({}, {}) window_rect=({}, {}, {}, {}) read_rect={} move_result={:?} click_result={:?}",
+                cursor.x,
+                cursor.y,
+                physical_cursor_read,
+                logical_cursor.x,
+                logical_cursor.y,
+                logical_cursor_read,
+                hit,
+                target.hwnd as HWND,
+                target.click_at,
+                target.down_received.load(Ordering::Acquire),
+                target.last_down_x.load(Ordering::Acquire),
+                target.last_down_y.load(Ordering::Acquire),
+                window_rect.left,
+                window_rect.top,
+                window_rect.right,
+                window_rect.bottom,
+                rect_read,
+                move_result,
+                click_result,
+            );
+        }
+        assert!(target.color_changed.load(Ordering::Acquire));
+        let after = desktop.observe(CaptureRequest::default()).await.unwrap();
+        let after_pixel = *after.frame.get_pixel(sample.0, sample.1);
+        assert_ne!(
+            before_pixel, after_pixel,
+            "target box paint did not change after click"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let events = collect_hook_events(&mut hook_events).await;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.kind, InputKind::Motion { .. })),
+            "no glide movement reached WH_MOUSE_LL"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event.kind,
+                InputKind::Button {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    ..
+                }
+            )),
+            "left-down did not reach WH_MOUSE_LL"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event.kind,
+                InputKind::Button {
+                    button: MouseButton::Left,
+                    pressed: false,
+                    ..
+                }
+            )),
+            "left-up did not reach WH_MOUSE_LL"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.source == InputSource::Synthetic),
+            "a SendInput glide/click event was misclassified as physical: {events:?}"
+        );
+        let status = control.status().await.unwrap();
+        assert_ne!(
+            status.state,
+            deskdive::control::SessionState::Paused,
+            "synthetic mouse input triggered takeover"
+        );
+        assert_eq!(
+            status.pause_reason, None,
+            "synthetic mouse input recorded a pause reason"
+        );
+        control.stop().await.unwrap();
+    }
+}
