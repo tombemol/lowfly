@@ -84,7 +84,15 @@ impl CoordSpace {
         if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
             return None;
         }
+        if self == Self::Auto
+            && (x > 1.0 || y > 1.0)
+            && x.max(y) < 2.0
+            && (x.fract() != 0.0 || y.fract() != 0.0)
+        {
+            return None;
+        }
         let space = match self {
+            Self::Auto if inferred == Self::Norm01 => Self::Norm01,
             Self::Auto if x <= 1.0 && y <= 1.0 => Self::Norm01,
             // Once the model convention is known, never reinterpret an
             // out-of-frame pixel as a valid point in another space.
@@ -139,6 +147,22 @@ mod coordinate_tests {
         assert_eq!(
             CoordSpace::Auto.normalize(1001.0, 1.0, None, CoordSpace::Auto),
             None
+        );
+        assert_eq!(
+            CoordSpace::Auto.normalize(0.5, 1.01, None, CoordSpace::Norm1000),
+            None
+        );
+        assert_eq!(
+            CoordSpace::Auto.normalize(1.0, 1.01, None, CoordSpace::Norm1000),
+            None
+        );
+        assert_eq!(
+            CoordSpace::Auto.normalize(0.5, 1.0, None, CoordSpace::Norm01),
+            Some((0.5, 1.0))
+        );
+        assert_eq!(
+            CoordSpace::Auto.normalize(1.0, 1.0, None, CoordSpace::Norm01),
+            Some((1.0, 1.0))
         );
         assert_eq!(
             CoordSpace::SentPixels.normalize(1.0, 1.0, Some((0, 1)), CoordSpace::Auto),

@@ -267,13 +267,21 @@ pub(in crate::models) fn desktop_instruction_parts(
              Se o resultado já está visível, não repita a ação."
         }
     };
+    let click_target = tools
+        .iter()
+        .find(|tool| tool["name"] == "click")
+        .map(|tool| &tool["parameters"]["properties"]["target"]);
+    let direct_targets = click_target.is_some_and(|target| {
+        target.pointer("/properties/element_id").is_some()
+            && target.pointer("/properties/point").is_some()
+            && target.pointer("/properties/query").is_none()
+    });
+    let has_element_ids =
+        click_target.is_some_and(|target| target.pointer("/properties/element_id").is_some());
     // Grounded sessions declare only a query for click targets.
-    let targeting = if tools.iter().any(|tool| {
-        tool["name"] == "click"
-            && tool
-                .pointer("/parameters/properties/target/properties/element_id")
-                .is_some()
-    }) {
+    let targeting = if direct_targets {
+        r#"No modo Direct, se o controle pedido (botão, aba como BIBLIOTECA no Steam, menu ou item da interface) estiver visível na tela mas sem uma marca SoM numerada, aja imediatamente com move/click usando {"target":{"point":{"x":0.5,"y":0.5}}}. Coordenadas em [0,1] ou [0..1000] em target.point funcionam sem marca. Não responda apenas falando nem recuse. Só explique ou pergunte se o controle realmente estiver ausente, encoberto ou ambíguo entre controles idênticos. Nunca use query no modo Direct."#
+    } else if has_element_ids {
         "Para interagir com botões, campos, caixas de seleção, itens e abas, prefira o element_id \
          da marca SoM visível na captura atual. Só use coordenadas normalizadas em [0,1] \
          quando o alvo estiver claro e não tiver uma marca."

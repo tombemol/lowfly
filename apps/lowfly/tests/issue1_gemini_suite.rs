@@ -81,6 +81,28 @@ async fn adapter() -> (TcpListener, Arc<dyn Brain>) {
     (listener, brain)
 }
 
+async fn adapter_for_model(model: &str, motor: brain::MotorMode) -> (TcpListener, Arc<dyn Brain>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = ProfileConfig {
+        adapter: "gemini-live".into(),
+        model: Some(model.into()),
+        api_key_env: None,
+        language: None,
+        stream_sse: None,
+        endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
+        thinking: None,
+        reasoning_effort: None,
+        cache: None,
+        timeout_secs: None,
+        vision_max_edge: None,
+    };
+    let brain =
+        brain::build_with_vision(&profile, Some("fixture"), motor, brain::Vision::default())
+            .unwrap();
+
+    (listener, brain)
+}
+
 async fn live_setup(listener: &TcpListener) -> (Socket, Value) {
     let (stream, _) = timeout(Duration::from_secs(3), listener.accept())
         .await
@@ -121,6 +143,33 @@ struct Live {
 impl Live {
     async fn open() -> Self {
         Self::open_with_context(live_context("test")).await.0
+    }
+
+    async fn open_with_model(model: &str, motor: brain::MotorMode) -> Self {
+        let (listener, brain) = adapter_for_model(model, motor).await;
+        let (input, rx) = unbounded();
+        let (tx, mut events) = unbounded();
+        let mut output = brain.open(live_context("test"), rx.boxed());
+        tokio::spawn(async move {
+            while let Some(event) = output.next().await {
+                if tx.unbounded_send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        let (socket, declarations) = handshake(&listener).await;
+        if motor == brain::MotorMode::Direct {
+            assert!(matches!(
+                events.next().await,
+                Some(Ok(BrainEvent::EpochStarted { .. }))
+            ));
+        }
+        Self {
+            socket,
+            input,
+            events,
+            declarations,
+        }
     }
 
     async fn open_with_context(ctx: Ctx) -> (Self, TcpListener) {
@@ -168,9 +217,9 @@ impl Live {
 
     async fn accepted(&mut self, name: &str, args: Value, seq: u64) -> Update {
         self.call("retry", name, args).await;
-        let BrainEvent::Update { envelope, update } = self.events.next().await.unwrap().unwrap()
-        else {
-            panic!("expected a corrected tool call");
+        let event = self.events.next().await.unwrap().unwrap();
+        let BrainEvent::Update { envelope, update } = event else {
+            panic!("expected a corrected {name} tool call, got {event:?}");
         };
         assert_eq!(envelope.command_id, "retry");
         assert_eq!(envelope.seq, seq);
@@ -269,6 +318,62 @@ async fn live_accepts_exact_integral_numbers_and_unambiguous_queries() {
     assert_eq!(
         live.accepted("inspect", json!({"target":null}), 5).await,
         Update::Ready(Action::Inspect { target: None })
+    );
+}
+
+#[tokio::test]
+async fn gemini_4_live_normalizes_points_shorthands_and_integral_float_element_ids() {
+    let mut live = Live::open_with_model("gemini-4-live", brain::MotorMode::Direct).await;
+    assert_eq!(
+        live.accepted("click", json!({"target":{"point":{"x":500,"y":250}}}), 1,)
+            .await,
+        Update::Ready(Action::Click {
+            target: Target::Point(NormPoint { x: 0.5, y: 0.25 }),
+            button: MouseButton::Left,
+            count: 1,
+        })
+    );
+    assert_eq!(
+        live.accepted("move", json!({"target":{"x":750,"y":100}}), 2)
+            .await,
+        Update::Ready(Action::Move {
+            target: Target::Point(NormPoint { x: 0.75, y: 0.1 }),
+        })
+    );
+    assert_eq!(
+        live.accepted("click", json!({"point":{"x":250,"y":750}}), 3)
+            .await,
+        Update::Ready(Action::Click {
+            target: Target::Point(NormPoint { x: 0.25, y: 0.75 }),
+            button: MouseButton::Left,
+            count: 1,
+        })
+    );
+    assert_eq!(
+        live.accepted("click", json!({"target":{"element_id":2.0}}), 4)
+            .await,
+        Update::Ready(Action::Click {
+            target: Target::Element {
+                id: 2,
+                label_hint: None,
+            },
+            button: MouseButton::Left,
+            count: 1,
+        })
+    );
+
+    let mut direct = Live::open_with_model("gemini-4-live", brain::MotorMode::Direct).await;
+    direct
+        .call("bad", "click", json!({"target":{"query":"Save"}}))
+        .await;
+    let reply = receive(&mut direct.socket).await;
+    let response = &reply["toolResponse"]["functionResponses"][0]["response"];
+    assert_eq!(response["code"], "TARGET_MODE_MISMATCH");
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("normalized point")
     );
 }
 

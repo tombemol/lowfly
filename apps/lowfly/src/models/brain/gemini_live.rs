@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::{
-    ModelError, MotorMode, ProfileConfig, media, tools,
+    CoordSpace, ModelError, MotorMode, ProfileConfig, infer_coord_space, media, tools,
     transport::{Socket, Transport, invalid_response, receive_live as receive, send},
 };
 pub(in crate::models) use crate::models::exchange::interactive::Live;
@@ -177,6 +177,13 @@ impl InteractiveWire for GeminiLive {
         AudioPolicy::Continuous
     }
 
+    fn coord_space(&self) -> CoordSpace {
+        match infer_coord_space(&self.model) {
+            CoordSpace::Auto => CoordSpace::Norm01,
+            inferred => inferred,
+        }
+    }
+
     fn encode(&mut self, message: Outbound<'_>) -> Frames {
         match message {
             Outbound::Text(text) => json!({"realtimeInput":{"text":text}}),
@@ -228,14 +235,36 @@ impl InteractiveWire for GeminiLive {
             events.push(Event::Calls(
                 calls
                     .iter()
-                    .map(|call| ToolCall {
-                        id: call["id"].as_str().unwrap_or_default().into(),
-                        name: call["name"].as_str().unwrap_or_default().into(),
-                        args: Ok(call
+                    .map(|call| {
+                        let name = call["name"].as_str().unwrap_or_default().to_owned();
+                        let mut args = call
                             .get("args")
                             .filter(|v| !v.is_null())
                             .cloned()
-                            .unwrap_or_else(|| json!({}))),
+                            .unwrap_or_else(|| json!({}));
+                        let coord_space = self.coord_space();
+                        let canonicalize_shorthands = coord_space != CoordSpace::Norm01
+                            && matches!(
+                                name.as_str(),
+                                "action_block"
+                                    | "click"
+                                    | "drag"
+                                    | "inspect"
+                                    | "move"
+                                    | "observe"
+                                    | "scroll"
+                            );
+                        tools::normalize_coordinate_value(
+                            &mut args,
+                            coord_space,
+                            None,
+                            canonicalize_shorthands,
+                        );
+                        ToolCall {
+                            id: call["id"].as_str().unwrap_or_default().into(),
+                            name,
+                            args: Ok(args),
+                        }
                     })
                     .collect(),
             ));

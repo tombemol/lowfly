@@ -267,22 +267,18 @@ pub(in crate::models) fn normalize_coordinate_value(
     value: &mut Value,
     inferred: CoordSpace,
     sent_size: Option<(u32, u32)>,
-    _canonicalize_shorthands: bool,
+    canonicalize_shorthands: bool,
 ) {
-    let serialized = value.to_string();
-    let normalized = normalize_coordinate_arguments(&serialized, inferred, sent_size);
-    if let Ok(parsed) = serde_json::from_str::<Value>(&normalized) {
-        *value = parsed;
+    fn is_flat_point(value: &Value) -> bool {
+        value.as_object().is_some_and(|fields| {
+            fields.len() == 2
+                && fields.get("x").and_then(Value::as_f64).is_some()
+                && fields.get("y").and_then(Value::as_f64).is_some()
+        })
     }
-}
 
-pub(in crate::models) fn normalize_coordinate_arguments(
-    arguments: &str,
-    inferred: CoordSpace,
-    sent_size: Option<(u32, u32)>,
-) -> String {
-    fn normalize_target(target: &mut Value, inferred: CoordSpace, sent_size: Option<(u32, u32)>) {
-        let Some(point) = target.get_mut("point").and_then(Value::as_object_mut) else {
+    fn normalize_point(value: &mut Value, inferred: CoordSpace, sent_size: Option<(u32, u32)>) {
+        let Some(point) = value.as_object_mut() else {
             return;
         };
         let (Some(x), Some(y)) = (
@@ -297,29 +293,78 @@ pub(in crate::models) fn normalize_coordinate_arguments(
         }
     }
 
-    fn visit(value: &mut Value, inferred: CoordSpace, sent_size: Option<(u32, u32)>) {
+    fn visit(
+        value: &mut Value,
+        inferred: CoordSpace,
+        sent_size: Option<(u32, u32)>,
+        canonicalize_shorthands: bool,
+        action_args: bool,
+    ) {
         match value {
             Value::Object(fields) => {
-                for (key, child) in fields {
-                    if matches!(key.as_str(), "target" | "from" | "to") {
-                        normalize_target(child, inferred, sent_size);
+                if canonicalize_shorthands
+                    && action_args
+                    && !fields.contains_key("target")
+                    && fields.get("point").is_some_and(is_flat_point)
+                {
+                    let point = fields.remove("point").expect("checked point field");
+                    fields.insert("target".into(), json!({"point":point}));
+                }
+
+                for key in ["target", "from", "to"] {
+                    if !fields.get(key).is_some_and(is_flat_point) {
+                        continue;
                     }
-                    visit(child, inferred, sent_size);
+                    if let Some(point) = fields.get_mut(key) {
+                        normalize_point(point, inferred, sent_size);
+                    }
+                    if canonicalize_shorthands {
+                        let point = fields.remove(key).expect("checked shorthand field");
+                        fields.insert(key.into(), json!({"point":point}));
+                    }
+                }
+
+                for key in ["point", "center", "at"] {
+                    if let Some(point) = fields.get_mut(key) {
+                        normalize_point(point, inferred, sent_size);
+                    }
+                }
+                for (key, child) in fields {
+                    let action_args = matches!(
+                        key.as_str(),
+                        "click" | "inspect" | "move" | "observe" | "scroll"
+                    );
+                    visit(
+                        child,
+                        inferred,
+                        sent_size,
+                        canonicalize_shorthands,
+                        action_args,
+                    );
                 }
             }
             Value::Array(items) => {
                 for child in items {
-                    visit(child, inferred, sent_size);
+                    visit(child, inferred, sent_size, canonicalize_shorthands, false);
                 }
             }
             _ => {}
         }
     }
 
+    visit(value, inferred, sent_size, canonicalize_shorthands, true);
+}
+
+pub(in crate::models) fn normalize_coordinate_arguments(
+    arguments: &str,
+    inferred: CoordSpace,
+    sent_size: Option<(u32, u32)>,
+) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(arguments) else {
         return arguments.to_owned();
     };
-    visit(&mut value, inferred, sent_size);
+    let canonicalize_shorthands = matches!(inferred, CoordSpace::Norm1000 | CoordSpace::SentPixels);
+    normalize_coordinate_value(&mut value, inferred, sent_size, canonicalize_shorthands);
     value.to_string()
 }
 
@@ -355,6 +400,7 @@ pub(in crate::models) fn strip_additional_properties(value: &mut Value) {
 }
 
 const TARGET_ERROR: &str = r#"TARGET_MODE_MISMATCH: Use query only, e.g. {"query":"Save"}, or a current UI element ID, e.g. {"element_id":2}, for each target or drag endpoint. Omit coordinates."#;
+const DIRECT_TARGET_ERROR: &str = r#"TARGET_MODE_MISMATCH: Direct mode requires a current UI element_id or a normalized point such as {"point":{"x":0.5,"y":0.5}}."#;
 
 const TARGET_MODE_MISMATCH: &str = "TARGET_MODE_MISMATCH";
 
@@ -453,15 +499,25 @@ fn query_only(value: &Value) -> bool {
 fn element_only(value: &Value) -> bool {
     value.as_object().is_some_and(|fields| {
         fields.len() == 1
-            && fields
-                .get("element_id")
-                .and_then(Value::as_u64)
-                .is_some_and(|id| u32::try_from(id).is_ok())
+            && fields.get("element_id").is_some_and(|id| {
+                integer::<u32>(id, "element_id must be a positive 32-bit unsigned integer")
+                    .is_ok_and(|id| id > 0)
+            })
     })
 }
 
 fn grounded_target(value: &Value) -> bool {
     query_only(value) || element_only(value)
+}
+
+fn descriptive_query(value: &Value) -> bool {
+    let query = value.as_str().or_else(|| {
+        value
+            .as_object()
+            .filter(|fields| fields.len() == 1)
+            .and_then(|_| value["query"].as_str())
+    });
+    query.is_some_and(|query| !crate::models::motor::is_explicit_query(query))
 }
 
 fn check_block_mode(motor: super::MotorMode, steps: &Value) -> Result<(), ToolError> {
@@ -569,6 +625,22 @@ fn check_mode(motor: super::MotorMode, name: &str, args: &Value) -> Result<(), T
                 code: TARGET_MODE_MISMATCH,
             });
         }
+    } else if motor == super::MotorMode::Direct {
+        let has_descriptive_query = match name {
+            "action_block" => {
+                check_block_mode(motor, &args["steps"])?;
+                false
+            }
+            "drag" => descriptive_query(&args["from"]) || descriptive_query(&args["to"]),
+            "click" | "move" | "scroll" | "inspect" => descriptive_query(&args["target"]),
+            _ => false,
+        };
+        if has_descriptive_query {
+            return Err(ToolError {
+                error: invalid(DIRECT_TARGET_ERROR),
+                code: TARGET_MODE_MISMATCH,
+            });
+        }
     }
     Ok(())
 }
@@ -633,7 +705,7 @@ pub(in crate::models) fn checked(
             Some(Value::Bool(true)) => FinishOnSuccess::for_tool(name),
             Some(_) => return Err(invalid("finish_on_success must be a boolean").into()),
         };
-        let update = parse(name, &args).and_then(validated)?;
+        let update = parse(motor, name, &args).and_then(validated)?;
         check_fields(name, &args, chat)?;
         Ok((update, finish))
     };
@@ -708,6 +780,10 @@ fn integer<T: TryFrom<i128>>(value: &Value, expected: &str) -> Result<T, ModelEr
 }
 
 fn point(value: &Value, field: &str) -> Result<NormPoint, ModelError> {
+    let value = value
+        .get("point")
+        .filter(|point| point.is_object())
+        .unwrap_or(value);
     let axis = |key: &str| {
         value[key]
             .as_f64()
@@ -788,7 +864,7 @@ fn overlay_shape(value: &Value, index: usize) -> Result<OverlayShape, ModelError
     }
 }
 
-fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
+fn target(value: &Value, field: &str, motor: super::MotorMode) -> Result<Target, ModelError> {
     if let Some(query) = value.as_str() {
         let trimmed = query.trim();
         let stripped = trimmed
@@ -805,24 +881,35 @@ fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
         if let Some(p) = fields.get("point") {
             return point(p, &format!("{field}.point")).map(Target::Point);
         }
-        if let Some(id) = fields.get("element_id").and_then(Value::as_u64) {
-            let id = u32::try_from(id).map_err(|_| {
-                invalid(format!(
-                    "{field}.element_id must be a 32-bit unsigned integer"
-                ))
-            })?;
+        if let Some(raw_id) = fields.get("element_id") {
+            let id = integer::<u32>(
+                raw_id,
+                &format!("{field}.element_id must be a positive 32-bit unsigned integer"),
+            )?;
+            if id == 0 {
+                return Err(invalid(format!(
+                    "{field}.element_id must be a positive 32-bit unsigned integer"
+                )));
+            }
             return Ok(Target::Element {
                 id,
                 label_hint: None,
             });
         }
     }
-    Err(invalid(format!(
-        r#"{field} must contain exactly one of {{"query":"label"}}, {{"element_id":2}}, or {{"point":{{"x":0.5,"y":0.5}}}} with coordinates in [0,1]"#
-    )))
+    let expected = if motor == super::MotorMode::Direct {
+        format!(
+            r#"{field} must contain exactly one of {{"element_id":2}} or {{"point":{{"x":0.5,"y":0.5}}}} with normalized coordinates in [0,1]"#
+        )
+    } else {
+        format!(
+            r#"{field} must contain exactly one of {{"query":"label"}}, {{"element_id":2}}, or {{"point":{{"x":0.5,"y":0.5}}}} with coordinates in [0,1]"#
+        )
+    };
+    Err(invalid(expected))
 }
 
-fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
+fn parse(motor: super::MotorMode, name: &str, args: &Value) -> Result<Update, ModelError> {
     if !args.is_object() {
         return Err(invalid("Tool arguments must be a JSON object"));
     }
@@ -844,7 +931,7 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                         if let Some(body) = map.get_mut(variant).and_then(Value::as_object_mut)
                             && let Some(raw) = body.get("target")
                             && raw.is_string()
-                            && let Ok(Target::Query(q)) = target(raw, "target")
+                            && let Ok(Target::Query(q)) = target(raw, "target", motor)
                         {
                             body.insert("target".into(), json!({"query": q}));
                         }
@@ -938,10 +1025,10 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
         "stop" => Action::Stop,
         "clear" => Action::Clear,
         "move" => Action::Move {
-            target: target(&args["target"], "target")?,
+            target: target(&args["target"], "target", motor)?,
         },
         "click" => Action::Click {
-            target: target(&args["target"], "target")?,
+            target: target(&args["target"], "target", motor)?,
             button: match args.get("button") {
                 None | Some(Value::Null) => MouseButton::Left,
                 Some(value) => match value.as_str() {
@@ -957,11 +1044,11 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
             },
         },
         "drag" => Action::Drag {
-            from: target(&args["from"], "from")?,
-            to: target(&args["to"], "to")?,
+            from: target(&args["from"], "from", motor)?,
+            to: target(&args["to"], "to", motor)?,
         },
         "scroll" => Action::Scroll {
-            target: target(&args["target"], "target")?,
+            target: target(&args["target"], "target", motor)?,
             delta: integer(&args["delta"], "delta must be a signed 32-bit integer")?,
         },
         "key" => Action::Key {
@@ -973,7 +1060,7 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
             target: args
                 .get("target")
                 .filter(|v| !v.is_null())
-                .map(|v| target(v, "target"))
+                .map(|v| target(v, "target", motor))
                 .transpose()?,
         },
         "circle" => Action::Circle {
@@ -1323,6 +1410,37 @@ mod tests {
     }
 
     #[test]
+    fn element_ids_accept_integral_floats_and_reject_invalid_values() {
+        let (parsed, _) = checked(
+            super::super::MotorMode::Direct,
+            "click",
+            json!({"target":{"element_id":2.0}}),
+            false,
+        )
+        .unwrap_or_else(|failure| panic!("{}", failure.error));
+        assert!(matches!(
+            parsed,
+            Update::Ready(Action::Click {
+                target: Target::Element { id: 2, .. },
+                ..
+            })
+        ));
+
+        for element_id in [json!(2.5), json!(-1), json!(4294967296_u64), json!(0)] {
+            assert!(
+                checked(
+                    super::super::MotorMode::Direct,
+                    "click",
+                    json!({"target":{"element_id":element_id}}),
+                    false,
+                )
+                .is_err(),
+                "accepted element_id {element_id}"
+            );
+        }
+    }
+
+    #[test]
     fn coordinate_normalization_uses_provider_convention_and_sent_dimensions() {
         let normalized = |arguments, inferred, size| {
             let value: Value =
@@ -1365,5 +1483,44 @@ mod tests {
             ),
             (161.0, 10.0)
         );
+    }
+
+    #[test]
+    fn coordinate_normalization_covers_overlay_points_and_gemini_shorthands() {
+        let mut action = json!({
+            "target":{"x":500,"y":250},
+            "from":{"x":100,"y":250},
+            "to":{"x":700,"y":750}
+        });
+        normalize_coordinate_value(&mut action, CoordSpace::Norm1000, None, true);
+        assert_eq!(action["target"]["point"]["x"], 0.5);
+        assert_eq!(action["target"]["point"]["y"], 0.25);
+        assert_eq!(action["from"]["point"]["x"], 0.1);
+        assert_eq!(action["from"]["point"]["y"], 0.25);
+        assert_eq!(action["to"]["point"]["x"], 0.7);
+        assert_eq!(action["to"]["point"]["y"], 0.75);
+
+        let mut overlays = json!({
+            "center":{"x":500,"y":250},
+            "at":{"x":100,"y":250},
+            "shapes":[
+                {"circle":{"center":{"x":700,"y":750},"radius_px":8}},
+                {"arrow":{"from":{"x":300,"y":400},"to":{"x":900,"y":800}}},
+                {"label":{"at":{"x":250,"y":600},"text":"target"}}
+            ]
+        });
+        normalize_coordinate_value(&mut overlays, CoordSpace::Norm1000, None, false);
+        assert_eq!(overlays["center"]["x"], 0.5);
+        assert_eq!(overlays["center"]["y"], 0.25);
+        assert_eq!(overlays["at"]["x"], 0.1);
+        assert_eq!(overlays["shapes"][0]["circle"]["center"]["x"], 0.7);
+        assert_eq!(overlays["shapes"][1]["arrow"]["from"]["y"], 0.4);
+        assert_eq!(overlays["shapes"][1]["arrow"]["to"]["x"], 0.9);
+        assert_eq!(overlays["shapes"][2]["label"]["at"]["y"], 0.6);
+
+        let mut top_level = json!({"point":{"x":250,"y":750}});
+        normalize_coordinate_value(&mut top_level, CoordSpace::Norm1000, None, true);
+        assert_eq!(top_level["target"]["point"]["x"], 0.25);
+        assert_eq!(top_level["target"]["point"]["y"], 0.75);
     }
 }
