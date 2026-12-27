@@ -2021,6 +2021,9 @@ async fn listening_replays_only_the_requested_timestamp_on_the_canvas() {
                 state: SessionState::Listening,
                 elapsed_ms: 10,
                 steps: vec![step].try_into().unwrap(),
+                outcome: None,
+                pause_reason: None,
+                repeat_blocks: 0,
             }))
             .unwrap();
     }

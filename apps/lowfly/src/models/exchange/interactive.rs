@@ -128,6 +128,9 @@ pub(in crate::models) trait InteractiveWire: Send + Sync {
     fn cancel(&self, _id: &str) -> Option<Value> {
         None
     }
+    fn coord_space(&self) -> crate::models::brain::CoordSpace {
+        crate::models::brain::CoordSpace::Norm01
+    }
 }
 
 struct Connection {

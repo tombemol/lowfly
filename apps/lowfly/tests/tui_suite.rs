@@ -150,6 +150,9 @@ fn history_record(id: uuid::Uuid, ms: u64) -> HistoryRecord {
         }]
         .try_into()
         .unwrap(),
+        outcome: None,
+        pause_reason: None,
+        repeat_blocks: 0,
     }
 }
 fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale) {
@@ -164,6 +167,7 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
             review_id: None,
             execution_epoch: Default::default(),
             grant_owner: None,
+            pause_reason: None,
         },
         grant_owner: None,
         settings: RuntimeSettings {

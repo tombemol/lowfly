@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::control::SessionState;
+use crate::control::{CommandOutcome, PauseReason, SessionState};
 use crate::desktop::NormPoint;
 
 /// Numeric on the wire. Unknown versions require an explicit decoder.
@@ -130,6 +130,10 @@ impl TryFrom<Vec<HistoryStep>> for HistorySteps {
     }
 }
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 /// Metadata only. History has no free-form text or payload fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,4 +146,10 @@ pub struct HistoryRecord {
     pub elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "HistorySteps::is_empty")]
     pub steps: HistorySteps,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<CommandOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<PauseReason>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repeat_blocks: u32,
 }

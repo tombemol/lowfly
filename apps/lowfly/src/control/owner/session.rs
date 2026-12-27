@@ -522,6 +522,9 @@ impl Owner {
                         elapsed_ms: finished.duration_since(turn.started).as_millis() as u64,
                         steps: crate::telemetry::history::HistorySteps::try_from(turn.steps)
                             .expect("monotonic owner history"),
+                        outcome: None,
+                        pause_reason: None,
+                        repeat_blocks: 0,
                     };
                     if let Err(error) =
                         sink.record(crate::telemetry::TelemetryEvent::History(record))

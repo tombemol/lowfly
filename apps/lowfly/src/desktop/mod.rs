@@ -514,6 +514,8 @@ pub struct Receipt {
 pub enum DesktopError {
     #[error("Desktop unavailable: {0}")]
     Unavailable(String),
+    #[error("Target window requires higher privilege (UIPI): {0}")]
+    ElevatedTarget(String),
     #[error("Observation {0} no longer matches the display geometry")]
     StaleObservation(u64),
     #[error("Invalid input: {0}")]

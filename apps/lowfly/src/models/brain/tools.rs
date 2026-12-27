@@ -263,6 +263,19 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
     ]
 }
 
+pub(in crate::models) fn normalize_coordinate_value(
+    value: &mut Value,
+    inferred: CoordSpace,
+    sent_size: Option<(u32, u32)>,
+    _canonicalize_shorthands: bool,
+) {
+    let serialized = value.to_string();
+    let normalized = normalize_coordinate_arguments(&serialized, inferred, sent_size);
+    if let Ok(parsed) = serde_json::from_str::<Value>(&normalized) {
+        *value = parsed;
+    }
+}
+
 pub(in crate::models) fn normalize_coordinate_arguments(
     arguments: &str,
     inferred: CoordSpace,

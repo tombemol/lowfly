@@ -597,6 +597,13 @@ pub trait Overlay: Send + Sync {
     fn set_tray_availability(&self, _availability: crate::tray::TrayAvailability) {}
     fn set_quick_panel(&self, _panel: panel::QuickPanel) {}
     fn set_companion_outcome(&self, _outcome: crate::control::CommandOutcome) {}
+    fn set_pause_notice(
+        &self,
+        _reason: Option<crate::control::PauseReason>,
+        _detail: Option<&str>,
+    ) {
+    }
+    fn set_active_target(&self, _target: Option<HudTarget>) {}
     fn panel_actions(&self) -> BoxStream<'static, panel::PanelAction> {
         Box::pin(futures::stream::pending())
     }

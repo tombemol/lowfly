@@ -380,6 +380,43 @@ pub enum SessionEvent {
     Error(String),
 }
 
+/// Privacy-safe reason explaining why a session paused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseReason {
+    UserEscape,
+    PhysicalTakeover,
+    VoiceCancel,
+    OperatorPaused,
+    StricterMode,
+    ModelCancelled,
+    MalformedToolLimit,
+    TransportError,
+    DeadlineExceeded,
+    ProgressStalled,
+    VerifyExhausted,
+    SpendingLimit,
+    MonitorFailed,
+    AudioError,
+    DesktopError,
+    ElevatedTarget,
+    ReviewTimeout,
+    ReviewCancelled,
+    ReviewDrift,
+    OtherError,
+}
+
+impl PauseReason {
+    /// True when the pause resulted from a fault or safety stall rather than
+    /// deliberate user intervention.
+    pub fn is_fault(self) -> bool {
+        !matches!(
+            self,
+            Self::UserEscape | Self::PhysicalTakeover | Self::VoiceCancel | Self::OperatorPaused
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlStatus {
     pub state: SessionState,
@@ -393,6 +430,8 @@ pub struct ControlStatus {
     pub execution_epoch: ExecutionEpoch,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_owner: Option<GrantOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<PauseReason>,
 }
 
 #[derive(Clone, Debug)]

@@ -1960,6 +1960,9 @@ fn spatial_history_record_round_trips_and_misses_unknown_timestamps() {
             state: SessionState::Listening,
             elapsed_ms: 250,
             steps: steps.clone(),
+            outcome: None,
+            pause_reason: None,
+            repeat_blocks: 0,
         }))
         .unwrap();
 
