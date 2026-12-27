@@ -161,7 +161,12 @@ impl Connection {
 }
 
 const MAX_COALESCED_OBSERVATIONS: usize = 64;
-type EncodedFrame = (u64, u64, Result<Option<String>, ModelError>);
+type EncodedFrame = (
+    u64,
+    u64,
+    bool,
+    Result<Option<media::EncodedFrame>, ModelError>,
+);
 
 const IMAGE_BUDGET: u64 = 128;
 const CONTEXT_BUDGET: u64 = 96_000;
@@ -368,7 +373,11 @@ impl Live {
                     .front()
                     .is_some_and(|tool| tool.requires_observation)
                     && (session.latest.is_some() || !session.encoding.is_empty());
-                if (ready_frame.is_some() || waiting_for_post_tool_frame)
+                let forced_ready_frame =
+                    ready_frame.as_ref().is_some_and(|(_, _, force, _)| *force);
+                if ready_frame.is_some()
+                    && !forced_ready_frame
+                    && !waiting_for_post_tool_frame
                     && Instant::now() < next_frame
                 {
                     break;
@@ -425,7 +434,7 @@ impl Live {
                     tokio::task::consume_budget().await;
                     continue;
                 }
-                if let Some((id, revision, result)) = ready_frame.take() {
+                if let Some((id, revision, _force, result)) = ready_frame.take() {
                     let Some(data) = result? else {
                         session
                             .delivered(
@@ -443,7 +452,10 @@ impl Live {
                         session.admitted_capture = None;
                         break;
                     };
-                    connection.dispatch(&ctx, Outbound::Image(data)).await?;
+                    connection
+                        .dispatch(&ctx, Outbound::Image(data.base64))
+                        .await?;
+                    session.sent_size = Some((data.width, data.height));
                     session.gate.mark_sent(id);
                     session.admitted_capture = None;
                     session
@@ -742,6 +754,7 @@ struct Session {
     offer: Option<Instant>,
     granted: bool,
     gate: FrameGate,
+    sent_size: Option<(u32, u32)>,
     images: u64,
     usage: UsageMeter,
     audio: bool,
@@ -883,23 +896,27 @@ impl Session {
                 && self.scene.revision == revision;
             let frame = if annotate_som {
                 let som = crate::models::som_elements(&observation);
-                Arc::new(crate::som::annotate_frame(
-                    observation.frame.as_ref(),
-                    observation.bounds,
-                    &som,
-                ))
+                crate::som::annotate_frame(observation.frame.as_ref(), observation.bounds, &som)
             } else {
-                observation.frame.clone()
+                observation.frame.as_ref().clone()
             };
+            let mut frame = frame;
+            media::draw_pointer_reticle(
+                &mut frame,
+                observation.pointer.map(|pointer| pointer.point),
+            );
             self.encoding.push(
                 async move {
                     (
                         observation.observation_id,
                         revision,
+                        force,
                         if skip {
                             Ok(None)
                         } else {
-                            media::realtime_jpeg(frame, edge).await.map(Some)
+                            media::realtime_jpeg_sized(Arc::new(frame), edge)
+                                .await
+                                .map(Some)
                         },
                     )
                 }
@@ -1326,7 +1343,14 @@ impl Session {
                         self.awaiting_turn = true;
                     }
                 }
-                Event::SpeechStarted | Event::Interrupted if self.echo.allows_activity() => {
+                Event::SpeechStarted | Event::Interrupted
+                    if self.echo.allows_activity()
+                        || (matches!(event, Event::Interrupted)
+                            && matches!(destination, Destination::Brain(_))
+                            && (self.active_response.is_some()
+                                || !self.pending.is_empty()
+                                || !self.deferred_tools.is_empty())) =>
+                {
                     if let Destination::Speech(events) = destination {
                         if !self.speaking {
                             self.speaking = true;
@@ -1524,6 +1548,7 @@ impl Session {
         self.pending_audio_context = false;
         self.audio_context_sent = false;
         self.post_tool_context = None;
+        self.sent_size = None;
         self.scene = tools::Scene::default();
         self.gate = FrameGate::default();
     }
@@ -1576,7 +1601,20 @@ impl Session {
                 .into())
             } else {
                 args.map_err(tools::ToolError::from)
-                    .and_then(|args| tools::checked(self.motor, tool, args, false))
+                    .and_then(|mut args| {
+                        let coord_space = connection.wire.coord_space();
+                        if self.motor != MotorMode::Grounded
+                            && coord_space != crate::models::brain::CoordSpace::Norm01
+                        {
+                            tools::normalize_coordinate_value(
+                                &mut args,
+                                coord_space,
+                                self.sent_size,
+                                true,
+                            );
+                        }
+                        tools::checked(self.motor, tool, args, false)
+                    })
                     .map(|(update, _)| update)
             };
             batch.push((id, name, update));

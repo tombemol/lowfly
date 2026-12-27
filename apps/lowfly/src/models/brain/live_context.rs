@@ -10,8 +10,10 @@ use xxhash_rust::xxh3::xxh3_64;
 
 const MAX_TABS: usize = 8;
 const MAX_WINDOWS: usize = 8;
-const MAX_CONTROLS: usize = 32;
+const MAX_CONTROLS: usize = 64;
 const MAX_TEXT_CHARS: usize = 60;
+const MAX_CONTROL_TEXT_CHARS: usize = 48;
+const MAX_CONTROLS_CHARS: usize = 4_096;
 
 /// Desktop details to include as compact, observational context.
 pub(crate) struct LiveDesktopContext<'a> {
@@ -60,7 +62,7 @@ pub(crate) fn format_observation_context(
 ) -> Option<String> {
     let elements = crate::models::som_elements(observation);
     let header = format_active_window_line(observation);
-    if header.is_none() && elements.is_empty() {
+    if header.is_none() && elements.is_empty() && observation.pointer.is_none() {
         return None;
     }
     let live_summary = format_context(&LiveDesktopContext {
@@ -69,17 +71,26 @@ pub(crate) fn format_observation_context(
         tabs: &[],
         ui_elements: &elements,
     });
-    let header = header.unwrap_or_else(|| {
+    let has_header = header.is_some();
+    let mut rendered = header.unwrap_or_else(|| {
         "Desktop context (reference only): active foreground window app=\"unknown\", title=\"unknown\", id/HWND=\"unknown\".".to_owned()
     });
-    Some(
-        match live_summary
-            .filter(|extra| !elements.is_empty() && should_emit_context(extra_hash, extra))
-        {
-            Some(extra) => format!("{header}\n{extra}"),
-            None => header,
-        },
-    )
+    if elements.is_empty() && has_header {
+        rendered.push_str(" Visual content may contain controls that are not listed here.");
+    }
+    if let Some(pointer) = observation.pointer {
+        rendered.push_str(&format!(
+            " pointer=({:.3},{:.3}).",
+            pointer.point.x, pointer.point.y
+        ));
+    }
+    if let Some(extra) =
+        live_summary.filter(|extra| !elements.is_empty() && should_emit_context(extra_hash, extra))
+    {
+        rendered.push('\n');
+        rendered.push_str(&extra);
+    }
+    Some(rendered)
 }
 
 /// Render a short context block, or `None` when there is no desktop state.
@@ -143,34 +154,41 @@ pub(crate) fn format_context(ctx: &LiveDesktopContext<'_>) -> Option<String> {
         lines.push(format!("Windows: {windows}"));
     }
 
-    let controls = ctx
+    let mut controls = Vec::new();
+    let mut controls_chars = 0;
+    for element in ctx
         .ui_elements
         .iter()
         .filter(|element| element.interactive && element.enabled)
         .take(MAX_CONTROLS)
-        .map(|element| {
-            let mut flags = vec!["enabled"];
-            if element.focused {
-                flags.push("focused");
-            }
-            match element.editable {
-                Some(true) => flags.push("editable"),
-                Some(false) => flags.push("not-editable"),
-                None => {}
-            }
-            let flags = if flags.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", flags.join(", "))
-            };
-            format!(
-                "#{} {} {}{flags}",
-                element.id,
-                quoted_text(&element.role, MAX_TEXT_CHARS),
-                quoted_text(&element.name, MAX_TEXT_CHARS),
-            )
-        })
-        .collect::<Vec<_>>();
+    {
+        let mut flags = vec!["enabled"];
+        if element.focused {
+            flags.push("focused");
+        }
+        match element.editable {
+            Some(true) => flags.push("editable"),
+            Some(false) => flags.push("not-editable"),
+            None => {}
+        }
+        let flags = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join(", "))
+        };
+        let control = format!(
+            "#{} {} {}{flags}",
+            element.id,
+            quoted_text(&element.role, MAX_CONTROL_TEXT_CHARS),
+            quoted_text(&element.name, MAX_CONTROL_TEXT_CHARS),
+        );
+        let added_chars = control.len() + if controls.is_empty() { 0 } else { 3 };
+        if controls_chars + added_chars > MAX_CONTROLS_CHARS {
+            break;
+        }
+        controls_chars += added_chars;
+        controls.push(control);
+    }
     if !controls.is_empty() {
         lines.push(format!("Controls: {}", controls.join(" | ")));
     }
@@ -306,7 +324,7 @@ mod tests {
             .map(|index| (index, format!("Tab {index}"), index == 3))
             .collect();
         let windows: Vec<_> = (1..=10).map(focus_candidate).collect();
-        let controls: Vec<_> = (1..=60)
+        let controls: Vec<_> = (1..=80)
             .map(|index| control(index, format!("Control {index}")))
             .collect();
         let ctx = LiveDesktopContext {
@@ -321,8 +339,8 @@ mod tests {
         assert!(!rendered.contains("\"Tab 9\""));
         assert!(rendered.contains("\"window-8\" \"Window 8\""));
         assert!(!rendered.contains("\"window-9\""));
-        assert!(rendered.contains("#32 \"button\" \"Control 32\""));
-        assert!(!rendered.contains("#33 "));
+        assert!(rendered.contains("#64 \"button\" \"Control 64\""));
+        assert!(!rendered.contains("#65 "));
     }
 
     #[test]
@@ -351,7 +369,7 @@ mod tests {
 
     #[test]
     fn observation_context_omits_empty_observations_and_formats_present_windows() {
-        use crate::desktop::{Observation, UiElement};
+        use crate::desktop::{Observation, PointerState, UiElement};
         use std::sync::Arc;
         use tokio::time::Instant;
 
@@ -390,6 +408,30 @@ mod tests {
         let rendered = format_observation_context(&with_window, &mut hash).unwrap();
         assert!(rendered.contains("title=\"Settings\""));
         assert!(rendered.contains("#1 \"button\" \"Save\""));
+
+        let empty_with_pointer = Observation {
+            active_window: Some(window("Desktop")),
+            pointer: Some(PointerState {
+                point: crate::desktop::NormPoint { x: 0.25, y: 0.75 },
+                left: false,
+                right: false,
+                scroll: 0,
+            }),
+            ..Observation {
+                observation_id: 2,
+                captured_at: Instant::now(),
+                bounds,
+                frame: Arc::new(image::RgbaImage::new(20, 20)),
+                monitors: vec![],
+                active_window: None,
+                pointer: None,
+                ui_elements: vec![],
+                redacted_regions: vec![],
+            }
+        };
+        let rendered = format_observation_context(&empty_with_pointer, &mut hash).unwrap();
+        assert!(rendered.contains("Visual content may contain controls that are not listed here."));
+        assert!(rendered.contains("pointer=(0.250,0.750)"));
     }
 
     #[test]

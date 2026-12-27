@@ -2,8 +2,9 @@
 #[path = "../src/bench/live.rs"]
 mod grounder;
 
-use std::{process::Command, time::Duration};
+use std::{process::Command, sync::Arc, time::Duration};
 
+use base64::Engine;
 use deskdive::{
     control::{Action, ResultMsg, Timings, Update},
     desktop::Receipt,
@@ -45,6 +46,29 @@ fn models(profile: &str) -> ModelBundle {
 
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.
+}
+
+#[tokio::test]
+async fn live_screen_jpeg_reports_its_resized_dimensions() {
+    let encoded = deskdive::models::brain::jpeg_sized(
+        Arc::new(image::RgbaImage::from_pixel(
+            1920,
+            1080,
+            image::Rgba([48, 64, 80, 255]),
+        )),
+        1024,
+    )
+    .await
+    .unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&encoded.base64)
+        .unwrap();
+    let decoded = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((encoded.width, encoded.height), (1024, 576));
+    assert_eq!(
+        (decoded.width(), decoded.height()),
+        (encoded.width, encoded.height)
+    );
 }
 
 #[tokio::test]

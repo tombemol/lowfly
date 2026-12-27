@@ -6,7 +6,7 @@ pub mod support;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
     control::{Action, ResultMsg, Update},
-    desktop::{NormPoint, Observation, Rect},
+    desktop::{NormPoint, Observation, PointerState, Rect, WindowInfo},
     models::{
         Brain, BrainEvent, BrainInput, Ctx, ModelError, ProfileConfig, SpeechEvent, Target, brain,
         speech,
@@ -14,6 +14,7 @@ use deskdive::{
     overlay::OverlayShape,
 };
 use futures::{SinkExt, StreamExt, TryStreamExt, channel::mpsc::unbounded, stream};
+use image::GenericImageView;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -1518,6 +1519,96 @@ async fn live_brain_accepts_one_genuine_interruption_and_rejects_invalid_pcm() {
 }
 
 #[tokio::test]
+async fn live_post_tool_frame_dispatches_immediately_with_pointer_context() {
+    let (mut ws, tx, mut events) = live_with_first_frame().await;
+    send(
+        &mut ws,
+        json!({"toolCall":{"functionCalls":[{
+            "id":"post-tool","name":"text","args":{"text":"done"}
+        }]}}),
+    )
+    .await;
+    assert!(matches!(
+        events.next().await.unwrap().unwrap(),
+        BrainEvent::Update { .. }
+    ));
+    let client = tokio::spawn(async move { events.try_collect::<Vec<_>>().await.unwrap() });
+
+    let original = Arc::new(image::RgbaImage::from_pixel(
+        64,
+        48,
+        image::Rgba([80, 80, 80, 255]),
+    ));
+    tx.unbounded_send(BrainInput::Observation {
+        observation: Observation {
+            observation_id: 22,
+            captured_at: Instant::now(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 48,
+            },
+            frame: Arc::clone(&original),
+            monitors: vec![],
+            active_window: Some(WindowInfo {
+                id: "window-1".into(),
+                title: "Settings".into(),
+                app: Some("settings.exe".into()),
+                editable: None,
+                bounds: None,
+                process_id: None,
+                process_start_time: None,
+            }),
+            pointer: Some(PointerState {
+                point: NormPoint { x: 0.5, y: 0.5 },
+                left: false,
+                right: false,
+                scroll: 0,
+            }),
+            ui_elements: vec![],
+            redacted_regions: vec![],
+        },
+        scene_revision: 14,
+    })
+    .unwrap();
+    tx.unbounded_send(tool_result("post-tool")).unwrap();
+
+    let started = Instant::now();
+    let video = tokio::time::timeout(Duration::from_millis(800), receive(&mut ws))
+        .await
+        .expect("post-tool screenshots should bypass the ambient one-second cadence");
+    assert!(started.elapsed() < Duration::from_millis(800));
+    let jpeg = STANDARD
+        .decode(video["realtimeInput"]["video"]["data"].as_str().unwrap())
+        .unwrap();
+    let decoded = image::load_from_memory(&jpeg).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (64, 48));
+    let center = decoded.get_pixel(32, 24);
+    let background = decoded.get_pixel(5, 5);
+    assert!(center[0] > background[0].saturating_add(80));
+    assert_eq!(*original.get_pixel(32, 24), image::Rgba([80, 80, 80, 255]));
+
+    let context = tokio::time::timeout(Duration::from_millis(250), receive(&mut ws))
+        .await
+        .expect("post-tool context should follow its screenshot");
+    let context_text = context["realtimeInput"]["text"].as_str().unwrap();
+    assert!(context_text.contains("pointer=(0.500,0.500)"));
+    assert!(context_text.contains("Visual content may contain controls that are not listed here."));
+    let answer = tokio::time::timeout(Duration::from_millis(250), receive(&mut ws))
+        .await
+        .expect("tool result should follow post-tool context");
+    assert_eq!(
+        answer["toolResponse"]["functionResponses"][0]["id"],
+        "post-tool"
+    );
+
+    drop(tx);
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(client.await.unwrap(), [BrainEvent::Finished]);
+}
+
+#[tokio::test]
 async fn live_flushes_an_in_flight_jpeg_before_audio_end_and_binds_actions_to_sent_frame() {
     let listener = bind().await;
     let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
@@ -1902,7 +1993,10 @@ async fn rejects_invalid_desktop_coordinates_and_zero_clicks_before_ready() {
             stream::iter([BrainInput::Text("click".into())]).boxed(),
         );
         let result = events.try_next().await;
-        assert!(matches!(&result, Err(ModelError::Protocol(_))), "{result:?}");
+        assert!(
+            matches!(&result, Err(ModelError::Protocol(_))),
+            "{result:?}"
+        );
         server.await.unwrap();
     }
 }
@@ -5694,14 +5788,24 @@ async fn hybrid_stage3_ui_list_is_current_and_omits_passwords() {
                 UiElement {
                     name: Some(label.into()),
                     control_type: Some(50000),
-                    bounds: Some(Rect { x: 5, y: 5, width: 10, height: 10 }),
+                    bounds: Some(Rect {
+                        x: 5,
+                        y: 5,
+                        width: 10,
+                        height: 10,
+                    }),
                     is_password: Some(false),
                     ..Default::default()
                 },
                 UiElement {
                     name: Some("SECRET_PASSWORD_VALUE".into()),
                     control_type: Some(50004),
-                    bounds: Some(Rect { x: 20, y: 5, width: 10, height: 10 }),
+                    bounds: Some(Rect {
+                        x: 20,
+                        y: 5,
+                        width: 10,
+                        height: 10,
+                    }),
                     is_password: Some(true),
                     ..Default::default()
                 },
@@ -5724,14 +5828,20 @@ async fn hybrid_stage3_ui_list_is_current_and_omits_passwords() {
         assert!(body.contains("SecondSave"), "{body}");
         assert!(!body.contains("FirstSave"), "{body}");
         assert!(!body.contains("SECRET_PASSWORD_VALUE"), "{body}");
-        second.chat(&[json!({"content":"second done"})], "stop").await;
+        second
+            .chat(&[json!({"content":"second done"})], "stop")
+            .await;
     });
-    run(&*model, vec![
-        with_elements(frame(1, 64, 48), "FirstSave"),
-        BrainInput::Text("first".into()),
-        with_elements(frame(2, 64, 48), "SecondSave"),
-        BrainInput::Text("second".into()),
-    ]).await;
+    run(
+        &*model,
+        vec![
+            with_elements(frame(1, 64, 48), "FirstSave"),
+            BrainInput::Text("first".into()),
+            with_elements(frame(2, 64, 48), "SecondSave"),
+            BrainInput::Text("second".into()),
+        ],
+    )
+    .await;
     server.await.unwrap();
 }
 
@@ -5739,19 +5849,42 @@ async fn hybrid_stage3_ui_list_is_current_and_omits_passwords() {
 async fn hybrid_stage3_element_ids_are_accepted_in_direct_mode() {
     let listener = bind().await;
     let model = brain::build_with_vision(
-        &profile(&listener, "openai-compat"), None, brain::MotorMode::Direct, Default::default(),
-    ).unwrap();
+        &profile(&listener, "openai-compat"),
+        None,
+        brain::MotorMode::Direct,
+        Default::default(),
+    )
+    .unwrap();
     let server = tokio::spawn(async move {
         for _ in 0..3 {
             let request = Request::read(&listener).await;
-            request.chat(&[chat_tool("element", "click", r#"{"target":{"element_id":1}}"#)], "tool_calls").await;
+            request
+                .chat(
+                    &[chat_tool(
+                        "element",
+                        "click",
+                        r#"{"target":{"element_id":1}}"#,
+                    )],
+                    "tool_calls",
+                )
+                .await;
         }
     });
-    let events = run(&*model, vec![frame(1, 64, 48), BrainInput::Text("click".into())]).await;
-    let target = events.iter().find_map(|event| match event {
-        BrainEvent::Update { update: Update::Ready(Action::Click { target, .. }), .. } => Some(target),
-        _ => None,
-    }).expect("expected element click");
+    let events = run(
+        &*model,
+        vec![frame(1, 64, 48), BrainInput::Text("click".into())],
+    )
+    .await;
+    let target = events
+        .iter()
+        .find_map(|event| match event {
+            BrainEvent::Update {
+                update: Update::Ready(Action::Click { target, .. }),
+                ..
+            } => Some(target),
+            _ => None,
+        })
+        .expect("expected element click");
     assert_eq!(serde_json::to_value(target).unwrap()["element"]["id"], 1);
     server.abort();
 }
@@ -5761,15 +5894,36 @@ async fn hybrid_stage3_uses_resized_jpeg_dimensions_for_pixel_targets() {
     let listener = bind().await;
     let mut p = profile(&listener, "openai-compat");
     p.model = Some("Qwen/Qwen2.5-VL-7B".into());
-    let model = brain::build_with_vision(&p, None, brain::MotorMode::Direct,
-        brain::Vision { vision_max_edge: 160, ..Default::default() }).unwrap();
+    let model = brain::build_with_vision(
+        &p,
+        None,
+        brain::MotorMode::Direct,
+        brain::Vision {
+            vision_max_edge: 160,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let server = tokio::spawn(async move {
         for _ in 0..3 {
             let request = Request::read(&listener).await;
-            request.chat(&[chat_tool("pixel", "click", r#"{"target":{"point":{"x":80,"y":22.5}}}"#)], "tool_calls").await;
+            request
+                .chat(
+                    &[chat_tool(
+                        "pixel",
+                        "click",
+                        r#"{"target":{"point":{"x":80,"y":22.5}}}"#,
+                    )],
+                    "tool_calls",
+                )
+                .await;
         }
     });
-    let events = run(&*model, vec![frame(1, 320, 180), BrainInput::Text("click".into())]).await;
+    let events = run(
+        &*model,
+        vec![frame(1, 320, 180), BrainInput::Text("click".into())],
+    )
+    .await;
     assert!(events.iter().any(|event| matches!(event,
         BrainEvent::Update { update: Update::Ready(Action::Click { target: Target::Point(NormPoint { x, y }), .. }), .. }
         if (*x - 0.5).abs() < 1e-9 && (*y - 0.25).abs() < 1e-9
@@ -5786,32 +5940,66 @@ async fn hybrid_stage3_local_text_fallback_obeys_tool_validation_and_native_prec
             for _ in 0..3 {
                 let request = Request::read(&listener).await;
                 let text = match case {
-                    "valid" => r#"<tool_call>{"name":"click","arguments":{"target":{"point":{"x":0.5,"y":0.25}}}}</tool_call>"#,
-                    "invalid" => "```json\n{\"name\":\"click\",\"arguments\":{\"target\":{\"point\":{\"x\":1001,\"y\":0}}}}\n```",
+                    "valid" => {
+                        r#"<tool_call>{"name":"click","arguments":{"target":{"point":{"x":0.5,"y":0.25}}}}</tool_call>"#
+                    }
+                    "invalid" => {
+                        "```json\n{\"name\":\"click\",\"arguments\":{\"target\":{\"point\":{\"x\":1001,\"y\":0}}}}\n```"
+                    }
                     _ => r#"<tool_call>{"name":"stop","arguments":{}}</tool_call>"#,
                 };
                 let mut delta = json!({"content":text});
                 if case == "native" {
-                    delta["tool_calls"] = chat_tool("native", "wait", r#"{"ms":1}"#)["tool_calls"].clone();
+                    delta["tool_calls"] =
+                        chat_tool("native", "wait", r#"{"ms":1}"#)["tool_calls"].clone();
                 }
-                request.chat(&[delta], if case == "native" { "tool_calls" } else { "stop" }).await;
+                request
+                    .chat(
+                        &[delta],
+                        if case == "native" {
+                            "tool_calls"
+                        } else {
+                            "stop"
+                        },
+                    )
+                    .await;
             }
         });
-        let result = model.open(context(), stream::iter([BrainInput::Text("go".into())]).boxed())
-            .try_collect::<Vec<_>>().await;
+        let result = model
+            .open(
+                context(),
+                stream::iter([BrainInput::Text("go".into())]).boxed(),
+            )
+            .try_collect::<Vec<_>>()
+            .await;
         match case {
-            "valid" => assert!(result.unwrap().iter().any(|event| matches!(event,
-                BrainEvent::Update { update: Update::Ready(Action::Click { .. }), .. }))),
+            "valid" => assert!(result.unwrap().iter().any(|event| matches!(
+                event,
+                BrainEvent::Update {
+                    update: Update::Ready(Action::Click { .. }),
+                    ..
+                }
+            ))),
             "invalid" => assert!(
                 matches!(&result, Err(ModelError::Protocol(_))),
                 "{result:?}"
             ),
             _ => {
                 let events = result.unwrap();
-                assert!(events.iter().any(|event| matches!(event,
-                    BrainEvent::Update { update: Update::Ready(Action::Wait(_)), .. })));
-                assert!(!events.iter().any(|event| matches!(event,
-                    BrainEvent::Update { update: Update::Ready(Action::Stop), .. })));
+                assert!(events.iter().any(|event| matches!(
+                    event,
+                    BrainEvent::Update {
+                        update: Update::Ready(Action::Wait(_)),
+                        ..
+                    }
+                )));
+                assert!(!events.iter().any(|event| matches!(
+                    event,
+                    BrainEvent::Update {
+                        update: Update::Ready(Action::Stop),
+                        ..
+                    }
+                )));
             }
         }
         server.abort();
@@ -5831,7 +6019,9 @@ async fn hybrid_stage3_coordinate_conventions_apply_across_http_adapters() {
         let listener = bind().await;
         let mut p = profile(&listener, adapter);
         p.model = Some(model_id.into());
-        let model = brain::build_with_vision(&p, None, brain::MotorMode::Direct, Default::default()).unwrap();
+        let model =
+            brain::build_with_vision(&p, None, brain::MotorMode::Direct, Default::default())
+                .unwrap();
         let server = tokio::spawn(async move {
             for _ in 0..3 {
                 let request = Request::read(&listener).await;
@@ -5856,7 +6046,11 @@ async fn hybrid_stage3_coordinate_conventions_apply_across_http_adapters() {
                 }
             }
         });
-        let events = run(&*model, vec![frame(1, 160, 90), BrainInput::Text("click".into())]).await;
+        let events = run(
+            &*model,
+            vec![frame(1, 160, 90), BrainInput::Text("click".into())],
+        )
+        .await;
         assert!(events.iter().any(|event| matches!(event,
             BrainEvent::Update { update: Update::Ready(Action::Click { target: Target::Point(NormPoint { x, y }), .. }), .. }
             if (*x - 0.5).abs() < 1e-9 && (*y - 0.25).abs() < 1e-9
@@ -5873,12 +6067,26 @@ async fn hybrid_stage3_out_of_frame_pixel_coordinates_do_not_fall_back_to_norm10
     let model = brain::build(&p, None).unwrap();
     let server = tokio::spawn(async move {
         for _ in 0..3 {
-            Request::read(&listener).await.chat(&[chat_tool("outside", "click",
-                r#"{"target":{"point":{"x":161,"y":10}}}"#)], "tool_calls").await;
+            Request::read(&listener)
+                .await
+                .chat(
+                    &[chat_tool(
+                        "outside",
+                        "click",
+                        r#"{"target":{"point":{"x":161,"y":10}}}"#,
+                    )],
+                    "tool_calls",
+                )
+                .await;
         }
     });
-    let result = model.open(context(), stream::iter([frame(1, 160, 90), BrainInput::Text("click".into())]).boxed())
-        .try_collect::<Vec<_>>().await;
+    let result = model
+        .open(
+            context(),
+            stream::iter([frame(1, 160, 90), BrainInput::Text("click".into())]).boxed(),
+        )
+        .try_collect::<Vec<_>>()
+        .await;
     assert!(matches!(result, Err(ModelError::Protocol(_))), "{result:?}");
     server.await.unwrap();
 }
@@ -5890,22 +6098,44 @@ async fn hybrid_stage3_ui_lists_are_pruned_across_http_adapters() {
         let mut input = frame(id, 64, 48);
         if let BrainInput::Observation { observation, .. } = &mut input {
             observation.ui_elements.push(UiElement {
-                name: Some(name.into()), control_type: Some(50000),
-                bounds: Some(Rect { x: 5, y: 5, width: 10, height: 10 }),
-                is_password: Some(false), ..Default::default()
+                name: Some(name.into()),
+                control_type: Some(50000),
+                bounds: Some(Rect {
+                    x: 5,
+                    y: 5,
+                    width: 10,
+                    height: 10,
+                }),
+                is_password: Some(false),
+                ..Default::default()
             });
         }
         input
     }
-    for adapter in ["openai-compat", "openai-responses", "gemini-http", "ollama", "anthropic"] {
+    for adapter in [
+        "openai-compat",
+        "openai-responses",
+        "gemini-http",
+        "ollama",
+        "anthropic",
+    ] {
         let listener = bind().await;
         let model = brain::build(&profile(&listener, adapter), None).unwrap();
         let server = tokio::spawn(async move {
             for round in 0..2 {
                 let request = Request::read(&listener).await;
                 let body = request.json().to_string();
-                assert!(body.contains(if round == 0 { "OnlyFirst" } else { "OnlySecond" }), "{adapter}: {body}");
-                if round == 1 { assert!(!body.contains("OnlyFirst"), "{adapter}: {body}"); }
+                assert!(
+                    body.contains(if round == 0 {
+                        "OnlyFirst"
+                    } else {
+                        "OnlySecond"
+                    }),
+                    "{adapter}: {body}"
+                );
+                if round == 1 {
+                    assert!(!body.contains("OnlyFirst"), "{adapter}: {body}");
+                }
                 match adapter {
                     "openai-responses" => request.respond("text/event-stream", concat!(
                         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
@@ -5919,8 +6149,16 @@ async fn hybrid_stage3_ui_lists_are_pruned_across_http_adapters() {
                 }
             }
         });
-        run(&*model, vec![element_frame(1, "OnlyFirst"), BrainInput::Text("first".into()),
-            element_frame(2, "OnlySecond"), BrainInput::Text("second".into())]).await;
+        run(
+            &*model,
+            vec![
+                element_frame(1, "OnlyFirst"),
+                BrainInput::Text("first".into()),
+                element_frame(2, "OnlySecond"),
+                BrainInput::Text("second".into()),
+            ],
+        )
+        .await;
         server.await.unwrap();
     }
 }
