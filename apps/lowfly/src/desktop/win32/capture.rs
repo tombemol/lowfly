@@ -51,6 +51,7 @@ use crate::desktop::{
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
+const CAPTURE_TOTAL_BUDGET: Duration = Duration::from_secs(5);
 const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
 const E_PENDING: i32 = 0x8000_000au32 as i32;
 
@@ -87,9 +88,15 @@ pub(super) fn capture(
             let _ = send.send(result);
         })
         .map_err(|error| DesktopError::Unavailable(format!("capture worker: {error}")))?;
-    receive
-        .recv()
-        .map_err(|error| DesktopError::Unavailable(format!("capture worker stopped: {error}")))?
+    match receive.recv_timeout(CAPTURE_TOTAL_BUDGET) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(DesktopError::Unavailable(
+            "Windows.Graphics.Capture exceeded its capture time budget".into(),
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(DesktopError::Unavailable(
+            "capture worker stopped before producing a frame".into(),
+        )),
+    }
 }
 
 fn capture_on_worker(
@@ -103,8 +110,8 @@ fn capture_on_worker(
     let mut session_id = u32::MAX;
     unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) }
         .map_err(|error| DesktopError::Unavailable(format!("ProcessIdToSessionId: {error}")))?;
-    let supported =
-        GraphicsCaptureSession::IsSupported().map_err(|error| unavailable_step("IsSupported", error))?;
+    let supported = GraphicsCaptureSession::IsSupported()
+        .map_err(|error| unavailable_step("IsSupported", error))?;
     let mode = capture_plan::capture_mode(session_id, supported, hud_excluded)
         .map_err(|reason| DesktopError::Unavailable(reason.into()))?;
     if mode == CaptureMode::GdiUnsupportedFallback {
@@ -308,6 +315,14 @@ impl Stream {
         let session = pool
             .CreateCaptureSession(&item)
             .map_err(|e| unavailable_step("CreateCaptureSession", e))?;
+        if ApiInformation::IsMethodPresent(
+            &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"),
+            &HSTRING::from("SetIsCursorCaptureEnabled"),
+        )
+        .is_ok_and(|supported| supported)
+        {
+            let _ = session.SetIsCursorCaptureEnabled(false);
+        }
         keep_capture_border(&session)?;
         session
             .StartCapture()

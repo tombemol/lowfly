@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -33,9 +33,10 @@ use windows::{
                 UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
                 UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId,
                 UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-                UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId,
-                UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID,
-                UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
+                UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+                UIA_IsTextPatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
+                UIA_ListItemControlTypeId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
+                UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
                 UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
                 UIA_SelectionItemPatternId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
                 UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_ThumbControlTypeId,
@@ -63,11 +64,12 @@ const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const MAX_ELEMENTS: usize = 400;
 const MAX_DEPTH: usize = 16;
 const INSPECTION_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_INSPECTION_WORKERS: usize = 2;
 const TREE_TIME_BUDGET: Duration = Duration::from_millis(450);
 const ACTION_TIME_BUDGET: Duration = Duration::from_millis(450);
 const BROWSER_TABS_TIME_BUDGET: Duration = Duration::from_millis(250);
 const MAX_BROWSER_TABS: usize = 24;
-static INSPECTION_BUSY: AtomicBool = AtomicBool::new(false);
+static INSPECTION_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static BROWSER_TABS_BUSY: AtomicBool = AtomicBool::new(false);
 const PASSWORD_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_BoundingRectanglePropertyId,
@@ -99,6 +101,33 @@ const BROWSER_TAB_PROPERTIES: &[UIA_PROPERTY_ID] = &[
 ];
 
 struct Apartment;
+
+struct InspectionWorkerLease(&'static AtomicUsize);
+
+impl InspectionWorkerLease {
+    fn acquire(workers: &'static AtomicUsize) -> Result<Self, DesktopError> {
+        loop {
+            let active = workers.load(Ordering::Acquire);
+            if active >= MAX_INSPECTION_WORKERS {
+                return Err(DesktopError::Unavailable(
+                    "UI Automation inspection is busy".into(),
+                ));
+            }
+            if workers
+                .compare_exchange_weak(active, active + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(Self(workers));
+            }
+        }
+    }
+}
+
+impl Drop for InspectionWorkerLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 struct InspectionLease(&'static AtomicBool);
 
@@ -136,24 +165,77 @@ pub(super) fn inspect(
     include_tree: bool,
     target: Option<(u32, u64)>,
 ) -> Result<(Vec<UiElement>, Vec<RedactedRegion>), DesktopError> {
-    run_inspection(&INSPECTION_BUSY, INSPECTION_TIMEOUT, move || {
+    run_inspection(&INSPECTION_WORKERS, INSPECTION_TIMEOUT, move || {
         inspect_on_worker(bounds, include_tree, target)
     })
 }
 
+/// Check the UIA-focused control for web-based editors that do not expose a
+/// native EDIT HWND. The worker is bounded so an unresponsive provider cannot
+/// stall foreground-window observation.
+pub(super) fn focused_editable() -> Option<bool> {
+    let lease = InspectionWorkerLease::acquire(&INSPECTION_WORKERS).ok()?;
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("lowfly-uia-focus-mta".into())
+        .spawn(move || {
+            let _lease = lease;
+            let result = (|| {
+                let _apartment = Apartment::enter().ok()?;
+                let _pixels = PhysicalPixels::enter().ok()?;
+                let automation = automation().ok()?;
+                let element = unsafe { automation.GetFocusedElement() }.ok()?;
+                let is_edit = unsafe { element.CurrentControlType() }
+                    .is_ok_and(|control_type| control_type.0 == UIA_EditControlTypeId.0);
+                let has_text_pattern =
+                    current_bool_property(&element, UIA_IsTextPatternAvailablePropertyId)
+                        .unwrap_or(false);
+                let has_value_pattern =
+                    current_bool_property(&element, UIA_IsValuePatternAvailablePropertyId)
+                        .unwrap_or(false);
+                Some(is_edit || has_text_pattern || has_value_pattern)
+            })();
+            let _ = send.send(result);
+        })
+        .ok()?;
+    receive
+        .recv_timeout(Duration::from_millis(180))
+        .ok()
+        .flatten()
+}
+
+fn current_bool_property(
+    element: &IUIAutomationElement,
+    property: UIA_PROPERTY_ID,
+) -> Option<bool> {
+    let mut value = unsafe { element.GetCurrentPropertyValue(property) }.ok()?;
+    let result = unsafe {
+        let variant = &*(&value.Anonymous.Anonymous as *const _ as *const VARIANT_0_0);
+        (variant.vt == VT_BOOL).then_some(variant.Anonymous.boolVal.0 != 0)
+    };
+    unsafe {
+        let _ = VariantClear(&mut value);
+    }
+    result
+}
+
 fn run_inspection<T: Send + 'static>(
-    busy: &'static AtomicBool,
+    workers: &'static AtomicUsize,
     timeout: Duration,
     inspect: impl FnOnce() -> Result<T, DesktopError> + Send + 'static,
 ) -> Result<T, DesktopError> {
-    // The caller owns the lease. Even a provider stuck inside COM cannot
-    // retain it after timeout or clear a subsequent caller's lease.
-    let _lease = InspectionLease::acquire(busy)?;
+    // The worker owns its slot. A caller cancelled while waiting does not
+    // keep the inspection gate held, while a provider stuck inside COM still
+    // counts against the small worker limit.
+    let lease = InspectionWorkerLease::acquire(workers)?;
     let (send, receive) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("lowfly-uia-mta".into())
         .spawn(move || {
-            let _ = send.send(inspect());
+            let _lease = lease;
+            let result = inspect();
+            drop(_lease);
+            let _ = send.send(result);
         })
         .map_err(|error| DesktopError::Unavailable(format!("UIA worker: {error}")))?;
     receive.recv_timeout(timeout).map_err(|error| match error {
@@ -758,6 +840,22 @@ pub(super) fn is_password_manager(executable: &str) -> bool {
     )
 }
 
+fn explicit_target_window(target: Option<(u32, u64)>, window: &probe::Window) -> bool {
+    target == Some((window.process_id, window.process_start_time))
+}
+
+fn target_password_access_denied(window: &probe::Window) -> DesktopError {
+    let name = focus::window_process_name(window.root.0)
+        .unwrap_or_else(|| format!("process {}", window.process_id));
+    if probe::target_exceeds_our_integrity(window.process_id) == Some(true) {
+        DesktopError::ElevatedTarget(name)
+    } else {
+        DesktopError::Unavailable(format!(
+            "UI Automation denied password inspection for target {name}"
+        ))
+    }
+}
+
 fn inspect_on_worker(
     bounds: Rect,
     include_tree: bool,
@@ -822,52 +920,58 @@ fn inspect_on_worker(
             ));
             continue;
         }
+        let is_target = explicit_target_window(target, &window);
         let root =
             match unsafe { automation.ElementFromHandleBuildCache(window.root, &password_cache) } {
-                Ok(root) => root,
-                Err(error) if error.code().0 == E_ACCESSDENIED => {
-                    return Err(DesktopError::Unavailable(
-                        "an elevated visible window blocks UI Automation inspection".into(),
-                    ));
+                Ok(root) => Some(root),
+                Err(error) if error.code().0 == E_ACCESSDENIED && is_target => {
+                    return Err(target_password_access_denied(&window));
                 }
                 Err(_) => {
+                    // If a background provider is inaccessible, protect its pixels
+                    // but let the rest of desktop observation continue.
                     regions.push(redaction(
                         window.bounds,
                         RedactionReason::UiaPassword,
                         Some(window.process_id),
                         None,
                     ));
-                    continue;
+                    None
                 }
             };
 
-        match find_password_regions(
-            &password_condition,
-            &password_cache,
-            &root,
-            bounds,
-            window.process_id,
-        ) {
-            Ok(mut found) => regions.append(&mut found),
-            Err(error) if error.code().0 == E_ACCESSDENIED => {
-                return Err(DesktopError::Unavailable(
-                    "an elevated visible window blocks UI Automation inspection".into(),
-                ));
+        let mut password_inspected = false;
+        if let Some(root) = &root {
+            match find_password_regions(
+                &password_condition,
+                &password_cache,
+                root,
+                bounds,
+                window.process_id,
+            ) {
+                Ok(mut found) => {
+                    regions.append(&mut found);
+                    password_inspected = true;
+                }
+                Err(error) if error.code().0 == E_ACCESSDENIED && is_target => {
+                    return Err(target_password_access_denied(&window));
+                }
+                Err(error) if error.code().0 == E_INVALIDARG => {
+                    return Err(DesktopError::Unavailable(
+                        "a visible password control has invalid bounds".into(),
+                    ));
+                }
+                Err(_) => regions.push(redaction(
+                    window.bounds,
+                    RedactionReason::UiaPassword,
+                    Some(window.process_id),
+                    None,
+                )),
             }
-            Err(error) if error.code().0 == E_INVALIDARG => {
-                return Err(DesktopError::Unavailable(
-                    "a visible password control has invalid bounds".into(),
-                ));
-            }
-            Err(_) => regions.push(redaction(
-                window.bounds,
-                RedactionReason::UiaPassword,
-                Some(window.process_id),
-                None,
-            )),
         }
 
         let include_window_tree = include_tree
+            && password_inspected
             && tree_deadline.is_none_or(|end| Instant::now() < end)
             && (target.is_some() || window.hwnd == foreground || window.root == foreground);
         if include_window_tree {
@@ -878,24 +982,8 @@ fn inspect_on_worker(
             let tree_deadline =
                 *tree_deadline.get_or_insert_with(|| Instant::now() + TREE_TIME_BUDGET);
             let tree_root =
-                match unsafe { automation.ElementFromHandleBuildCache(window.root, tree_cache) } {
-                    Ok(tree_root) => Some(tree_root),
-                    Err(error) if error.code().0 == E_ACCESSDENIED => {
-                        return Err(DesktopError::Unavailable(
-                            "an elevated visible window blocks UI Automation inspection".into(),
-                        ));
-                    }
-                    Err(_) => {
-                        regions.push(redaction(
-                            window.bounds,
-                            RedactionReason::UiaPassword,
-                            Some(window.process_id),
-                            None,
-                        ));
-                        None
-                    }
-                };
-            if let Some(tree_root) = tree_root {
+                unsafe { automation.ElementFromHandleBuildCache(window.root, tree_cache) };
+            if let Ok(tree_root) = tree_root {
                 match scan_element(
                     &control_condition,
                     tree_cache,
@@ -914,22 +1002,10 @@ fn inspect_on_worker(
                             elements.push(element);
                         }
                     }
-                    Err(error) if error.code().0 == E_ACCESSDENIED => {
-                        return Err(DesktopError::Unavailable(
-                            "an elevated visible window blocks UI Automation inspection".into(),
-                        ));
-                    }
-                    Err(error) if error.code().0 == E_INVALIDARG => {
-                        return Err(DesktopError::Unavailable(
-                            "a visible password control has invalid bounds".into(),
-                        ));
-                    }
-                    Err(_) => regions.push(redaction(
-                        window.bounds,
-                        RedactionReason::UiaPassword,
-                        Some(window.process_id),
-                        None,
-                    )),
+                    // Password inspection already succeeded above. A later
+                    // control-tree failure must not erase otherwise visible
+                    // pixels or replace the tree with a privacy redaction.
+                    Err(_) => {}
                 }
             }
         }
@@ -1411,11 +1487,30 @@ mod tests {
     }
 
     #[test]
-    fn timed_out_inspection_releases_its_gate_even_if_the_worker_is_blocked() {
-        static TEST_BUSY: AtomicBool = AtomicBool::new(false);
+    fn password_scan_access_denial_is_fatal_only_for_the_explicit_target() {
+        let window = probe::Window {
+            hwnd: probe::hwnd_from_raw(0x1234),
+            root: probe::hwnd_from_raw(0x1234),
+            process_id: 42,
+            process_start_time: 55,
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        };
+        assert!(explicit_target_window(Some((42, 55)), &window));
+        assert!(!explicit_target_window(None, &window));
+        assert!(!explicit_target_window(Some((99, 55)), &window));
+    }
+
+    #[test]
+    fn timed_out_inspection_does_not_consume_the_callers_worker_slot() {
+        static TEST_WORKERS: AtomicUsize = AtomicUsize::new(0);
         let (release, wait) = mpsc::sync_channel::<()>(1);
         let (done, finished) = mpsc::sync_channel(1);
-        let result = run_inspection(&TEST_BUSY, Duration::from_millis(20), move || {
+        let result = run_inspection(&TEST_WORKERS, Duration::from_millis(20), move || {
             wait.recv().unwrap();
             done.send(()).unwrap();
             Ok(())
@@ -1424,13 +1519,14 @@ mod tests {
             result,
             Err(DesktopError::Unavailable(message)) if message.contains("timed out")
         ));
-        let next = InspectionLease::acquire(&TEST_BUSY);
+        assert_eq!(TEST_WORKERS.load(Ordering::Acquire), 1);
+        let next = run_inspection(&TEST_WORKERS, Duration::from_secs(1), || Ok(42))
+            .expect("a second worker should remain available after cancellation");
+        assert_eq!(next, 42);
+        assert_eq!(TEST_WORKERS.load(Ordering::Acquire), 1);
         release.send(()).unwrap();
         finished.recv_timeout(Duration::from_secs(2)).unwrap();
-        let next = next.expect("a stalled provider must not block future captures");
-        assert!(InspectionLease::acquire(&TEST_BUSY).is_err());
-        drop(next);
-        assert!(InspectionLease::acquire(&TEST_BUSY).is_ok());
+        assert_eq!(TEST_WORKERS.load(Ordering::Acquire), 0);
     }
 
     #[test]

@@ -1,14 +1,20 @@
 //! Process instance and visible window ownership probes for Win32 capture/UIA.
 
-use std::ffi::c_void;
+use std::{ffi::c_void, mem::size_of};
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT},
+        Foundation::{
+            CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, STILL_ACTIVE, WAIT_TIMEOUT,
+        },
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        Security::{
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
+            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
+        },
         System::Threading::{
-            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            WaitForSingleObject,
+            GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
         },
         UI::WindowsAndMessaging::{
             EnumChildWindows, EnumWindows, GetClassNameW, GetPropW, GetWindowRect,
@@ -32,11 +38,14 @@ pub(crate) struct Window {
     pub bounds: Rect,
 }
 
-struct Process(HANDLE);
+struct Process {
+    handle: HANDLE,
+    can_synchronize: bool,
+}
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = unsafe { CloseHandle(self.0) };
+        let _ = unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -44,22 +53,39 @@ fn open(pid: u32) -> Option<Process> {
     if pid == 0 {
         return None;
     }
-    unsafe {
+    match unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
             false,
             pid,
         )
+    } {
+        Ok(handle) => Some(Process {
+            handle,
+            can_synchronize: true,
+        }),
+        Err(_) => unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .ok()
+            .map(|handle| Process {
+                handle,
+                can_synchronize: false,
+            }),
     }
-    .ok()
-    .map(Process)
 }
 
 /// Process creation time (FILETIME ticks) for a live process instance.
 pub(crate) fn start_time(pid: u32) -> Option<u64> {
     let process = open(pid)?;
-    if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
-        return None;
+    if process.can_synchronize {
+        if unsafe { WaitForSingleObject(process.handle, 0) } != WAIT_TIMEOUT {
+            return None;
+        }
+    } else {
+        let mut exit_code = 0;
+        unsafe { GetExitCodeProcess(process.handle, &mut exit_code) }.ok()?;
+        if exit_code != STILL_ACTIVE.0 as u32 {
+            return None;
+        }
     }
     let (mut created, mut exited, mut kernel, mut user) = (
         FILETIME::default(),
@@ -67,10 +93,101 @@ pub(crate) fn start_time(pid: u32) -> Option<u64> {
         FILETIME::default(),
         FILETIME::default(),
     );
-    unsafe { GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user) }
-        .ok()?;
+    unsafe {
+        GetProcessTimes(
+            process.handle,
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .ok()?;
     let value = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
     (value != 0).then_some(value)
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn token_for_process(process: HANDLE) -> Option<OwnedHandle> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+    (!token.is_invalid()).then_some(OwnedHandle(token))
+}
+
+fn token_integrity_rid(token: HANDLE) -> Option<u32> {
+    let mut required = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut required) };
+    if (required as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
+        return None;
+    }
+    let word_count = (required as usize).div_ceil(size_of::<usize>());
+    let mut buffer = vec![0usize; word_count];
+    let buffer_len = u32::try_from(buffer.len().checked_mul(size_of::<usize>())?).ok()?;
+    let mut returned = 0u32;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buffer.as_mut_ptr().cast()),
+            buffer_len,
+            &mut returned,
+        )
+    }
+    .ok()?;
+    let label = unsafe { &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
+    let sid = label.Label.Sid;
+    if sid.0.is_null() {
+        return None;
+    }
+    let count = unsafe { GetSidSubAuthorityCount(sid) };
+    if count.is_null() || unsafe { *count } == 0 {
+        return None;
+    }
+    let rid = unsafe { GetSidSubAuthority(sid, u32::from(*count) - 1) };
+    (!rid.is_null()).then(|| unsafe { *rid })
+}
+
+fn token_is_elevated(token: HANDLE) -> Option<bool> {
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut returned = 0u32;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    }
+    .ok()
+    .map(|()| elevation.TokenIsElevated != 0)
+}
+
+/// Whether `pid` runs at a higher mandatory integrity level than this process.
+/// TokenElevation is used as a fallback on systems where integrity information
+/// cannot be queried from one of the process tokens.
+pub(crate) fn target_exceeds_our_integrity(pid: u32) -> Option<bool> {
+    if pid == 0 {
+        return None;
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _process = OwnedHandle(process);
+    let target_token = token_for_process(process)?;
+    let current_token = token_for_process(unsafe { GetCurrentProcess() })?;
+    match (
+        token_integrity_rid(target_token.0),
+        token_integrity_rid(current_token.0),
+    ) {
+        (Some(target), Some(current)) => Some(target > current),
+        _ => Some(token_is_elevated(target_token.0)? && !token_is_elevated(current_token.0)?),
+    }
 }
 
 fn class_name(hwnd: HWND) -> String {
@@ -270,6 +387,14 @@ mod tests {
         let first = start_time(pid).expect("current process should be queryable");
         assert_eq!(start_time(pid), Some(first));
         assert_eq!(start_time(0), None);
+    }
+
+    #[test]
+    fn current_process_is_not_above_its_own_integrity_level() {
+        assert_eq!(
+            target_exceeds_our_integrity(std::process::id()),
+            Some(false)
+        );
     }
 
     #[test]

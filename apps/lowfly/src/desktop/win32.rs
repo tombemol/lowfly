@@ -252,7 +252,7 @@ fn focused_editable(hwnd: HWND) -> Option<bool> {
         {
             return Some(false);
         }
-        let class = window_class(focus)?.to_ascii_lowercase();
+        let class = window_class(focus).unwrap_or_default().to_ascii_lowercase();
         if class == "scintilla" {
             const SCI_GETREADONLY: u32 = 2140;
             let mut readonly = 0;
@@ -272,7 +272,7 @@ fn focused_editable(hwnd: HWND) -> Option<bool> {
             let style = GetWindowLongW(focus, GWL_STYLE);
             return win32_plan::edit_style_editable(style, GetLastError());
         }
-        Some(false)
+        uia::focused_editable().or(Some(false))
     }
 }
 
@@ -325,9 +325,8 @@ impl Driver for Win32Desktop {
                 "HUD capture exclusion could not be confirmed".into(),
             ));
         }
-        // Keep regions seen on either side of the pixel capture. A password
-        // control can move or disappear while the frame is being acquired.
-        let (_, mut redacted_regions) = uia::inspect(bounds, false, request.target_process)?;
+        let (mut ui_elements, mut redacted_regions) =
+            uia::inspect(bounds, request.include_ui_tree, request.target_process)?;
         let windows = HUD_WINDOWS
             .read()
             .map_err(|_| DesktopError::Unavailable("HUD window registry is unavailable".into()))?;
@@ -335,16 +334,13 @@ impl Driver for Win32Desktop {
             self.hud_excluded.load(std::sync::atomic::Ordering::Acquire)
                 && hud_windows_are_excluded(&windows)
         };
-        let frame = capture::capture(bounds, request, excluded(), windows.clone())?;
+        let mut frame = capture::capture(bounds, request, excluded(), windows.clone())?;
         if !excluded() {
             return Err(DesktopError::Unavailable(
                 "HUD capture exclusion changed during capture".into(),
             ));
         }
         drop(windows);
-        let (mut ui_elements, mut after_capture) =
-            uia::inspect(bounds, request.include_ui_tree, request.target_process)?;
-        redacted_regions.append(&mut after_capture);
         let mut seen = HashSet::new();
         redacted_regions.retain(|region| {
             seen.insert((
@@ -358,9 +354,19 @@ impl Driver for Win32Desktop {
             ))
         });
         uia_plan::strip_password_secrets(&mut ui_elements, &redacted_regions, bounds);
+        super::redact::paint(&mut frame, bounds, &redacted_regions);
+        let active_window = self.active_window()?;
+        if request.include_ui_tree {
+            ui_elements = crate::ocr::augment_elements(
+                &frame,
+                bounds,
+                active_window.as_ref().and_then(|window| window.bounds),
+                ui_elements,
+            );
+        }
         Ok(CaptureOutput {
             frame,
-            active_window: self.active_window()?,
+            active_window,
             ui_elements,
             redacted_regions,
         })
