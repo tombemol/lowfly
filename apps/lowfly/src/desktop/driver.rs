@@ -201,18 +201,21 @@ impl DesktopCore {
     }
 
     fn release(&self, driver: &impl Driver) -> Result<(), DesktopError> {
-        let mut held = self.held.lock().unwrap();
+        let held = self.held();
         let mut error = None;
+        let mut failed = Vec::new();
         // Release in reverse press order. A failed release must not strand the
         // other inputs, and stays tracked for a subsequent release attempt.
-        for i in (0..held.len()).rev() {
-            match held[i].send(driver, false) {
-                Ok(()) => {
-                    held.remove(i);
-                }
-                Err(e) => error = Some(e),
+        for input in held.iter().rev() {
+            if let Err(e) = input.send(driver, false) {
+                error = Some(e);
+                failed.push(input.clone());
             }
         }
+        self.held
+            .lock()
+            .unwrap()
+            .retain(|input| failed.contains(input));
         driver.click_count(0);
         error.map_or(Ok(()), Err)
     }
@@ -397,24 +400,30 @@ impl<D: Driver> Action<'_, D> {
             self.check()?;
             self.driver.before_key(key, true)?;
         }
-        let mut held = self.driver.core().held.lock().unwrap();
         self.check()?;
-        if pressed {
-            if held.contains(&input) {
+        {
+            let held = self.driver.core().held.lock().unwrap();
+            if pressed && held.contains(&input) {
                 return Err(DesktopError::InvalidInput(format!("duplicate {input:?}")));
             }
-            let result = input.send(self.driver, true);
-            if result.is_ok()
-                || matches!(&input, Held::Key(key) if self.driver.key_needs_release(key))
-            {
-                held.push(input);
-            }
-            result?;
-        } else {
-            input.send(self.driver, false)?;
-            held.retain(|v| v != &input);
         }
-        Ok(())
+        // SendInput may synchronously wait on the input desktop. Never keep
+        // the synchronous held-state mutex across the driver call.
+        let result = input.send(self.driver, pressed);
+        let needs_release =
+            pressed && matches!(&input, Held::Key(key) if self.driver.key_needs_release(key));
+        let mut held = self.driver.core().held.lock().unwrap();
+        if pressed {
+            if result.is_ok() || needs_release {
+                if !held.contains(&input) {
+                    held.push(input);
+                }
+            }
+        } else if result.is_ok() {
+            held.retain(|existing| existing != &input);
+        }
+        drop(held);
+        result
     }
 
     fn resolve_current(&self, id: u64) -> Result<Rect, DesktopError> {
@@ -423,7 +432,9 @@ impl<D: Driver> Action<'_, D> {
 
     fn motion(&self, point: (i32, i32)) -> Result<(), DesktopError> {
         self.check()?;
-        self.driver.move_to(point.0, point.1)?;
+        if let Err(error) = self.driver.move_to(point.0, point.1) {
+            return Err(foreground_integrity_error().unwrap_or(error));
+        }
         crate::models::motor::telemetry::record_first_motion();
         let _ = MOTION.try_with(|send| send(point));
         Ok(())
@@ -561,12 +572,27 @@ impl<D: Driver> Action<'_, D> {
                     self.wait_until(next_press).await?;
                     self.resolve_current(id)?;
                     if self.pacing == ActionPacing::Calm
-                        && !self.driver.pointer()?.is_some_and(|(x, y, ..)| {
-                            f64::from(x.abs_diff(target.0)).hypot(f64::from(y.abs_diff(target.1)))
-                                < 3.0
-                        })
+                        && let Some((x, y, ..)) = self.driver.pointer()?
                     {
-                        return Err(DesktopError::Cancelled);
+                        let distance = |point: (i32, i32)| {
+                            f64::from(point.0.abs_diff(target.0))
+                                .hypot(f64::from(point.1.abs_diff(target.1)))
+                        };
+                        let mut error = Some(distance((x, y)));
+                        // SendInput's 16-bit absolute coordinate and monitor
+                        // DPI seams can leave a small quantization error.
+                        if error.is_some_and(|error| error > 6.0 && error <= 16.0) {
+                            self.motion(target)?;
+                            error = self.driver.pointer()?.map(|(x, y, ..)| distance((x, y)));
+                        }
+                        if let Some(error) = error.filter(|error| *error > 6.0) {
+                            if let Some(elevated) = foreground_integrity_error() {
+                                return Err(elevated);
+                            }
+                            return Err(DesktopError::Backend(format!(
+                                "Pointer did not reach the target region ({error:.1}px away)"
+                            )));
+                        }
                     }
                     self.driver.click_count(i);
                     self.set(Held::Button(*button), true)?;
@@ -702,6 +728,7 @@ impl<D: Driver> DesktopBackend for D {
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
         Box::pin(async move {
             std::mem::take(&mut *self.core().interrupt.lock().unwrap()).cancel();
+            let _serial = self.core().actions.lock().await;
             self.core().release(self)
         })
     }
@@ -758,6 +785,17 @@ impl<D: Driver> DesktopBackend for D {
         Box::pin(async move {
             Driver::select_browser_tab(self, &window_id, index, title.as_deref()).await
         })
+    }
+}
+
+fn foreground_integrity_error() -> Option<DesktopError> {
+    #[cfg(windows)]
+    {
+        crate::desktop::focus::elevated_foreground_target()
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 

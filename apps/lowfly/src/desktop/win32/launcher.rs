@@ -66,6 +66,14 @@ impl Launcher {
             AppTarget::Name(name) => {
                 if let Some(path) = executable(name, &self.search, app_path) {
                     Destination::File(path)
+                } else if let Some(alias) = app_alias(name)
+                    && let Some(path) = alias_executable(alias, &self.search)
+                {
+                    Destination::File(path)
+                } else if let Some(alias) = app_alias(name)
+                    && let Some(path) = start_menu_shortcut(alias)
+                {
+                    Destination::File(path)
                 } else {
                     let alias = app_alias(name);
                     let (apps, lookup_error) = match self.powershell.as_deref() {
@@ -89,10 +97,6 @@ impl Launcher {
                             .find_map(|candidate| start_app(candidate, apps?))
                     }) {
                         Destination::Start(start_path(id))
-                    } else if let Some(path) =
-                        alias.and_then(|alias| alias_executable(alias, &self.search))
-                    {
-                        Destination::File(path)
                     } else if let Some(error) = lookup_error {
                         return Err(error);
                     } else {
@@ -131,6 +135,9 @@ fn local_program(alias: &AppAlias, local_app_data: &Path) -> Option<PathBuf> {
 }
 
 fn alias_executable(alias: &AppAlias, search: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(path) = alias_registry_install(alias) {
+        return Some(path);
+    }
     if let Some(local_app_data) = env::var_os("LOCALAPPDATA").map(PathBuf::from)
         && let Some(path) = local_program(alias, &local_app_data)
     {
@@ -140,6 +147,66 @@ fn alias_executable(alias: &AppAlias, search: &[PathBuf]) -> Option<PathBuf> {
         .executables
         .iter()
         .find_map(|name| executable(name, search, app_path))
+}
+
+fn alias_registry_install(alias: &AppAlias) -> Option<PathBuf> {
+    alias.registry_install_keys.iter().find_map(|key| {
+        ["InstallPath", "SteamPath"].into_iter().find_map(|value| {
+            let install = PathBuf::from(registry_string(key, value)?);
+            let executable = if install.is_dir() {
+                install.join("steam.exe")
+            } else {
+                install
+            };
+            executable.is_file().then_some(executable)
+        })
+    })
+}
+
+fn start_menu_shortcut(alias: &AppAlias) -> Option<PathBuf> {
+    let names = alias
+        .start_apps
+        .iter()
+        .map(|name| name.to_lowercase())
+        .collect::<Vec<_>>();
+    let mut roots = Vec::new();
+    if let Some(app_data) = env::var_os("APPDATA") {
+        roots.push(PathBuf::from(app_data).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(program_data) = env::var_os("PROGRAMDATA") {
+        roots.push(PathBuf::from(program_data).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    roots
+        .iter()
+        .find_map(|root| start_menu_shortcut_in(root, &names, 4))
+}
+
+fn start_menu_shortcut_in(root: &Path, names: &[String], depth: u8) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_file()
+            && path
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+            && path
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .is_some_and(|stem| names.iter().any(|name| name == &stem.to_lowercase()))
+        {
+            return Some(path);
+        }
+        if kind.is_dir()
+            && depth > 0
+            && let Some(shortcut) = start_menu_shortcut_in(&path, names, depth - 1)
+        {
+            return Some(shortcut);
+        }
+    }
+    None
 }
 
 async fn start_apps(powershell: &Path) -> Result<Vec<StartApp>, DesktopError> {
@@ -170,13 +237,24 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
 }
 
 fn app_path(exe: &str) -> Option<PathBuf> {
+    let key = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
+    let raw = registry_string(&key, "")?;
+    if let Ok(AppTarget::Executable(path)) = app_target(raw.trim_end_matches('\0'))
+        && Path::new(path).is_file()
+    {
+        return Some(path.into());
+    }
+    None
+}
+
+fn registry_string(key_name: &str, value_name: &str) -> Option<String> {
     const HKCU: isize = -2147483647;
     const HKLM: isize = -2147483646;
     // RegGetValue expands REG_EXPAND_SZ unless RRF_NOEXPAND is set.
     const STRINGS: u32 = 0x02 | 0x04;
-    let key = wide(format!(
-        r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
-    ));
+    let key = wide(key_name);
+    let value_name = (!value_name.is_empty()).then(|| wide(value_name));
+    let value_ptr = value_name.as_ref().map_or(null(), |value| value.as_ptr());
     let mut value = vec![0u16; 32768];
     for hive in [HKCU, HKLM] {
         let mut bytes = (value.len() * size_of::<u16>()) as u32;
@@ -184,19 +262,18 @@ fn app_path(exe: &str) -> Option<PathBuf> {
             RegGetValueW(
                 hive as *mut _,
                 key.as_ptr(),
-                null(),
+                value_ptr,
                 STRINGS,
                 null_mut(),
                 value.as_mut_ptr().cast(),
                 &mut bytes,
             )
         };
-        if result == 0
-            && let Ok(raw) = String::from_utf16(&value[..bytes as usize / 2])
-            && let Ok(AppTarget::Executable(path)) = app_target(raw.trim_end_matches('\0'))
-            && Path::new(path).is_file()
-        {
-            return Some(path.into());
+        if result == 0 && bytes >= size_of::<u16>() as u32 {
+            let units = &value[..(bytes as usize / size_of::<u16>()).min(value.len())];
+            if let Ok(raw) = String::from_utf16(units) {
+                return Some(raw.trim_end_matches('\0').to_owned());
+            }
         }
     }
     None
@@ -341,5 +418,18 @@ mod tests {
         std::fs::write(&installed, []).unwrap();
 
         assert_eq!(local_program(alias, local_app_data.path()), Some(installed));
+    }
+
+    #[test]
+    fn start_menu_shortcut_scan_finds_nested_case_insensitive_aliases() {
+        let start_menu = tempfile::tempdir().unwrap();
+        let folder = start_menu.path().join("Valve");
+        std::fs::create_dir_all(&folder).unwrap();
+        let shortcut = folder.join("STEAM.LNK");
+        std::fs::write(&shortcut, []).unwrap();
+        assert_eq!(
+            start_menu_shortcut_in(start_menu.path(), &["steam".into()], 4),
+            Some(shortcut)
+        );
     }
 }

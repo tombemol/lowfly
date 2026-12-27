@@ -1,5 +1,34 @@
 //! Shared window-ranking and cross-platform metadata helpers for `focus_window`.
 
+#[cfg(windows)]
+use std::ptr::null_mut;
+
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, HWND},
+    Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TokenIntegrityLevel,
+    },
+    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+};
+
+#[cfg(windows)]
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> HANDLE;
+    fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> HANDLE;
+}
+
+#[cfg(windows)]
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenProcessToken(process: HANDLE, desired_access: u32, token: *mut HANDLE) -> i32;
+}
+
 /// Visible top-level window descriptor used for `focus_window` ranking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FocusCandidate {
@@ -35,9 +64,105 @@ fn app_matches_lower(app_lower: &str, needle: &str) -> bool {
     }
     // Windows executables (for example `Acme.Editor.Helper.exe`) match only
     // by full executable name or full stem, never by dot-delimited segments.
-    app_lower
-        .strip_suffix(".exe")
-        .is_some_and(|stem| stem == needle)
+    let stem = app_lower.strip_suffix(".exe").unwrap_or(app_lower);
+    if stem == needle {
+        return true;
+    }
+
+    // Some applications put their visible windows in a sibling process. Keep
+    // these aliases explicit so shared toolkit names never become app matches.
+    matches!(
+        (needle, stem),
+        ("steam", "steamwebhelper")
+            | ("steam", "steamservice")
+            | ("chrome", "chromium")
+            | ("google chrome", "chrome")
+            | ("google chrome", "chromium")
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn elevated_window(hwnd: HWND, description: &str) -> Option<super::DesktopError> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut process_id = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut process_id) };
+    if process_id == 0 {
+        return None;
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
+    if process.is_null() {
+        return None;
+    }
+    let target_level = process_integrity(process);
+    unsafe { CloseHandle(process) };
+    let target_level = target_level?;
+    let current_level = process_integrity(unsafe { GetCurrentProcess() })?;
+    (target_level > current_level).then(|| {
+        super::DesktopError::ElevatedTarget(format!(
+            "{description} runs at {} integrity while LowFly runs at {}",
+            integrity_name(target_level),
+            integrity_name(current_level)
+        ))
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn elevated_foreground_target() -> Option<super::DesktopError> {
+    elevated_window(unsafe { GetForegroundWindow() }, "foreground window")
+}
+
+#[cfg(windows)]
+fn process_integrity(process: HANDLE) -> Option<u32> {
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut required = 0;
+    unsafe {
+        GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut required);
+    }
+    if required < size_of::<TOKEN_MANDATORY_LABEL>() as u32 {
+        unsafe { CloseHandle(token) };
+        return None;
+    }
+    let mut buffer = vec![0_usize; required.div_ceil(size_of::<usize>() as u32) as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buffer.as_mut_ptr().cast(),
+            required,
+            &mut required,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return None;
+    }
+    let label = unsafe { &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
+    let count = unsafe { GetSidSubAuthorityCount(label.Label.Sid) };
+    if count.is_null() {
+        return None;
+    }
+    let count = unsafe { *count };
+    if count == 0 {
+        return None;
+    }
+    let authority = unsafe { GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)) };
+    (!authority.is_null()).then(|| unsafe { *authority })
+}
+
+#[cfg(windows)]
+fn integrity_name(level: u32) -> &'static str {
+    match level {
+        0..=0x0fff => "untrusted",
+        0x1000..=0x1fff => "low",
+        0x2000..=0x2fff => "medium",
+        0x3000..=0x3fff => "high",
+        _ => "system",
+    }
 }
 
 fn title_suffix_matches_lower(title_lower: &str, needle: &str) -> bool {
@@ -241,6 +366,29 @@ mod tests {
         assert_eq!(
             pick_focus_window(&rustgis_candidates, "RustGIS"),
             FocusMatch::Unique(&rustgis_candidates[1])
+        );
+    }
+
+    #[test]
+    fn multi_process_steam_and_chromium_windows_match_their_app_names() {
+        let steam = vec![
+            candidate("0x10", "Store", Some("steamwebhelper.exe"), Some("SDL_app")),
+            candidate("0x11", "Steam News", Some("notepad.exe"), Some("SDL_app")),
+        ];
+        assert_eq!(
+            pick_focus_window(&steam, "steam"),
+            FocusMatch::Unique(&steam[0])
+        );
+
+        let chromium = vec![candidate(
+            "0x20",
+            "Chromium Settings",
+            Some("chromium.exe"),
+            Some("Chrome_WidgetWin_1"),
+        )];
+        assert_eq!(
+            pick_focus_window(&chromium, "chrome"),
+            FocusMatch::Unique(&chromium[0])
         );
     }
 

@@ -1,13 +1,14 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 
 use tokio::sync::broadcast;
 use windows_sys::Win32::{
-    Foundation::{LRESULT, POINT, WAIT_FAILED, WPARAM},
+    Foundation::{HWND, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::Input::KeyboardAndMouse::*,
+    UI::WindowsAndMessaging::{EnumWindows, GetWindowRect},
 };
 
 use super::*;
@@ -22,15 +23,23 @@ const MARKER: usize = 0x4444_5645;
 // A later mouse-down must not overwrite an earlier Stop or Cancel
 // while the HUD thread is still waiting to dispatch its messages.
 static OVERLAY_PRESSES: Mutex<VecDeque<OverlayPress>> = Mutex::new(VecDeque::new());
+static OVERLAY_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static OVERLAY_LEFT: AtomicI32 = AtomicI32::new(0);
+static OVERLAY_TOP: AtomicI32 = AtomicI32::new(0);
+static OVERLAY_RIGHT: AtomicI32 = AtomicI32::new(0);
+static OVERLAY_BOTTOM: AtomicI32 = AtomicI32::new(0);
 
 pub(crate) fn take_overlay_press(hwnd: HWND, x: i32, y: i32) -> Option<Instant> {
     let mut point = POINT { x, y };
     unsafe {
-        if InSendMessageEx(null()) != ISMEX_NOSEND
-            || windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut point) == 0
-        {
+        if InSendMessageEx(null()) != ISMEX_NOSEND {
             return None;
         }
+        let _pixels = PhysicalPixels::enter().ok()?;
+        if windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut point) == 0 {
+            return None;
+        }
+        cache_overlay_window(hwnd);
         overlay_presses::take(
             &mut OVERLAY_PRESSES.lock().unwrap(),
             hwnd as usize,
@@ -41,30 +50,39 @@ pub(crate) fn take_overlay_press(hwnd: HWND, x: i32, y: i32) -> Option<Instant> 
     }
 }
 
-// Clicks of a multi-click carry timestamps measured from the first press. Windows
-// recognises a double-click by the time between presses, and other programs' mouse
-// hooks can delay each SendInput by hundreds of milliseconds; without these stamps
-// a double-click can arrive as two single clicks.
+// Click events carry current uptime timestamps that never move backward. Fixed
+// offsets can backdate an up edge when a paced hold lasts longer than expected.
 static CLICK_INDEX: AtomicU8 = AtomicU8::new(0);
-static CLICK_BASE: AtomicU32 = AtomicU32::new(0);
-const CLICK_STEP_MS: u32 = 60;
-const RELEASE_AFTER_MS: u32 = 10;
+static CLICK_LAST: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn click_count(index: u8) {
     if index == 1 {
         let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
-        CLICK_BASE.store(now, Ordering::SeqCst);
+        CLICK_LAST.store(now.wrapping_sub(1), Ordering::SeqCst);
     }
     CLICK_INDEX.store(index, Ordering::SeqCst);
 }
 
-fn click_time(pressed: bool) -> u32 {
-    match CLICK_INDEX.load(Ordering::SeqCst) {
-        0 => 0,
-        index => CLICK_BASE
-            .load(Ordering::SeqCst)
-            .wrapping_add(u32::from(index - 1) * CLICK_STEP_MS)
-            .wrapping_add(if pressed { 0 } else { RELEASE_AFTER_MS }),
+fn click_time(_pressed: bool) -> u32 {
+    if CLICK_INDEX.load(Ordering::SeqCst) == 0 {
+        return 0;
+    }
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
+    loop {
+        let last = CLICK_LAST.load(Ordering::SeqCst);
+        // GetTickCount wraps about every 49 days. Do not move event time
+        // backward if the SendInput pair crosses a tick-count boundary.
+        let next = if now.wrapping_sub(last) < (1 << 31) {
+            now
+        } else {
+            last
+        };
+        if CLICK_LAST
+            .compare_exchange(last, next, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return next;
+        }
     }
 }
 
@@ -86,6 +104,9 @@ fn send(inputs: &[INPUT]) -> Result<(), DesktopError> {
         // here, since the outer driver cannot track individual UTF-16 units.
         if sent % 2 == 1 {
             unsafe { SendInput(1, &inputs[sent], size_of::<INPUT>() as i32) };
+        }
+        if let Some(elevated) = crate::desktop::focus::elevated_foreground_target() {
+            return Err(elevated);
         }
         let operation = format!("SendInput ({sent}/{})", inputs.len());
         return Err(DesktopError::Backend(if error.raw_os_error() == Some(0) {
@@ -303,7 +324,7 @@ fn unicode_pairs(ch: char, inputs: &mut [INPUT; 4]) -> &[INPUT] {
 
 struct Watch {
     tx: broadcast::Sender<Result<InputEvent, String>>,
-    cursor: Cell<POINT>,
+    cursor: Arc<AtomicU64>,
     escape_down: Cell<bool>,
 }
 
@@ -334,7 +355,7 @@ impl Watch {
     fn on_mouse(&self, message: u32, event: &MSLLHOOKSTRUCT) {
         // Track both sources so the next hardware delta never includes a
         // preceding SendInput jump.
-        let previous = self.cursor.replace(event.pt);
+        let previous = unpack_point(self.cursor.swap(pack_point(event.pt), Ordering::AcqRel));
         let origin = source(
             event.flags,
             LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED,
@@ -360,23 +381,21 @@ impl Watch {
                     _ => return,
                 };
                 let at = Instant::now();
-                // Windows may dispatch the hook in a virtualized DPI context,
-                // even though the watcher entered per-monitor mode at startup.
-                let window = PhysicalPixels::enter()
-                    .map(|_pixels| unsafe { WindowFromPoint(event.pt) })
-                    .unwrap_or(null_mut());
-                let on_overlay = unsafe { !GetPropW(window, PILL_PROPERTY).is_null() };
+                let window = cached_overlay_at(event.pt);
+                let on_overlay = window.is_some();
                 if message == WM_LBUTTONDOWN && on_overlay && origin == InputSource::Physical {
-                    overlay_presses::record(
-                        &mut OVERLAY_PRESSES.lock().unwrap(),
-                        OverlayPress {
-                            window: window as usize,
-                            time: event.time,
-                            x: event.pt.x,
-                            y: event.pt.y,
-                            at,
-                        },
-                    );
+                    if let Ok(mut presses) = OVERLAY_PRESSES.try_lock() {
+                        overlay_presses::record(
+                            &mut presses,
+                            OverlayPress {
+                                window: window.unwrap() as usize,
+                                time: event.time,
+                                x: event.pt.x,
+                                y: event.pt.y,
+                                at,
+                            },
+                        );
+                    }
                 }
                 InputKind::Button {
                     button,
@@ -406,6 +425,111 @@ impl Watch {
             },
         );
     }
+}
+
+fn pack_point(point: POINT) -> u64 {
+    u64::from(point.x as u32) | (u64::from(point.y as u32) << 32)
+}
+
+fn unpack_point(packed: u64) -> POINT {
+    POINT {
+        x: packed as u32 as i32,
+        y: (packed >> 32) as u32 as i32,
+    }
+}
+
+fn cache_overlay_window(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    let mut bounds = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut bounds) } == 0
+        || bounds.right <= bounds.left
+        || bounds.bottom <= bounds.top
+    {
+        return;
+    }
+    OVERLAY_LEFT.store(bounds.left, Ordering::Relaxed);
+    OVERLAY_TOP.store(bounds.top, Ordering::Relaxed);
+    OVERLAY_RIGHT.store(bounds.right, Ordering::Relaxed);
+    OVERLAY_BOTTOM.store(bounds.bottom, Ordering::Relaxed);
+    OVERLAY_WINDOW.store(hwnd as usize, Ordering::Release);
+}
+
+fn refresh_overlay_cache() {
+    let _pixels = match PhysicalPixels::enter() {
+        Ok(pixels) => pixels,
+        Err(_) => return,
+    };
+    unsafe extern "system" fn find(hwnd: HWND, data: isize) -> i32 {
+        unsafe {
+            if GetPropW(hwnd, PILL_PROPERTY).is_null() {
+                return 1;
+            }
+            cache_overlay_window(hwnd);
+            *(data as *mut bool) = true;
+            0
+        }
+    }
+    let mut found = false;
+    unsafe { EnumWindows(Some(find), (&raw mut found) as isize) };
+    if !found {
+        OVERLAY_WINDOW.store(0, Ordering::Release);
+    }
+}
+
+fn cached_overlay_at(point: POINT) -> Option<HWND> {
+    let hwnd = OVERLAY_WINDOW.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return None;
+    }
+    let (left, top, right, bottom) = (
+        OVERLAY_LEFT.load(Ordering::Relaxed),
+        OVERLAY_TOP.load(Ordering::Relaxed),
+        OVERLAY_RIGHT.load(Ordering::Relaxed),
+        OVERLAY_BOTTOM.load(Ordering::Relaxed),
+    );
+    (point.x >= left && point.x < right && point.y >= top && point.y < bottom)
+        .then_some(hwnd as HWND)
+}
+
+fn resync_cursor(cursor: &AtomicU64, skipped: u64) {
+    let position = PhysicalPixels::enter().and_then(|pixels| pixels.cursor());
+    match position {
+        Ok(point) => {
+            cursor.store(pack_point(point), Ordering::Release);
+            tracing::warn!(
+                skipped,
+                x = point.x,
+                y = point.y,
+                "input event stream lagged; cursor resynced"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(skipped, %error, "input event stream lagged; cursor resync failed");
+        }
+    }
+}
+
+fn coalesce_motion(first: &mut InputEvent, next: InputEvent) -> Result<(), InputEvent> {
+    if first.source != next.source {
+        return Err(next);
+    }
+    if let (
+        InputKind::Motion { dx, dy },
+        InputKind::Motion {
+            dx: next_dx,
+            dy: next_dy,
+        },
+    ) = (&mut first.kind, &next.kind)
+    {
+        *dx += *next_dx;
+        *dy += *next_dy;
+        first.at = next.at;
+        first.server_time_ms = next.server_time_ms;
+        return Ok(());
+    }
+    Err(next)
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -462,14 +586,16 @@ impl Drop for Hooks {
 
 fn watch(
     tx: &broadcast::Sender<Result<InputEvent, String>>,
+    cursor: Arc<AtomicU64>,
     ready: mpsc::SyncSender<()>,
 ) -> io::Result<()> {
     let pixels = PhysicalPixels::enter()?;
-    let cursor = pixels.cursor()?;
+    cursor.store(pack_point(pixels.cursor()?), Ordering::Release);
+    refresh_overlay_cache();
     WATCH.with(|state| {
         let _ = state.set(Watch {
             tx: tx.clone(),
-            cursor: Cell::new(cursor),
+            cursor,
             escape_down: Cell::new(false),
         });
     });
@@ -492,17 +618,24 @@ fn watch(
                 DispatchMessageW(&msg);
             }
         }
+        // SetCursorPos can move the cursor without a corresponding hook event.
+        // Refresh after dispatch so the next hardware delta starts at reality.
+        if let Ok(point) = pixels.cursor() {
+            cursor.store(pack_point(point), Ordering::Release);
+        }
     }
     Ok(())
 }
 
 pub(super) fn events() -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-    let (tx, rx) = broadcast::channel(512);
+    let (tx, rx) = broadcast::channel(4096);
+    let cursor = Arc::new(AtomicU64::new(0));
+    let watch_cursor = cursor.clone();
     let (ready, installed) = mpsc::sync_channel(1);
     let thread = std::thread::Builder::new()
         .name("deskdive-input".into())
         .spawn(move || {
-            if let Err(error) = watch(&tx, ready) {
+            if let Err(error) = watch(&tx, watch_cursor, ready) {
                 let _ = tx.send(Err(error.to_string()));
             }
         });
@@ -511,14 +644,54 @@ pub(super) fn events() -> BoxStream<'static, Result<InputEvent, DesktopError>> {
     }
     // events() must return only after the hooks can observe the first action.
     let _ = installed.recv();
-    Box::pin(futures::stream::unfold(rx, |mut rx| async move {
-        let event = match rx.recv().await {
-            Ok(event) => event.map_err(DesktopError::Backend),
-            Err(broadcast::error::RecvError::Closed) => return None,
-            Err(error) => Err(DesktopError::Backend(error.to_string())),
-        };
-        Some((event, rx))
-    }))
+    Box::pin(futures::stream::unfold(
+        (rx, cursor, None::<Result<InputEvent, String>>),
+        |(mut rx, cursor, mut pending)| async move {
+            loop {
+                let mut event = match pending.take() {
+                    Some(event) => event,
+                    None => match rx.recv().await {
+                        Ok(event) => event,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            resync_cursor(&cursor, skipped);
+                            continue;
+                        }
+                    },
+                };
+
+                if let Ok(first) = &mut event
+                    && matches!(&first.kind, InputKind::Motion { .. })
+                {
+                    loop {
+                        match rx.try_recv() {
+                            Ok(Ok(next)) => match coalesce_motion(first, next) {
+                                Ok(()) => {}
+                                Err(next) => {
+                                    pending = Some(Ok(next));
+                                    break;
+                                }
+                            },
+                            Ok(Err(error)) => {
+                                pending = Some(Err(error));
+                                break;
+                            }
+                            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                resync_cursor(&cursor, skipped);
+                                break;
+                            }
+                            Err(
+                                broadcast::error::TryRecvError::Empty
+                                | broadcast::error::TryRecvError::Closed,
+                            ) => break,
+                        }
+                    }
+                }
+                let event = event.map_err(DesktopError::Backend);
+                return Some((event, (rx, cursor, pending)));
+            }
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -615,7 +788,7 @@ mod tests {
         let (tx, mut rx) = broadcast::channel(8);
         let watch = Watch {
             tx,
-            cursor: Cell::default(),
+            cursor: Arc::new(AtomicU64::new(pack_point(POINT::default()))),
             escape_down: Cell::new(false),
         };
         let mut event = KBDLLHOOKSTRUCT {

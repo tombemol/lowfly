@@ -349,72 +349,93 @@ pub struct AppAlias {
     pub start_apps: &'static [&'static str],
     /// Relative paths below `%LOCALAPPDATA%\Programs` to try in order.
     pub local_programs: &'static [&'static str],
+    /// Registry install locations to try before enumerating Start Apps.
+    pub registry_install_keys: &'static [&'static str],
 }
 
 const OPERA: AppAlias = AppAlias {
     executables: &["opera"],
     start_apps: &["Opera Browser", "Opera GX"],
     local_programs: &[r"Opera\opera.exe", r"Opera GX\opera.exe"],
+    registry_install_keys: &[],
 };
 const OPERA_BROWSER: AppAlias = AppAlias {
     executables: &["opera"],
     start_apps: &["Opera Browser", "Opera"],
     local_programs: &[r"Opera\opera.exe"],
+    registry_install_keys: &[],
 };
 const OPERA_GX: AppAlias = AppAlias {
     executables: &["opera gx"],
     start_apps: &["Opera GX"],
     local_programs: &[r"Opera GX\opera.exe"],
+    registry_install_keys: &[],
 };
 const CHROME: AppAlias = AppAlias {
     executables: &["chrome"],
     start_apps: &["Google Chrome"],
     local_programs: &[],
+    registry_install_keys: &[],
 };
 const EDGE: AppAlias = AppAlias {
     executables: &["msedge"],
     start_apps: &["Microsoft Edge"],
     local_programs: &[],
+    registry_install_keys: &[],
 };
 const EXPLORER: AppAlias = AppAlias {
     executables: &["explorer"],
     start_apps: &["File Explorer", "Explorador de Arquivos"],
     local_programs: &[],
+    registry_install_keys: &[],
 };
 const NOTEPAD: AppAlias = AppAlias {
     executables: &["notepad"],
     start_apps: &["Notepad", "Bloco de Notas"],
     local_programs: &[],
+    registry_install_keys: &[],
 };
 const CALCULATOR: AppAlias = AppAlias {
     executables: &["calc"],
     start_apps: &["Calculator", "Calculadora"],
     local_programs: &[],
+    registry_install_keys: &[],
 };
 const TASK_MANAGER: AppAlias = AppAlias {
     executables: &["taskmgr"],
     start_apps: &["Task Manager", "Gerenciador de Tarefas"],
     local_programs: &[],
+    registry_install_keys: &[],
 };
 const CONTROL_PANEL: AppAlias = AppAlias {
     executables: &["control"],
     start_apps: &["Control Panel", "Painel de Controle"],
     local_programs: &[],
+    registry_install_keys: &[],
 };
 const COMMAND_PROMPT: AppAlias = AppAlias {
     executables: &["cmd"],
     start_apps: &["Command Prompt", "Prompt de Comando"],
     local_programs: &[],
+    registry_install_keys: &[],
 };
 const POWERSHELL: AppAlias = AppAlias {
     executables: &["powershell"],
     start_apps: &["Windows PowerShell", "PowerShell"],
     local_programs: &[],
+    registry_install_keys: &[],
 };
 const TERMINAL: AppAlias = AppAlias {
     executables: &["wt"],
     start_apps: &["Windows Terminal", "Terminal"],
     local_programs: &[],
+    registry_install_keys: &[],
+};
+const STEAM: AppAlias = AppAlias {
+    executables: &["steam"],
+    start_apps: &["Steam"],
+    local_programs: &[],
+    registry_install_keys: &[r"Software\Valve\Steam"],
 };
 
 /// Return only fixed, trusted candidates for a recognized application alias.
@@ -435,6 +456,7 @@ pub fn app_alias(target: &str) -> Option<&'static AppAlias> {
         "prompt de comando" | "command prompt" | "cmd" => &COMMAND_PROMPT,
         "powershell" | "windows powershell" => &POWERSHELL,
         "terminal" | "windows terminal" => &TERMINAL,
+        "steam" => &STEAM,
         _ => return None,
     })
 }
@@ -745,6 +767,11 @@ mod tests {
 
         let task_manager = app_alias("Gerenciador de Tarefas").unwrap();
         assert_eq!(task_manager.executables, ["taskmgr"]);
+
+        let steam = app_alias("steam").unwrap();
+        assert_eq!(steam.executables, ["steam"]);
+        assert_eq!(steam.start_apps, ["Steam"]);
+        assert_eq!(steam.registry_install_keys, [r"Software\Valve\Steam"]);
 
         let opera = app_alias("Opera").unwrap();
         assert_eq!(opera.executables, ["opera"]);

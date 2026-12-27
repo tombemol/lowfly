@@ -18,7 +18,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{DesktopError, PILL_PROPERTY, uia, window_class};
+use super::{DesktopError, PILL_PROPERTY, PhysicalPixels, uia, window_class};
 use crate::desktop::focus::{FocusCandidate, executable_basename};
 
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -72,6 +72,10 @@ pub(super) fn window_process_name(hwnd: HWND) -> Option<String> {
 }
 
 fn enumerate_visible_windows() -> Result<Vec<FocusCandidate>, DesktopError> {
+    // GetWindowRect follows the caller's thread DPI context. Keep enumeration
+    // in physical pixels even when windows span mixed-DPI monitors.
+    let _pixels = PhysicalPixels::enter()
+        .map_err(|error| DesktopError::Backend(format!("physical pixel context: {error}")))?;
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
         unsafe {
             if IsWindowVisible(hwnd) == 0 || is_window_cloaked(hwnd) {
@@ -145,9 +149,12 @@ fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, D
                 "focus_window failed: window {id} is no longer open"
             )));
         }
-        if IsIconic(hwnd) != 0 {
-            ShowWindowAsync(hwnd, SW_RESTORE);
-        }
+    }
+    if let Some(error) = crate::desktop::focus::elevated_window(hwnd, &format!("window {id}")) {
+        return Err(error);
+    }
+    if unsafe { IsIconic(hwnd) } != 0 {
+        unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
     }
     if cancelled.load(Ordering::Acquire) {
         return Err(DesktopError::Cancelled);
@@ -247,18 +254,21 @@ pub(super) async fn focus_window_by_id(id: &str) -> Result<bool, DesktopError> {
 
 async fn close_hwnd(raw: usize, id: &str) -> Result<bool, DesktopError> {
     let mut pid = 0;
+    let hwnd = raw as HWND;
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return Err(DesktopError::Backend(format!(
+            "close_window failed: window {id} does not exist"
+        )));
+    }
+    if !unsafe { GetPropW(hwnd, PILL_PROPERTY) }.is_null() {
+        return Err(DesktopError::InvalidInput(format!(
+            "refusing to close LowFly HUD window {id}"
+        )));
+    }
+    if let Some(error) = crate::desktop::focus::elevated_window(hwnd, &format!("window {id}")) {
+        return Err(error);
+    }
     let posted = unsafe {
-        let hwnd = raw as HWND;
-        if IsWindow(hwnd) == 0 {
-            return Err(DesktopError::Backend(format!(
-                "close_window failed: window {id} does not exist"
-            )));
-        }
-        if !GetPropW(hwnd, PILL_PROPERTY).is_null() {
-            return Err(DesktopError::InvalidInput(format!(
-                "refusing to close LowFly HUD window {id}"
-            )));
-        }
         GetWindowThreadProcessId(hwnd, &mut pid);
         PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
     };
