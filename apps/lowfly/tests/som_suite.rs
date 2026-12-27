@@ -57,6 +57,45 @@ fn filter_numbers_visible_enabled_interactive_elements_in_reading_order() {
 }
 
 #[test]
+fn sparse_uia_and_ocr_elements_are_numbered_as_clickable_targets() {
+    let capture = rect(-100, 0, 200, 120);
+    let sparse_uia = element("uia button", rect(-90, 5, 20, 12));
+    let mut library = element(
+        "77:ocr:1:library:50000:-60:10:10:8:LIBRARY",
+        rect(-60, 10, 10, 8),
+    );
+    library.name = "LIBRARY".into();
+    let mut downloads = element(
+        "77:ocr:2:downloads:50000:-110:50:30:12:Downloads",
+        rect(-110, 50, 30, 12),
+    );
+    downloads.name = "Downloads".into();
+    let too_small = element("77:ocr:3:tiny:50000:0:80:9:8:Tiny", rect(0, 80, 9, 8));
+
+    let numbered = filter_and_number(&[sparse_uia, library, downloads, too_small], capture, None);
+    assert_eq!(numbered.len(), 3);
+    assert_eq!(
+        numbered.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(numbered[1].role, "ocr_text");
+    assert_eq!(numbered[1].uia_key, "ocr:1:library");
+    assert_eq!(numbered[1].name, "LIBRARY");
+    assert_eq!(numbered[1].bounds, rect(-60, 10, 10, 8));
+    assert_eq!(
+        resolve_center(&numbered, numbered[1].id, capture),
+        Some((-55, 14, rect(-60, 10, 10, 8)))
+    );
+
+    assert_eq!(numbered[2].role, "ocr_text");
+    assert_eq!(numbered[2].uia_key, "ocr:2:downloads");
+    assert_eq!(
+        resolve_center(&numbered, numbered[2].id, capture),
+        Some((-90, 56, rect(-100, 50, 20, 12)))
+    );
+}
+
+#[test]
 fn filter_enforces_default_explicit_and_absolute_caps() {
     let items: Vec<_> = (0..200)
         .rev()

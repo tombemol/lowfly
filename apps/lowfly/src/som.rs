@@ -42,10 +42,16 @@ pub fn filter_and_number(
     }
     let mut visible: Vec<_> = elements
         .iter()
-        .filter(|element| {
-            element.interactive
+        .filter_map(|source| {
+            let mut element = source.clone();
+            let is_ocr = normalize_ocr_element(&mut element);
+            if is_ocr && (element.bounds.width < 10 || element.bounds.height < 8) {
+                return None;
+            }
+            (element.interactive
                 && element.enabled
-                && intersection(element.bounds, capture_bounds).is_some()
+                && intersection(element.bounds, capture_bounds).is_some())
+            .then_some(element)
         })
         .collect();
     visible.sort_by_key(|element| (element.bounds.y, element.bounds.x));
@@ -53,12 +59,46 @@ pub fn filter_and_number(
         .into_iter()
         .take(limit)
         .enumerate()
-        .map(|(index, element)| {
-            let mut numbered = element.clone();
-            numbered.id = index as u32 + 1;
-            numbered
+        .map(|(index, mut element)| {
+            element.id = index as u32 + 1;
+            element
         })
         .collect()
+}
+
+/// Convert the OCR automation id embedded in the raw UIA key into its public
+/// SoM identity and role. The desktop UIA adapter prefixes automation ids with
+/// the process id and appends its usual control geometry fields.
+fn normalize_ocr_element(element: &mut SomElement) -> bool {
+    let automation_id = if element.uia_key.starts_with("ocr:") {
+        element.uia_key.as_str()
+    } else {
+        let Some((process_id, tail)) = element.uia_key.split_once(':') else {
+            return false;
+        };
+        if process_id.parse::<u32>().is_err() {
+            return false;
+        }
+        tail
+    };
+    let Some(index_and_label) = automation_id.strip_prefix("ocr:") else {
+        return false;
+    };
+    let Some((index, _)) = index_and_label.split_once(':') else {
+        return false;
+    };
+    let Ok(index) = index.parse::<u32>() else {
+        return false;
+    };
+    let Some((label, normalized)) = crate::ocr::normalize_ocr_label(&element.name) else {
+        return false;
+    };
+    element.uia_key = format!("ocr:{index}:{normalized}");
+    element.role = "ocr_text".into();
+    element.name = label;
+    element.interactive = true;
+    element.enabled = true;
+    true
 }
 
 // Rectangles use half-open physical-pixel bounds. Intermediate values are
