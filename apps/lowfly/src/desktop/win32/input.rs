@@ -595,7 +595,7 @@ fn watch(
     WATCH.with(|state| {
         let _ = state.set(Watch {
             tx: tx.clone(),
-            cursor,
+            cursor: cursor.clone(),
             escape_down: Cell::new(false),
         });
     });
