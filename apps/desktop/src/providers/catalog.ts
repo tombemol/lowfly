@@ -48,7 +48,7 @@ export const CATALOG: Record<ProviderId, ProviderInfo> = {
       { id: "gemini-live-1", label: "Gemini Live 1", note: "Igual de rápido, metade do preço. Na chave grátis para depois de poucos pedidos", mode: "realtime", price: { textIn: 0.75, audioIn: 3, imageIn: 1, cachedIn: 0.0375, textOut: 4.5, audioOut: 12 } },
       { id: "gemini-3.8-live", label: "Gemini 3.8 Live", note: "Versão anterior. Use se as outras falharem", mode: "realtime", price: { textIn: 0.75, audioIn: 3, imageIn: 1, textOut: 4.5, audioOut: 12 } },
       // Google charges half of this until 2026-12-31.
-      { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", note: "Responde com a voz do Windows. Cerca de US$ 2,50 por 100 pedidos", mode: "cascade", price: { textIn: 1.5, cachedIn: 0.15, textOut: 7.5 } },
+      { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", note: "Voz neural integrada. Cerca de US$ 2,50 por 100 pedidos", mode: "cascade", price: { textIn: 1.5, cachedIn: 0.15, textOut: 7.5 } },
     ],
     defaultModel: "gemini-4-live",
     voices: [
@@ -74,8 +74,8 @@ export const CATALOG: Record<ProviderId, ProviderInfo> = {
     models: [
       { id: "gpt-realtime-2.1", label: "GPT Realtime 2.1", note: "Recomendado. A melhor conversa por voz. Cerca de US$ 7 por 100 pedidos", mode: "realtime", price: { textIn: 4, audioIn: 32, imageIn: 5, cachedIn: 0.4, textOut: 24, audioOut: 64 } },
       { id: "gpt-realtime-2.1-mini", label: "GPT Realtime 2.1 mini", note: "Voz ao vivo bem mais barata. Cerca de US$ 1 por 100 pedidos", mode: "realtime", price: { textIn: 0.6, audioIn: 10, imageIn: 0.8, cachedIn: 0.06, textOut: 2.4, audioOut: 20 } },
-      { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", note: "Preciso na tela, responde com a voz do Windows. Cerca de US$ 2 por 100 pedidos", mode: "cascade", price: { textIn: 1, cachedIn: 0.05, textOut: 5 } },
-      { id: "gpt-6-luna", label: "GPT-6 Luna", note: "O mais barato, para pedidos simples. Cerca de US$ 0,20 por 100 pedidos", mode: "cascade", price: { textIn: 0.1, cachedIn: 0.01, textOut: 0.5 } },
+      { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", note: "Preciso na tela, voz neural integrada. Funciona com conta ChatGPT. Cerca de US$ 2 por 100 pedidos", mode: "cascade", price: { textIn: 1, cachedIn: 0.05, textOut: 5 } },
+      { id: "gpt-6-luna", label: "GPT-6 Luna", note: "O mais barato, para pedidos simples, voz neural integrada. Cerca de US$ 0,20 por 100 pedidos", mode: "cascade", price: { textIn: 0.1, cachedIn: 0.01, textOut: 0.5 } },
     ],
     defaultModel: "gpt-realtime-2.1",
     voices: [
@@ -91,7 +91,7 @@ export const CATALOG: Record<ProviderId, ProviderInfo> = {
   anthropic: {
     id: "anthropic",
     name: "Anthropic Claude",
-    blurb: "Muito bom em usar o computador, fala com a voz do Windows",
+    blurb: "Muito bom em usar o computador, com voz neural integrada",
     needsKey: true,
     keyUrl: "https://platform.claude.com/settings/keys",
     keyHint: "sk-ant-...",
@@ -109,7 +109,7 @@ export const CATALOG: Record<ProviderId, ProviderInfo> = {
   xai: {
     id: "xai",
     name: "xAI Grok",
-    blurb: "Vê a tela e fala com a voz do Windows",
+    blurb: "Vê a tela e responde com voz neural integrada",
     needsKey: true,
     keyUrl: "https://console.x.ai",
     keyHint: "xai-...",

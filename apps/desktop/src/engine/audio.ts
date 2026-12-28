@@ -105,6 +105,8 @@ export class Player {
   private readonly scope = new Float32Array(512);
   private readonly sources = new Set<AudioBufferSourceNode>();
   private next = 0;
+  private playGen = 0;
+  private decoding = 0;
   /** Kept until they end: Chromium forgets the end event of an utterance nobody holds. */
   private readonly utterances = new Set<SpeechSynthesisUtterance>();
   onIdle: () => void = () => {};
@@ -116,7 +118,7 @@ export class Player {
   }
 
   get playing(): boolean {
-    return this.sources.size > 0 || this.utterances.size > 0;
+    return this.sources.size > 0 || this.utterances.size > 0 || this.decoding > 0;
   }
 
   /** Windows voices are playing. They bypass the echo canceller, so the microphone must wait. */
@@ -143,15 +145,47 @@ export class Player {
     };
   }
 
-  speak(text: string, language: string): void {
+  async enqueueEncoded(bytes: Uint8Array): Promise<void> {
+    if (!bytes.length) return;
+    const gen = this.playGen;
+    this.decoding += 1;
+    let buffer: AudioBuffer;
+    try {
+      const copy = bytes.slice().buffer as ArrayBuffer;
+      buffer = await this.context.decodeAudioData(copy);
+    } finally {
+      this.decoding = Math.max(0, this.decoding - 1);
+    }
+    if (gen !== this.playGen) {
+      if (!this.playing) this.onIdle();
+      return;
+    }
+    void this.context.resume();
+    const source = this.context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(this.gain);
+    const start = Math.max(this.context.currentTime + (this.sources.size ? 0 : 0.05), this.next);
+    source.start(start);
+    this.next = start + buffer.duration;
+    this.sources.add(source);
+    source.onended = () => {
+      this.sources.delete(source);
+      if (!this.playing) this.onIdle();
+    };
+  }
+
+  speak(text: string, language: string, localOnly = false): void {
+    const all = speechSynthesis.getVoices().filter((voice) => voice.lang.replace("_", "-").startsWith(language.slice(0, 2)));
+    const voices = localOnly ? all.filter((voice) => voice.localService === true) : all;
+    if (localOnly && voices.length === 0) return;
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = language;
-    const voices = speechSynthesis.getVoices().filter((voice) => voice.lang.replace("_", "-").startsWith(language.slice(0, 2)));
-    utterance.voice =
-      voices.find((voice) => /natural|online/i.test(voice.name) && voice.lang === language) ??
-      voices.find((voice) => voice.lang === language) ??
-      voices[0] ??
-      null;
+    utterance.voice = localOnly
+      ? voices.find((voice) => voice.lang.replace("_", "-") === language) ?? voices[0] ?? null
+      : voices.find((voice) => /natural|online/i.test(voice.name) && voice.lang === language) ??
+        voices.find((voice) => voice.lang === language) ??
+        voices[0] ??
+        null;
     utterance.rate = 1.15;
     this.utterances.add(utterance);
     const finish = () => {
@@ -165,6 +199,7 @@ export class Player {
   }
 
   clear(): void {
+    this.playGen += 1;
     const sources = [...this.sources];
     this.sources.clear();
     this.next = 0;

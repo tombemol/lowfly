@@ -13,6 +13,7 @@ mod reports;
 mod run;
 mod secrets;
 mod tray;
+mod tts;
 mod vault;
 mod win32;
 mod windows;
@@ -217,6 +218,7 @@ pub fn run() {
             oauth::chatgpt_auth_status,
             oauth::chatgpt_sign_in,
             oauth::chatgpt_sign_out,
+            tts::tts_edge_speak,
             vault::vault_init,
             vault::vault_status,
             vault::vault_pick_folder,

@@ -149,7 +149,7 @@ test("vad: one utterance with pre-roll, a click is ignored", () => {
   assert.deepEqual(log, ["true", "false"]);
   assert.equal(out.length, 1);
   const ms = (out[0]?.length ?? 0) / 16;
-  assert.ok(ms >= 1650 && ms <= 1800, `pre-roll + speech + tail, got ${ms} ms`);
+  assert.ok(ms >= 1800 && ms <= 2000, `pre-roll + speech + tail, got ${ms} ms`);
 });
 
 test("vad: adapts to a louder room and cuts at 30 s", () => {

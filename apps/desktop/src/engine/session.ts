@@ -23,6 +23,7 @@ import {
   type ToolResult,
 } from "../shared/types.ts";
 import type { Mic, Player } from "./audio.ts";
+import { createNeuralTts, type NeuralTts } from "./cascade/tts.ts";
 import { systemPrompt } from "./prompt.ts";
 import { describe, toAction, TOOLS } from "./tools.ts";
 
@@ -39,8 +40,8 @@ export interface Deps {
   createPlayer(): Pick<
     Player,
     "enqueue" | "speak" | "clear" | "level" | "chime" | "playing" | "speakingLocally" | "onIdle"
-  >;
-  createBrain(options: BrainOptions & { provider: ProviderId }): Brain;
+  > & { enqueueEncoded?: (bytes: Uint8Array) => Promise<void> };
+  createBrain(options: BrainOptions & { provider: ProviderId; sttHints: string[] }): Brain;
 }
 
 /** Tool calls in a row without a word from the user before LowFly stops and asks. */
@@ -115,6 +116,7 @@ export function createEngineWith(deps: Deps): Engine {
   };
 
   let player: ReturnType<Deps["createPlayer"]> | null = null;
+  let tts: NeuralTts | null = null;
   let brain: Brain | null = null;
   let mic: Mic | null = null;
   let desktop: DesktopContext | null = null;
@@ -651,6 +653,8 @@ export function createEngineWith(deps: Deps): Engine {
     phaseTimer = null;
     withdrawn.clear();
     justDone = null;
+    tts?.clear();
+    tts = null;
     player?.clear();
     return wasOn;
   }
@@ -683,8 +687,20 @@ export function createEngineWith(deps: Deps): Engine {
     record("session_started");
     player ??= deps.createPlayer();
     player.onIdle = refresh;
+    tts = createNeuralTts({
+      config,
+      net,
+      player,
+      ttsEdgeSpeak: shell.ttsEdgeSpeak,
+      onLog: (message) => log("warn", message),
+    });
     steps = 0;
     lastActivity = Date.now();
+
+    const sttHints = [
+      ...(desktop?.foreground ? [desktop.foreground.process, desktop.foreground.title] : []),
+      ...[...new Set((desktop?.windows ?? []).map((window) => window.process).filter(Boolean))].slice(0, 6),
+    ];
 
     const next = deps.createBrain({
       provider,
@@ -702,6 +718,7 @@ export function createEngineWith(deps: Deps): Engine {
       tools: TOOLS,
       net,
       config,
+      sttHints,
       events: {
         ready() {
           if (mine !== epoch) return;
@@ -720,7 +737,13 @@ export function createEngineWith(deps: Deps): Engine {
         userSpeaking(speaking) {
           if (mine !== epoch) return;
           lastActivity = Date.now();
-          if (speaking) record("user_speech_detected");
+          if (speaking) {
+            record("user_speech_detected");
+            if (tts?.busy || player?.playing) {
+              if (tts) tts.clear();
+              else player?.clear();
+            }
+          }
           if (!speaking) awaitingUntil = Date.now() + 6000;
           refresh();
         },
@@ -751,10 +774,10 @@ export function createEngineWith(deps: Deps): Engine {
           }
           if (final) steps = 0;
         },
-        modelText(text) {
+        modelText(text, final) {
           if (mine !== epoch) return;
           awaitingUntil = 0;
-          record("model_turn_ended");
+          if (final) record("model_turn_ended");
           set({ modelText: text });
         },
         audio(pcm) {
@@ -768,12 +791,17 @@ export function createEngineWith(deps: Deps): Engine {
         speak(text) {
           if (mine !== epoch) return;
           awaitingUntil = 0;
-          if (config.voiceReplies !== "off") player?.speak(text, config.language);
+          lastActivity = Date.now();
+          if (config.voiceReplies !== "off") {
+            if (tts) tts.speak(text);
+            else player?.speak(text, config.language);
+          }
           refresh();
         },
         interrupted() {
           if (mine !== epoch) return;
-          player?.clear();
+          if (tts) tts.clear();
+          else player?.clear();
           refresh();
         },
         toolCalls(calls) {
@@ -918,6 +946,7 @@ export function createEngineWith(deps: Deps): Engine {
         c.endpoints[c.provider] ?? "",
         c.language,
         c.voiceReplies,
+        c.ttsVoice,
         c.micDeviceId,
         c.stt,
         c.sttEndpoint,
@@ -997,7 +1026,8 @@ export function createEngineWith(deps: Deps): Engine {
         set({ userText: text });
         return;
       }
-      player?.clear();
+      if (tts) tts.clear();
+      else player?.clear();
       awaitingUntil = Date.now() + 6000;
       refresh();
       void showScreen().then(() => brain?.sendText(text));

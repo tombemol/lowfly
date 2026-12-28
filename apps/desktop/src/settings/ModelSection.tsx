@@ -1,5 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { activeModel, CATALOG, type ModelInfo, type ProviderInfo } from "../providers/catalog.ts";
+import { base64ToBytes, defaultNeuralVoice, NEURAL_VOICES, resolveNeuralVoice } from "../engine/cascade/tts.ts";
+import { inTauri, shell } from "../shared/bridge.ts";
 import type { AppConfig, ProviderId } from "../shared/types.ts";
 import { CheckLine, KeyField } from "./KeyField.tsx";
 import { ProviderList } from "./ProviderPicker.tsx";
@@ -102,7 +104,7 @@ function ProviderDetail({ provider }: { provider: ProviderInfo }) {
 
       {provider.id === "openai" && <section className="block auth-card">
         <h3>Conta ChatGPT (Plus/Pro)</h3>
-        <p className="hint">Usa a cota da sua assinatura ChatGPT na Responses API (GPT-6.1 Terra / GPT-6 Luna) sem precisar comprar créditos de API separados.</p>
+        <p className="hint">Usa a cota da sua assinatura ChatGPT (GPT-6.1 Terra e GPT-6 Luna) com voz neural integrada. O modo GPT Realtime ao vivo da OpenAI exige chave de API paga.</p>
         {chatgptAuth.signedIn ? <div className="field-note"><span className="value">Conectado como {chatgptAuth.email ?? chatgptAuth.name ?? "sua conta"}</span><button type="button" onClick={() => void update({ openaiAuth: "key" })}>Trocar para chave de API</button><button type="button" onClick={() => void signOutChatGpt()}>Sair</button></div> : <button type="button" className="primary" disabled={signingInChatGpt} onClick={() => void signInChatGpt()}>{signingInChatGpt ? "Abrindo acesso…" : "Entrar com ChatGPT"}</button>}
       </section>}
 
@@ -149,7 +151,9 @@ export function VoicePicker() {
   const config = useStore().config!;
   const provider = CATALOG[config.provider];
   const id = useId();
-  if (activeModel(config).mode !== "realtime" || provider.voices.length === 0) {
+  const mode = activeModel(config).mode;
+  if (mode === "cascade") return <CascadeVoicePicker config={config} />;
+  if (mode !== "realtime" || provider.voices.length === 0) {
     return <Row label="Voz" hint="O modelo em uso não tem voz própria."><span className="value">Voz do Windows</span></Row>;
   }
   const value = config.voices[provider.id] ?? provider.defaultVoice ?? provider.voices[0]!.id;
@@ -162,6 +166,95 @@ export function VoicePicker() {
         options={[...(known ? [] : [{ value, label: value }]), ...provider.voices.map((v) => ({ value: v.id, label: v.label }))]}
         onChange={(voice) => void update({ voices: withEntry(config.voices, provider.id, voice) })}
       />
+    </Row>
+  );
+}
+
+function CascadeVoicePicker({ config }: { config: AppConfig }) {
+  const id = useId();
+  const [testing, setTesting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const context = useRef<AudioContext | null>(null);
+  const source = useRef<AudioBufferSourceNode | null>(null);
+  const mounted = useRef(true);
+  const voices = [
+    ...NEURAL_VOICES.filter((voice) => voice.language === config.language),
+    ...NEURAL_VOICES.filter((voice) => voice.language !== config.language),
+  ];
+  const options = [
+    { value: "auto", label: "Automática (recomendada)" },
+    ...voices.map((voice) => ({ value: voice.id, label: voice.label })),
+    { value: "windows", label: "Voz do Windows (offline)" },
+  ];
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      try { source.current?.stop(); } catch { /* Playback may have ended already. */ }
+      source.current = null;
+      if (context.current) void context.current.close();
+      context.current = null;
+      window.speechSynthesis?.cancel();
+    };
+  }, []);
+
+  async function testVoice() {
+    setTesting(true);
+    setError(null);
+    try {
+      const samples = {
+        "pt-BR": "Oi! Eu sou o LowFly. Essa é a minha voz neural.",
+        "en-US": "Hi! I'm LowFly. This is my neural voice.",
+        "es-ES": "¡Hola! Soy LowFly. Esta es mi voz neural.",
+      };
+      if (config.ttsVoice === "windows" || !inTauri) {
+        if (!window.speechSynthesis) throw new Error("Speech synthesis unavailable");
+        const utterance = new SpeechSynthesisUtterance(samples[config.language]);
+        utterance.lang = config.language;
+        await new Promise<void>((resolve, reject) => {
+          utterance.onend = () => resolve();
+          utterance.onerror = () => reject(new Error("Speech synthesis failed"));
+          window.speechSynthesis.speak(utterance);
+        });
+        return;
+      }
+      const result = await shell.ttsEdgeSpeak(
+        samples[config.language],
+        resolveNeuralVoice(config.ttsVoice, config.language),
+        config.language,
+        "+6%",
+      );
+      const audioContext = new AudioContext();
+      context.current = audioContext;
+      const bytes = base64ToBytes(result.audioBase64);
+      const buffer = await audioContext.decodeAudioData(bytes.slice().buffer as ArrayBuffer);
+      const player = audioContext.createBufferSource();
+      source.current = player;
+      player.buffer = buffer;
+      player.connect(audioContext.destination);
+      await new Promise<void>((resolve) => {
+        player.onended = () => resolve();
+        player.start();
+      });
+    } catch {
+      if (mounted.current) setError("Não foi possível testar a voz. Tente novamente.");
+    } finally {
+      if (context.current) void context.current.close();
+      context.current = null;
+      source.current = null;
+      if (mounted.current) setTesting(false);
+    }
+  }
+
+  return (
+    <Row label="Voz neural" htmlFor={id}>
+      <div className="field-note">
+        <Select id={id} value={config.ttsVoice || defaultNeuralVoice(config.language)} options={options} onChange={(ttsVoice) => void update({ ttsVoice })} />
+        <button type="button" disabled={testing} onClick={() => void testVoice()}>{testing ? "Falando…" : "Testar voz"}</button>
+      </div>
+      <p className="hint">Voz neural natural via Edge (grátis, sem chave). Funciona com ChatGPT, Claude, Grok e Ollama.</p>
+      {error && <Status tone="bad" live>{error}</Status>}
     </Row>
   );
 }
@@ -332,8 +425,8 @@ function Transcription() {
   const [endpoint, setEndpoint] = useState(config!.sttEndpoint);
   return (
     <section className="block">
-      <p className="hint">Este modelo não tem voz própria: o LowFly transcreve sua fala e lê a resposta.</p>
-      <Row label="Quem transcreve" htmlFor={id} hint={stt === "auto" ? "Usa a chave que você já tiver." : undefined}>
+      <p className="hint">Este modelo usa voz neural integrada para falar e transcri\u00e7\u00e3o para ouvir voc\u00ea.</p>
+      <Row label="Quem transcreve" htmlFor={id} hint={stt === "auto" ? "Para melhor reconhecimento em portugu\u00eas, cole uma chave gr\u00e1tis da Groq (Whisper v3 Turbo) ou use Gemini/OpenAI." : undefined}>
         <Select id={id} value={stt} options={STT} onChange={(value) => void update({ stt: value })} />
       </Row>
       {stt === "local" && (

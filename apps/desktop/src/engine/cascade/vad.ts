@@ -43,9 +43,9 @@ export interface Vad {
 
 const FRAME_MS = 20;
 /** Autocorrelation peak that counts as pitch. Voices sit near 0.9, clicks and hiss under 0.4. */
-const PITCHED = 0.6;
+const PITCHED = 0.45;
 /** Loudest the learned threshold may get, so a normal voice always passes. */
-const LEARNED_MAX = 1200;
+const LEARNED_MAX = 650;
 
 function rms(samples: Int16Array): number {
   let sum = 0;
@@ -89,22 +89,34 @@ export function pitchiness(samples: Int16Array, rate = 16000): number {
   return best;
 }
 
+/** 0..1: the share of adjacent samples that cross zero. */
+export function zeroCrossingRate(samples: Int16Array): number {
+  if (samples.length < 2) return 0;
+  let crossings = 0;
+  for (let i = 1; i < samples.length; i++) {
+    const previous = samples[i - 1] ?? 0;
+    const current = samples[i] ?? 0;
+    if ((previous < 0 && current >= 0) || (previous >= 0 && current < 0)) crossings++;
+  }
+  return crossings / (samples.length - 1);
+}
+
 export function createVad(events: VadEvents, options: VadOptions = {}): Vad {
   const rate = options.sampleRate ?? 16000;
   const frame = Math.round((rate * FRAME_MS) / 1000);
-  const preRollFrames = Math.ceil((options.preRollMs ?? 300) / FRAME_MS);
+  const preRollFrames = Math.ceil((options.preRollMs ?? 420) / FRAME_MS);
   const silenceFrames = Math.ceil((options.silenceMs ?? 650) / FRAME_MS);
   const pauseFrames = Math.ceil((options.pauseMs ?? 400) / FRAME_MS);
   const minSpeechFrames = Math.ceil((options.minSpeechMs ?? 140) / FRAME_MS);
-  const minPitchedFrames = Math.ceil(minSpeechFrames * 0.7);
+  const minPitchedFrames = Math.ceil(minSpeechFrames * 0.5);
   const maxFrames = Math.floor((options.maxMs ?? 30000) / FRAME_MS);
-  const minRms = options.minRms ?? 180;
+  const minRms = options.minRms ?? 130;
   /** A candidate that stays quiet this long before reaching minSpeech was a click. */
   const candidateGapFrames = Math.ceil(240 / FRAME_MS);
   /** Loud sound without pitch keeps an utterance open only this long: "s", "ch", not a keyboard. */
-  const hissFrames = Math.ceil(300 / FRAME_MS);
+  const hissFrames = Math.ceil(450 / FRAME_MS);
   /** Silence kept at the end so the last syllable is not clipped. */
-  const tailFrames = Math.ceil(200 / FRAME_MS);
+  const tailFrames = Math.ceil(280 / FRAME_MS);
 
   let pending = new Int16Array(0);
   let before: Int16Array = new Int16Array(frame);
@@ -154,14 +166,16 @@ export function createVad(events: VadEvents, options: VadOptions = {}): Vad {
     const level = rms(samples);
     const threshold = Math.max(minRms, floor * 3, learned);
     const loud = level > threshold;
-    learned = learned > 1 ? learned * 0.9985 : 0; // half in about 9 s
+    learned = learned > 1 ? learned * 0.9975 : 0;
 
     let tonal = false;
+    let zcr = 0;
     if (loud) {
       const pair = new Int16Array(frame * 2);
       pair.set(before, 0);
       pair.set(samples, frame);
       tonal = pitchiness(pair, rate) >= PITCHED;
+      zcr = zeroCrossingRate(samples);
     }
     before = samples;
 
@@ -197,7 +211,7 @@ export function createVad(events: VadEvents, options: VadOptions = {}): Vad {
 
     collected.push(samples);
     sincePitch = tonal ? 0 : sincePitch + 1;
-    if (loud && (state === "candidate" || sincePitch <= hissFrames)) {
+    if (loud && (state === "candidate" || tonal || sincePitch <= hissFrames || (zcr >= 0.02 && zcr <= 0.35))) {
       voiced++;
       if (tonal) pitched++;
       quiet = 0;

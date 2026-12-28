@@ -48,6 +48,18 @@ export function wavBytes(pcm: Int16Array, sampleRate = 16000): Uint8Array {
   return bytes;
 }
 
+export function normalizePcm(pcm: Int16Array): Int16Array {
+  let peak = 0;
+  for (const sample of pcm) peak = Math.max(peak, Math.abs(sample));
+  if (peak < 500 || peak >= 18000) return pcm;
+  const gain = Math.min(22000 / peak, 4);
+  const normalized = new Int16Array(pcm.length);
+  for (let i = 0; i < pcm.length; i++) {
+    normalized[i] = Math.max(-32768, Math.min(32767, Math.round((pcm[i] ?? 0) * gain)));
+  }
+  return normalized;
+}
+
 export function multipart(fields: Record<string, string>, file: { name: string; type: string; bytes: Uint8Array }, boundary: string): Uint8Array {
   const encoder = new TextEncoder();
   let head = "";
@@ -82,7 +94,10 @@ const HALLUCINATIONS = [
 ];
 
 export function cleanTranscript(text: string): string {
-  const trimmed = text.replace(/\s+/g, " ").trim();
+  let trimmed = text.replace(/\s+/g, " ").trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("«") && trimmed.endsWith("»"))) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
   const plain = trimmed
     .toLowerCase()
     .normalize("NFD")
@@ -95,6 +110,29 @@ export function cleanTranscript(text: string): string {
 }
 
 const LANGUAGE_NAME: Record<Language, string> = { "pt-BR": "português do Brasil", "en-US": "English", "es-ES": "español" };
+const STT_VOCABULARY: Record<Language, string> = {
+  "pt-BR": "LowFly, Obsidian, ChatGPT, Windows, Chrome, Edge, WhatsApp, Steam, Spotify, YouTube, VS Code, abrir, fechar, clicar, pesquisar",
+  "en-US": "LowFly, Obsidian, ChatGPT, Windows, Chrome, Edge, WhatsApp, Steam, Spotify, YouTube, VS Code, open, close, click, search",
+  "es-ES": "LowFly, Obsidian, ChatGPT, Windows, Chrome, Edge, WhatsApp, Steam, Spotify, YouTube, VS Code, abrir, cerrar, hacer clic, buscar",
+};
+
+export function buildSttPrompt(language: Language, hints: string[] = []): string {
+  let prompt = STT_VOCABULARY[language];
+  const seen = new Set(prompt.split(", ").map((term) => term.toLocaleLowerCase()));
+  let appended = 0;
+  for (const hint of hints) {
+    if (appended >= 8) break;
+    const term = hint.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 24).trim();
+    const key = term.toLocaleLowerCase();
+    if (!term || seen.has(key)) continue;
+    if (prompt.length + 2 + term.length > 240) continue;
+    seen.add(key);
+    prompt += `, ${term}`;
+    appended++;
+  }
+  return prompt;
+}
+
 /** Dedicated models first (about 0.8 s for a command). Flash Lite is the net for keys without them. */
 export const GEMINI_STT_MODELS = ["gemini-transcribe-1", "gemini-3.5-transcribe", "gemini-3.5-flash-lite"];
 
@@ -103,6 +141,7 @@ export interface SttOptions {
   config: AppConfig;
   provider: ProviderId;
   language: Language;
+  hints?: string[];
 }
 
 export interface Stt {
@@ -114,6 +153,7 @@ export interface Stt {
 export function createStt(options: SttOptions): Stt {
   const { net, config } = options;
   const lang = options.language.slice(0, 2);
+  const sttPrompt = buildSttPrompt(options.language, options.hints);
   let working: SttEngine | null = null;
   const unavailable = new Set<SttEngine>();
   let geminiModel = 0;
@@ -125,8 +165,8 @@ export function createStt(options: SttOptions): Stt {
     // gpt-transcribe takes a list of languages and no temperature; Whisper takes one language.
     const fields: Record<string, string> =
       engine === "openai"
-        ? { model: "gpt-transcribe", "languages[]": lang, response_format: "json" }
-        : { model: engine === "groq" ? "whisper-large-v3-turbo" : "whisper-1", language: lang, response_format: "json", temperature: "0" };
+        ? { model: "gpt-transcribe", "languages[]": lang, response_format: "json", prompt: sttPrompt }
+        : { model: engine === "groq" ? "whisper-large-v3-turbo" : "whisper-1", language: lang, response_format: "json", temperature: "0", prompt: sttPrompt };
     const body = multipart(fields, { name: "audio.wav", type: "audio/wav", bytes: wav }, boundary);
     const headers: Record<string, string> = { "content-type": `multipart/form-data; boundary=${boundary}` };
     if (engine !== "local") headers.authorization = `Bearer {{key:${engine}}}`;
@@ -157,7 +197,7 @@ export function createStt(options: SttOptions): Stt {
                 {
                   role: "user",
                   parts: [
-                    { text: `Transcreva este áudio em ${LANGUAGE_NAME[options.language]}. Responda só com a transcrição, sem comentários. Se não houver fala, responda vazio.` },
+                    { text: `Transcreva fielmente este comando de voz em ${LANGUAGE_NAME[options.language]}. Responda SOMENTE com a transcrição exata, sem aspas, sem pontuação inventada e sem comentários. Termos comuns: ${sttPrompt}. Se não houver fala humana clara, responda vazio.` },
                     { inlineData: { mimeType: "audio/wav", data: bytesToBase64(wav) } },
                   ],
                 },
@@ -206,6 +246,9 @@ export function createStt(options: SttOptions): Stt {
   }
 
   function autoOrder(): SttEngine[] {
+    if (options.provider === "openai" && config.openaiAuth === "chatgpt") {
+      return (["groq", "gemini", "openai", "local"] as SttEngine[]).filter((e) => !unavailable.has(e));
+    }
     const first = ORDER.find((e) => e === options.provider);
     const order = first ? [first, ...ORDER.filter((e) => e !== first)] : [...ORDER];
     return order.filter((e) => !unavailable.has(e));
@@ -216,7 +259,7 @@ export function createStt(options: SttOptions): Stt {
       return working;
     },
     async transcribe(pcm: Int16Array): Promise<string> {
-      const wav = wavBytes(pcm, 16000);
+      const wav = wavBytes(normalizePcm(pcm), 16000);
       const started = Date.now();
       /** A blip on the network must not cost the user a repeated command. */
       const again = async (engine: SttEngine, error: unknown): Promise<string> => {
@@ -231,7 +274,8 @@ export function createStt(options: SttOptions): Stt {
         return cleanTranscript(text);
       }
       // The engine that worked goes first. If it has a hiccup the others with a key take this one.
-      const order = working ? [working, ...autoOrder().filter((e) => e !== working)] : autoOrder();
+      const oauthOpenAi = options.provider === "openai" && config.openaiAuth === "chatgpt";
+      const order = working && !oauthOpenAi ? [working, ...autoOrder().filter((e) => e !== working)] : autoOrder();
       let firstReal: SttError | null = null;
       for (const engine of order) {
         try {

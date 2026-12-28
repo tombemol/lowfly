@@ -37,6 +37,8 @@ export interface AppConfig {
   stt: "auto" | "gemini" | "openai" | "groq" | "local";
   /** Cascade only: base URL of a local OpenAI-compatible Whisper server. */
   sttEndpoint: string;
+  /** Cascade only: neural TTS voice id ("auto", "pt-BR-ThalitaMultilingualNeural", ..., or "windows"). */
+  ttsVoice: string;
   language: Language;
   speed: Speed;
   confirm: ConfirmPolicy;
@@ -72,6 +74,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   endpoints: {},
   stt: "auto",
   sttEndpoint: "http://127.0.0.1:8080/v1",
+  ttsVoice: "auto",
   language: "pt-BR",
   speed: "balanced",
   confirm: "countdown",
@@ -107,6 +110,12 @@ export interface AppInfo {
   configPath: string;
   logPath: string;
   hotkeyError?: string | null;
+}
+
+export interface TtsAudio {
+  audioBase64: string;
+  mime: "audio/mpeg" | "audio/pcm";
+  sampleRate?: number;
 }
 
 // ---------------------------------------------------------------- obsidian vault memory
@@ -543,6 +552,8 @@ export interface BrainOptions {
   /** Opens a socket through Rust (or natively in tests). "{{key:gemini}}" is filled in there. */
   net: Net;
   config: AppConfig;
+  /** Optional vocabulary hints (open app names, etc.) to sharpen Cascade STT recognition. */
+  sttHints?: string[];
 }
 
 export interface Brain {

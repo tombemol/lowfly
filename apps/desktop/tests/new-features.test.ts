@@ -3,6 +3,8 @@ import { test } from "node:test";
 import { createEngineWith, type Deps } from "../src/engine/session.ts";
 import { systemPrompt } from "../src/engine/prompt.ts";
 import { createLlm, type Msg } from "../src/engine/cascade/llm.ts";
+import { buildSttPrompt, normalizePcm } from "../src/engine/cascade/stt.ts";
+import { cleanForSpeech, createNeuralTts, resolveNeuralVoice } from "../src/engine/cascade/tts.ts";
 import { activeModel } from "../src/providers/catalog.ts";
 import { checkProvider } from "../src/providers/check.ts";
 import { DEFAULT_CONFIG, type Action, type ActResult, type AppConfig, type Brain, type BrainOptions, type HttpRequest, type HttpResponse, type Net } from "../src/shared/types.ts";
@@ -185,4 +187,153 @@ test("ChatGPT Responses streaming parses text, function calls, and completed usa
   assert.deepEqual(deltas, ["Done"]);
   assert.deepEqual(result.calls, [{ id: "c1", name: "click", args: { target: "OK" } }]);
   assert.deepEqual(result.tokens, { input: 12, cached: 3, output: 4 });
+});
+
+test("neural TTS cleans markdown, pipelines Edge audio, falls back, and cancels on clear", async () => {
+  assert.equal(cleanForSpeech("## **Abrindo** [Chrome](https://google.com) com `ctrl+t`"), "Abrindo Chrome com ctrl+t");
+  assert.equal(resolveNeuralVoice("auto", "pt-BR"), "pt-BR-ThalitaMultilingualNeural");
+  assert.equal(resolveNeuralVoice("pt-BR-AntonioNeural", "pt-BR"), "pt-BR-AntonioNeural");
+
+  const played: string[] = [];
+  let releaseFirst!: () => void;
+  let calls = 0;
+  const tts = createNeuralTts({
+    config: { ...DEFAULT_CONFIG, language: "pt-BR", ttsVoice: "auto" },
+    net: { request: async () => ({ status: 500, headers: {}, body: "" }) } as unknown as Net,
+    ttsEdgeSpeak: async (text) => {
+      calls += 1;
+      if (calls === 1) await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      return { audioBase64: Buffer.from(text).toString("base64"), mime: "audio/mpeg", sampleRate: 24000 };
+    },
+    player: {
+      enqueue: () => { played.push("pcm"); },
+      enqueueEncoded: async (bytes) => { played.push(`mp3:${Buffer.from(bytes).toString("utf8")}`); },
+      speak: (text) => { played.push(`local:${text}`); },
+      clear: () => { played.push("clear"); },
+    },
+  });
+
+  tts.speak("**Primeira** frase.");
+  tts.speak("Segunda frase.");
+  assert.equal(calls, 2, "second sentence starts synthesizing before first finishes");
+  releaseFirst();
+  await tick(10);
+  assert.deepEqual(played, ["mp3:Primeira frase.", "mp3:Segunda frase."]);
+
+  // Barge-in clear cancels pending synthesis before playback.
+  played.length = 0;
+  let releasePending!: () => void;
+  const barge = createNeuralTts({
+    config: { ...DEFAULT_CONFIG, language: "pt-BR", ttsVoice: "auto" },
+    net: { request: async () => ({ status: 500, headers: {}, body: "" }) } as unknown as Net,
+    ttsEdgeSpeak: async () => {
+      await new Promise<void>((resolve) => { releasePending = resolve; });
+      return { audioBase64: Buffer.from("late").toString("base64"), mime: "audio/mpeg" };
+    },
+    player: {
+      enqueue: () => { played.push("pcm"); },
+      enqueueEncoded: async () => { played.push("mp3"); },
+      speak: () => { played.push("local"); },
+      clear: () => { played.push("clear"); },
+    },
+  });
+  barge.speak("Texto cancelado.");
+  barge.clear();
+  releasePending();
+  await tick(10);
+  assert.deepEqual(played, ["clear"]);
+
+  // Explicit "windows" voice uses local speech directly.
+  played.length = 0;
+  const winOnly = createNeuralTts({
+    config: { ...DEFAULT_CONFIG, language: "pt-BR", ttsVoice: "windows" },
+    net: {} as Net,
+    player: {
+      enqueue: () => {},
+      enqueueEncoded: async () => { played.push("mp3"); },
+      speak: (text) => { played.push(`local:${text}`); },
+      clear: () => {},
+    },
+  });
+  winOnly.speak("Offline.");
+  assert.deepEqual(played, ["local:Offline."]);
+
+  // Clear unblocks future speech even when a prior synthesis never resolves, and skips Gemini fallback.
+  played.length = 0;
+  let geminiCalls = 0;
+  let callNum = 0;
+  const unblocked = createNeuralTts({
+    config: { ...DEFAULT_CONFIG, language: "pt-BR", ttsVoice: "auto" },
+    net: { request: async () => { geminiCalls += 1; return { status: 200, headers: {}, body: "{}" }; } } as unknown as Net,
+    ttsEdgeSpeak: async (text) => {
+      callNum += 1;
+      if (callNum === 1) return await new Promise<never>(() => {});
+      return { audioBase64: Buffer.from(text).toString("base64"), mime: "audio/mpeg" };
+    },
+    player: {
+      enqueue: () => {},
+      enqueueEncoded: async (bytes) => { played.push(`mp3:${Buffer.from(bytes).toString("utf8")}`); },
+      speak: () => {},
+      clear: () => { played.push("clear"); },
+    },
+  });
+  unblocked.speak("Travada.");
+  unblocked.clear();
+  unblocked.speak("Nova frase.");
+  await tick(10);
+  assert.deepEqual(played, ["clear", "mp3:Nova frase."]);
+  assert.equal(geminiCalls, 0);
+
+  // Local-only Ollama, local STT, and loopback custom URLs stay offline with localOnly=true.
+  const localFlags: (boolean | undefined)[] = [];
+  for (const cfg of [
+    { ...DEFAULT_CONFIG, provider: "ollama" as const, ttsVoice: "auto" },
+    { ...DEFAULT_CONFIG, provider: "custom" as const, endpoints: { custom: "http://[::1]:11434/v1" }, ttsVoice: "auto" },
+    { ...DEFAULT_CONFIG, provider: "custom" as const, endpoints: { custom: "http://127.0.0.2:11434/v1" }, ttsVoice: "auto" },
+    { ...DEFAULT_CONFIG, provider: "custom" as const, endpoints: { custom: "http://llm.localhost:11434/v1" }, ttsVoice: "auto" },
+  ]) {
+    played.length = 0;
+    let externalCalls = 0;
+    const localOnly = createNeuralTts({
+      config: cfg,
+      net: { request: async () => { externalCalls += 1; return { status: 200, headers: {}, body: "{}" }; } } as unknown as Net,
+      ttsEdgeSpeak: async () => { externalCalls += 1; return { audioBase64: "", mime: "audio/mpeg" }; },
+      player: {
+        enqueue: () => {},
+        enqueueEncoded: async () => { played.push("mp3"); },
+        speak: (text, _lang, onlyLocal) => { played.push(`local:${text}`); localFlags.push(onlyLocal); },
+        clear: () => {},
+      },
+    });
+    localOnly.speak("Privado.");
+    await tick(5);
+    assert.equal(externalCalls, 0);
+    assert.deepEqual(played, ["local:Privado."]);
+  }
+  assert.deepEqual(localFlags, [true, true, true, true]);
+});
+
+test("STT normalizes quiet PCM, builds bounded hints, and session avoids duplicate model_turn_ended", async () => {
+  const quiet = new Int16Array([0, 1000, -2000, 1500]);
+  const boosted = normalizePcm(quiet);
+  const peak = Math.max(...Array.from(boosted, (n) => Math.abs(n)));
+  assert.ok(peak >= 7500 && peak <= 22000, `quiet speech boosted, got peak ${peak}`);
+  const silent = new Int16Array([0, 20, -30, 10]);
+  assert.equal(normalizePcm(silent), silent, "near-silence is not amplified");
+
+  const prompt = buildSttPrompt("pt-BR", ["Obsidian", "T3 Code", "obsidian", "  \nDiscord\t "]);
+  assert.match(prompt, /LowFly/);
+  assert.match(prompt, /T3 Code/);
+  assert.match(prompt, /Discord/);
+  assert.ok(prompt.length <= 240);
+
+  const r = sessionRig();
+  await r.start();
+  r.brains[0]!.events.modelText("Ol", false);
+  r.brains[0]!.events.modelText("Olá!", false);
+  r.brains[0]!.events.modelText("Olá!", true);
+  r.engine.stop();
+  await tick(0);
+  const events = (r.savedReports[0]!.events as { kind: string }[]).filter((e) => e.kind === "model_turn_ended");
+  assert.equal(events.length, 1, "only final modelText logs model_turn_ended");
 });

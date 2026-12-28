@@ -68,9 +68,9 @@ export function createSentences(emit: (sentence: string) => void): { push(delta:
 }
 
 /** Silence that may be the end of a command: the transcription and the answer start here, unseen. */
-const PAUSE_MS = 400;
+const PAUSE_MS = 550;
 /** Silence that is the end. A 1 s pause to think does not cut a command in two. */
-const END_MS = 1200;
+const END_MS = 1350;
 /** Windows voices at our rate, a little faster than real so a reply is never taken for an echo. */
 const SPOKEN_MS_PER_CHAR = 52;
 
@@ -112,7 +112,7 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
   const { events, provider, config } = options;
   const endpoint = (options.endpoint?.trim() || config.endpoints[provider]?.trim() || CATALOG[provider].endpoint).replace(/\/+$/, "");
   const llm = createLlm({ provider, model: options.model, endpoint, systemPrompt: options.systemPrompt, tools: options.tools, net: options.net, sleep: options.sleep, chatgptAuth: provider === "openai" && config.openaiAuth === "chatgpt" });
-  const stt = createStt({ net: options.net, config, provider, language: options.language });
+  const stt = createStt({ net: options.net, config, provider, language: options.language, ...(options.sttHints?.length ? { hints: options.sttHints } : {}) });
 
   const history: Msg[] = [];
   let frame: string | null = null;
@@ -149,7 +149,7 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
     const now = Date.now();
     if (now > spokenUntil) spoken = "";
     spoken += ` ${sentence}`;
-    spokenUntil = Math.max(now, spokenUntil) + sentence.length * SPOKEN_MS_PER_CHAR;
+    spokenUntil = Math.max(now, spokenUntil) + Math.max(3000, sentence.length * SPOKEN_MS_PER_CHAR);
     events.speak?.(sentence);
   });
 
@@ -261,9 +261,12 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
     cut = false;
     const calls = pending;
     const answering = running !== null;
-    if (halt("O usuário falou de novo antes de isto terminar.")) {
+    const speakingNow = Date.now() < spokenUntil;
+    const stopped = halt("O usuário falou de novo antes de isto terminar.");
+    if (speakingNow) hush();
+    if (stopped || speakingNow) {
       if (calls) events.toolCancelled(calls.map((c) => c.id));
-      if (answering || calls) events.interrupted();
+      if (answering || calls || speakingNow) events.interrupted();
     }
     begin(text);
   }
@@ -279,17 +282,17 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
       return;
     }
     if (!text) vad.rejected(pcm);
-    nothingSaid();
+    nothingSaid(false);
   }
 
   /** Noise or a lost transcription: go on with what was happening. */
-  function nothingSaid(): void {
+  function nothingSaid(emitTurnEnd = true): void {
     if (running || pending) return;
     const last = history.at(-1);
     if (cut && last && last.role !== "assistant") {
       cut = false;
       runModel();
-    } else events.turnEnd();
+    } else if (emitTurnEnd) events.turnEnd();
   }
 
   const vad = createVad(
@@ -298,14 +301,16 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
         if (closed) return;
         if (on) heardFrom = Date.now();
         events.userSpeaking(on);
-        // Barge-in: stop talking the moment the user really speaks. Hands in motion are only
-        // cancelled once the words arrive, so a cough does not abort an action.
-        if (on && running) {
-          generation++;
-          running.cancel();
-          running = null;
+        // Barge-in: stop talking the moment the user really speaks, even if the model
+        // already finished streaming text while neural audio is still playing.
+        if (on && (running || Date.now() < spokenUntil)) {
+          if (running) {
+            generation++;
+            running.cancel();
+            running = null;
+            cut = true;
+          }
           hush();
-          cut = true;
           events.interrupted();
         }
       },

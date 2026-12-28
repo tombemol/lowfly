@@ -22,6 +22,7 @@ import type {
   SessionReport,
   SessionReportInput,
   SessionReportSummary,
+  TtsAudio,
   VaultHit,
   VaultSaved,
   VaultStatus,
@@ -52,6 +53,8 @@ export const shell = {
   reportList: (limit = 50) => invoke<SessionReportSummary[]>("report_list", { limit }),
   reportRead: (id: string) => invoke<SessionReport>("report_read", { id }),
   openReportsDir: () => invoke<void>("open_reports_dir"),
+  ttsEdgeSpeak: (text: string, voice: string, language: string, rate?: string) =>
+    invoke<TtsAudio>("tts_edge_speak", { text, voice, language, rate: rate ?? null }),
   observe: (opts: ObserveOptions = {}) => invoke<Frame>("observe", { opts }),
   act: (action: Action) => invoke<ActResult>("act", { action }),
   actCancel: () => invoke<void>("act_cancel"),
