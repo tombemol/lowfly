@@ -6,7 +6,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
 };
 
-use crate::{hotkey, log, win32, windows};
+use crate::{Shell, hotkey, log, reports, vault, win32, windows};
 
 pub struct Tray {
     icon: TrayIcon,
@@ -16,10 +16,12 @@ pub struct Tray {
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let toggle = MenuItem::with_id(app, "toggle", "Começar", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Configurações", true, None::<&str>)?;
+    let vault_item = MenuItem::with_id(app, "vault", "Abrir Vault (Obsidian)", true, None::<&str>)?;
+    let reports_item = MenuItem::with_id(app, "reports", "Abrir relatórios", true, None::<&str>)?;
     let logs = MenuItem::with_id(app, "logs", "Abrir pasta de logs", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
     let line = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&toggle, &settings, &logs, &line, &quit])?;
+    let menu = Menu::with_items(app, &[&toggle, &settings, &vault_item, &reports_item, &logs, &line, &quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("LowFly: desligado")
         .menu(&menu)
@@ -27,6 +29,18 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "toggle" => hotkey::toggle(app),
             "settings" => windows::open_settings_soon(app, None),
+            "vault" => {
+                let (dir, _) = vault::active_vault_dir(&app.state::<Shell>().config());
+                let _ = vault::ensure_vault(&dir);
+                if let Err(e) = win32::shell_open(&dir.to_string_lossy()) {
+                    log::warn(format!("vault folder: {e}"));
+                }
+            }
+            "reports" => {
+                if let Err(e) = reports::open_reports_dir() {
+                    log::warn(format!("reports folder: {e}"));
+                }
+            }
             "logs" => {
                 let _ = std::fs::create_dir_all(log::dir());
                 if let Err(e) = win32::shell_open(&log::dir().to_string_lossy()) {

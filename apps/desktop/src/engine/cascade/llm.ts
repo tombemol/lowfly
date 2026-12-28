@@ -107,6 +107,7 @@ export interface LlmOptions {
   tools: ToolSpec[];
   net: Net;
   sleep?: (ms: number) => Promise<void>;
+  chatgptAuth?: boolean;
 }
 
 export interface Llm {
@@ -286,6 +287,71 @@ function openaiMessages(system: string, history: Msg[], images: boolean): Json[]
     }
   }
   return out;
+}
+
+/** Responses API uses a flat sequence of message, function_call and function_call_output items. */
+function responsesInput(history: Msg[], images: boolean): Json[] {
+  const out: Json[] = [];
+  const userContent = (text: string, image?: string | null) => [
+    { type: "input_text", text },
+    ...(image ? [{ type: "input_image", image_url: `data:image/jpeg;base64,${image}` }] : []),
+  ];
+  for (const m of history) {
+    if (m.role === "user") {
+      out.push({ role: "user", content: userContent(m.stale && images ? `${m.text}\n${OLD_SCREEN}` : m.text, images ? m.image : null) });
+    } else if (m.role === "assistant") {
+      if (m.text) out.push({ role: "assistant", content: [{ type: "output_text", text: m.text }] });
+      for (const c of m.calls) out.push({ type: "function_call", call_id: c.id, name: c.name, arguments: JSON.stringify(c.args) });
+    } else {
+      for (const r of m.results) out.push({ type: "function_call_output", call_id: r.id, output: JSON.stringify(r.output) });
+      if (m.image && images) out.push({ role: "user", content: userContent(SCREEN_NOW, m.image) });
+      else if (m.stale && images) out.push({ role: "user", content: userContent(OLD_SCREEN) });
+    }
+  }
+  return out;
+}
+
+function responsesParser(onText: (delta: string) => void): Parser {
+  let text = "";
+  const calls: { id: string; name: string; args: string }[] = [];
+  const byId = new Map<string, number>();
+  const tokens = { input: 0, cached: 0, output: 0 };
+  const parser: Parser = {
+    error: null,
+    feed(data) {
+      const ev = JSON.parse(data) as Json;
+      const type = ev.type;
+      if (type === "error" || type === "response.failed") {
+        parser.error = ev.error?.message ?? ev.response?.error?.message ?? "erro";
+      } else if (type === "response.output_text.delta") {
+        if (typeof ev.delta === "string") { text += ev.delta; onText(ev.delta); }
+      } else if (type === "response.output_item.added" || type === "response.output_item.done") {
+        const item = ev.item;
+        if (item?.type === "function_call") {
+          const id = item.call_id ?? item.id ?? `call_${calls.length}`;
+          let at = byId.get(id);
+          if (at === undefined) { at = calls.length; byId.set(id, at); calls.push({ id, name: "", args: "" }); }
+          const call = calls[at]!;
+          if (item.name) call.name = item.name;
+          if (typeof item.arguments === "string") call.args = item.arguments;
+        }
+      } else if (type === "response.function_call_arguments.delta") {
+        const id = ev.call_id ?? ev.item_id ?? `call_${calls.length}`;
+        let at = byId.get(id);
+        if (at === undefined) { at = calls.length; byId.set(id, at); calls.push({ id, name: "", args: "" }); }
+        calls[at]!.args += typeof ev.delta === "string" ? ev.delta : "";
+      } else if (type === "response.completed") {
+        const usage = ev.response?.usage ?? {};
+        tokens.input = usage.input_tokens ?? tokens.input;
+        tokens.output = usage.output_tokens ?? tokens.output;
+        tokens.cached = usage.input_tokens_details?.cached_tokens ?? tokens.cached;
+      }
+    },
+    finish() {
+      return { text, calls: calls.filter((c) => c.name && completeArgs(c.args)).map((c, i) => ({ id: c.id || `call_${i}`, name: c.name, args: parseArgs(c.args) })), tokens };
+    },
+  };
+  return parser;
 }
 
 // ---------------------------------------------------------------- Anthropic Messages
@@ -497,6 +563,7 @@ const MAX_SERVER_DELAY_MS = 8000;
 export function createLlm(options: LlmOptions): Llm {
   const { provider, model, net } = options;
   const wire = wireOf(provider);
+  const responses = provider === "openai" && options.chatgptAuth === true;
   const base = options.endpoint.replace(/\/+$/, "");
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   let textOnly = false;
@@ -520,6 +587,11 @@ export function createLlm(options: LlmOptions): Llm {
   function build(history: Msg[]): HttpRequest {
     const system = options.systemPrompt + (textOnly ? TEXT_ONLY_NOTE : "");
     if (wire === "openai") {
+      if (responses) {
+        const body: Json = { model, instructions: system, input: responsesInput(history, !textOnly), tools: options.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters })), store: false, stream: true };
+        const headers = { "content-type": "application/json", accept: "text/event-stream", authorization: "Bearer {{oauth:chatgpt}}" };
+        return { url: `${base}/responses`, method: "POST", headers, body: JSON.stringify(body), timeoutMs: 120000 };
+      }
       const body: Json = { model, stream: true, messages: openaiMessages(system, history, !textOnly), ...extras };
       if (options.tools.length > 0) {
         body.tools = options.tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
@@ -649,7 +721,7 @@ export function createLlm(options: LlmOptions): Llm {
       let waited = false;
       for (let tries = 0; tries < 6; tries++) {
         if (cancelled) throw new Cancelled();
-        const parser = wire === "openai" ? openaiParser(onText) : wire === "anthropic" ? anthropicParser(onText) : geminiParser(onText);
+        const parser = responses ? responsesParser(onText) : wire === "openai" ? openaiParser(onText) : wire === "anthropic" ? anthropicParser(onText) : geminiParser(onText);
         const res = await once(parser);
         if (res.status < 400) {
           if (parser.error) {

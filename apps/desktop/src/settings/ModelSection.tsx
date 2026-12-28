@@ -3,7 +3,7 @@ import { activeModel, CATALOG, type ModelInfo, type ProviderInfo } from "../prov
 import type { AppConfig, ProviderId } from "../shared/types.ts";
 import { CheckLine, KeyField } from "./KeyField.tsx";
 import { ProviderList } from "./ProviderPicker.tsx";
-import { isReady, missingEar, test, update, use, useStore, withEntry } from "./store.ts";
+import { isReady, missingEar, signInChatGpt, signOutChatGpt, test, update, use, useStore, withEntry } from "./store.ts";
 import { Choices, Icon, Row, Select, Status } from "./ui.tsx";
 
 export function ModelSection() {
@@ -20,7 +20,7 @@ export function ModelSection() {
       <div className="split" ref={split}>
         <div>
           <h2 className="list-title">Trocar de provedor</h2>
-          <ProviderList selected={selected} onSelect={setSelected} />
+          <ProviderList selected={selected} onSelect={setSelected} recommended={!Object.values(useStore().secrets ?? {}).some((secret) => secret.present) ? "gemini" : undefined} />
         </div>
         <ProviderDetail key={selected} provider={CATALOG[selected]} />
       </div>
@@ -69,7 +69,7 @@ function InUseCheck({ provider, beside }: { provider: ProviderInfo; beside: bool
 }
 
 function ProviderDetail({ provider }: { provider: ProviderInfo }) {
-  const { config, checks } = useStore();
+  const { config, checks, chatgptAuth, signingInChatGpt } = useStore();
   const active = config!.provider === provider.id;
   const endpointFirst = provider.id === "custom" || provider.id === "ollama";
   const forProvider = { ...config!, provider: provider.id };
@@ -99,6 +99,12 @@ function ProviderDetail({ provider }: { provider: ProviderInfo }) {
       </header>
 
       {endpointFirst && <Server provider={provider} />}
+
+      {provider.id === "openai" && <section className="block auth-card">
+        <h3>Conta ChatGPT (Plus/Pro)</h3>
+        <p className="hint">Usa a cota da sua assinatura ChatGPT na Responses API (GPT-6.1 Terra / GPT-6 Luna) sem precisar comprar créditos de API separados.</p>
+        {chatgptAuth.signedIn ? <div className="field-note"><span className="value">Conectado como {chatgptAuth.email ?? chatgptAuth.name ?? "sua conta"}</span><button type="button" onClick={() => void update({ openaiAuth: "key" })}>Trocar para chave de API</button><button type="button" onClick={() => void signOutChatGpt()}>Sair</button></div> : <button type="button" className="primary" disabled={signingInChatGpt} onClick={() => void signInChatGpt()}>{signingInChatGpt ? "Abrindo acesso…" : "Entrar com ChatGPT"}</button>}
+      </section>}
 
       {keyFirst && key}
       {active && ready && !failed && earFirst && <section className="block"><EarKey /></section>}

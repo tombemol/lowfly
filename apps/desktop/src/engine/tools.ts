@@ -144,7 +144,18 @@ export const TOOLS: ToolSpec[] = [
       y: { type: "number", description: "Top edge of the zoom area, 0 to 1000." },
       width: { type: "number" },
       height: { type: "number" },
+      grid: { type: "boolean", description: "Set grid=true when targeting small or unlabeled areas like chessboards, canvases, or icon grids to overlay a 0..1000 coordinate grid." },
     }),
+  },
+  {
+    name: "recall_memory",
+    description: "Search the user's persistent Obsidian Vault memory for saved preferences, notes, facts, or past context.",
+    parameters: object({ query: { type: "string" } }, ["query"]),
+  },
+  {
+    name: "save_memory",
+    description: "Save a durable note into the user's Obsidian Vault memory when the user asks you to remember something. Never save passwords, card numbers, or API keys.",
+    parameters: object({ title: { type: "string" }, content: { type: "string" }, tags: { type: "array", items: { type: "string" } } }, ["title", "content"]),
   },
   {
     name: "point_at",
@@ -294,6 +305,8 @@ export function toAction(name: string, args: Record<string, unknown>): Action | 
       return { kind: "wait", ms: Math.round(clamp(num(args.seconds) ?? 1, 0.2, 10) * 1000) };
     case "look":
     case "end_session":
+    case "recall_memory":
+    case "save_memory":
       return null;
     default:
       return `unknown tool ${name}`;
@@ -340,6 +353,8 @@ const PT: Copy = {
   highlight: "Mostrando {0}",
   wait: "Esperando carregar",
   look: "Olhando a tela",
+  recall_memory: "Consultando memória",
+  save_memory: "Salvando na memória",
 };
 const EN: Copy = {
   click: "Clicking {0}",
@@ -380,15 +395,17 @@ const EN: Copy = {
   highlight: "Showing {0}",
   wait: "Waiting for it to load",
   look: "Looking at the screen",
+  recall_memory: "Searching memory",
+  save_memory: "Saving to memory",
 };
 
 const short = (text: string, max = 34) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 /** What the HUD shows while the hands work. */
-export function describe(action: Action | "look", language: Language): string {
+export function describe(action: Action | "look" | "recall_memory" | "save_memory", language: Language): string {
   const copy = language === "en-US" ? EN : PT;
   const say = (key: string, value = "") => (copy[key] ?? key).replace("{0}", value);
-  if (action === "look") return say("look");
+  if (action === "look" || action === "recall_memory" || action === "save_memory") return say(action);
   switch (action.kind) {
     case "click":
       if (!action.target) return say("here");

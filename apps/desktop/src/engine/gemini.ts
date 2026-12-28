@@ -6,11 +6,11 @@ import { base64ToPcm, level, pcmToBase64, VoiceGate } from "./pcm.ts";
 const PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const MAX_RECONNECTS = 7;
 /**
- * Every model call bills the whole context again. Past this size, and only while nobody is talking, a fresh
- * session takes over with a short recap. The server's own compression is not an option at small sizes: it cuts
+ * Every model call bills the whole context again. Past this size, and only while nobody is talking, renew the
+ * socket while resuming the same session. The server's own compression is not an option at small sizes: it cuts
  * the running task out of the context and the model repeats its last action for ever.
  */
-const FRESH_TOKENS = 9000;
+const FRESH_TOKENS = 48000;
 const IDLE_MS = 2500;
 /** Audio kept while a connection is replaced. */
 const KEEP_AUDIO_MS = 8000;
@@ -94,7 +94,8 @@ export function createGeminiBrain(options: BrainOptions): Brain {
   let leaving = false;
   /** The first session is up: from here on a lost connection is repaired in silence. */
   let begun = false;
-  let readyAt = 0;
+  /** The current WebSocket's lifetime, separate from when setup finished. */
+  let connectedAt = 0;
   /** Tokens of one model call, estimated from the last turn. */
   let context = 0;
   let rounds = 1;
@@ -149,7 +150,7 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     if ("setupComplete" in message) {
       ready = true;
       begun = true;
-      readyAt = lastEvent = Date.now();
+      lastEvent = Date.now();
       if (lastFrame) push({ realtimeInput: { video: { data: lastFrame, mimeType: "image/jpeg" } } });
       for (const body of outbox.splice(0)) socket?.send(body);
       for (const pcm of unheard) sendPcm(pcm);
@@ -158,7 +159,11 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     }
 
     const update = record(message.sessionResumptionUpdate);
-    if (update.resumable && text(update.newHandle)) handle = text(update.newHandle);
+    if (update.resumable === false) {
+      handle = null;
+    } else if (update.resumable && text(update.newHandle)) {
+      handle = text(update.newHandle);
+    }
 
     if ("serverContent" in message) {
       lastEvent = Date.now();
@@ -264,7 +269,7 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     if (now - lastEvent < IDLE_MS) return;
     // In a loud room the pause never comes; at twice the size any quiet moment of the server will do.
     if (now - lastLoud < 1200 && context < FRESH_TOKENS * 2) return;
-    renew(null);
+    renew(handle);
   }
 
   /** A planned new connection: with a handle the server keeps the history, without one the recap replaces it. */
@@ -347,7 +352,7 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     const wasReady = ready;
     ready = false;
     socket = null;
-    if (wasReady && Date.now() - readyAt > 10000) reconnects = 0;
+    if (wasReady && connectedAt && Date.now() - connectedAt > 10000) reconnects = 0;
     let [message, info] = geminiFailure(detail, status);
     if (!wasReady && handle && reconnects > 3) handle = null;
     if (!wasReady && handle && /not found|invalid|expired|handle|session/i.test(detail) && !/api.?key/i.test(detail)) {
@@ -385,7 +390,9 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     finishUser();
     finishModel();
     const task = history.at(-1);
-    if (busy && begun && task) {
+    // A resumed handle already contains the in-flight request. Replaying it here would
+    // make Gemini act twice; only hand it over when the old context was actually lost.
+    if (busy && begun && task && !handle) {
       // The server forgets a turn that was cut: hand the request over.
       const steps = task.did.length ? ` Steps already done: ${task.did.slice(-8).join("; ")}.` : "";
       outbox.unshift(
@@ -402,6 +409,7 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     generation += 1;
     reconnects += 1;
     ready = false;
+    connectedAt = 0;
     leaving = false;
     dropCalls();
     const previous = socket;
@@ -417,7 +425,10 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     const mine = ++generation;
     try {
       const next = await net.socket(url, {}, (event) => {
-        if (event.type === "open") return;
+        if (event.type === "open") {
+          connectedAt = Date.now();
+          return;
+        }
         onSocket(mine, event);
       });
       if (closed || mine !== generation) {

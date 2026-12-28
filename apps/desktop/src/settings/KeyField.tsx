@@ -53,7 +53,7 @@ export function KeyField({ provider, helper }: {
   return (
     <section className="block">
       <div className="block-head">
-        <h3><label htmlFor={editing ? id : undefined}>{helper ? `Chave de acesso: ${provider.name}` : "Chave de acesso"}</label></h3>
+        <h3><label htmlFor={editing ? id : undefined}>{helper ? `Chave de acesso: ${provider.name}` : provider.id === "openai" ? "Chave de API da OpenAI" : "Chave de acesso"}</label></h3>
         {provider.keyUrl && (
           <button type="button" className={saved?.present ? "link" : "with-icon"} onClick={() => openExternal(provider.keyUrl)}>
             Pegar uma chave <Icon name="external" size={16} />
@@ -115,6 +115,7 @@ export function KeyField({ provider, helper }: {
         ) : (
           <CheckLine provider={provider} />
         )}
+        {provider.id === "openai" && <span className="hint">Para voz ao vivo (GPT Realtime 2.1), é preciso chave de API com saldo separado da assinatura ChatGPT.</span>}
         {check?.status === "fail" && !active && !helper && !problem && saved?.present && (
           <button type="button" className="link" onClick={() => use(provider.id)}>Usar mesmo assim</button>
         )}

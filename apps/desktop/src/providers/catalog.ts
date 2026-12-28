@@ -194,6 +194,9 @@ export const CATALOG: Record<ProviderId, ProviderInfo> = {
 export function activeModel(config: AppConfig): ModelInfo {
   const provider = CATALOG[config.provider];
   const id = config.models[config.provider] ?? provider.defaultModel;
+  if (config.provider === "openai" && config.openaiAuth === "chatgpt" && (!id || /realtime/i.test(id))) {
+    return provider.models.find((m) => m.id === "gpt-6.1-terra")!;
+  }
   return (
     provider.models.find((m) => m.id === id) ?? {
       id,

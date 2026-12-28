@@ -444,6 +444,12 @@ function ErrorCard({ error, leaving, onFix, onDismiss }: { error: EngineError; l
 /** Room around the content for the shadow. Keep in sync with .hud-stage in hud.css. */
 const CAPTION_MS = 4000;
 const INTRO_MS = 4500;
+const REPORT_TOAST_MS = 8000;
+
+function formatDuration(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  return seconds >= 60 ? `${Math.floor(seconds / 60)} min ${seconds % 60} s` : `${seconds} s`;
+}
 
 export function Hud({ engine }: { engine: Engine }) {
   const subscribe = useCallback((listener: () => void) => engine.subscribe(listener), [engine]);
@@ -572,6 +578,35 @@ export function Hud({ engine }: { engine: Engine }) {
   const glyph =
     phase === "acting" ? icons.pointer : phase === "yielding" ? icons.hold : phase === "confirming" ? icons.ask : phase === "error" ? icons.alert : <Mark />;
   const modelName = CATALOG[snap.provider].models.find((m) => m.id === snap.model)?.label ?? snap.model;
+  const [reportDismissed, setReportDismissed] = useState(false);
+  const [reportHovered, setReportHovered] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [reportErrorDismissed, setReportErrorDismissed] = useState(false);
+  const reportKey = snap.lastReport ? `${snap.lastReport.id}:${snap.lastReport.endedAt}` : "";
+  useEffect(() => {
+    if (!snap.lastReport || phase !== "off") return;
+    setReportDismissed(false);
+    setCopied(false);
+    const timer = setTimeout(() => {
+      if (!reportHovered) setReportDismissed(true);
+    }, REPORT_TOAST_MS);
+    return () => clearTimeout(timer);
+  }, [reportKey, phase, reportHovered, snap.lastReport]);
+  useEffect(() => {
+    if (snap.reportError) setReportErrorDismissed(false);
+  }, [snap.reportError]);
+  const reportVisible = phase === "off" && !!snap.lastReport && !snap.reportError && !reportDismissed;
+  const reportErrorVisible = phase === "off" && !!snap.reportError && !reportErrorDismissed;
+  const copyReport = async () => {
+    if (!snap.lastReport || !inTauri) return;
+    try {
+      const report = await shell.reportRead(snap.lastReport.id);
+      await navigator.clipboard.writeText(report.markdown);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  };
   const metaText =
     phase === "off"
       ? `${snap.providerName} · ${modelName}`
@@ -668,6 +703,12 @@ export function Hud({ engine }: { engine: Engine }) {
                 </IconButton>
               )}
             </div>
+            {running && !typing ? (
+              <button type="button" className="model-chip" onClick={() => inTauri && void shell.openSettings("modelo").catch(() => {})} title="Trocar modelo" aria-label={`Modelo ativo: ${modelName}. Abrir configurações de modelo`}>
+                <span className="meta-dot" aria-hidden="true" />
+                <span>{modelName}</span>
+              </button>
+            ) : null}
             {phase === "acting" ? <span className="runway" aria-hidden="true" /> : null}
           </div>
         )}
@@ -685,6 +726,32 @@ export function Hud({ engine }: { engine: Engine }) {
 
         {errorCard.mounted && lastError ? (
           <ErrorCard error={lastError} leaving={errorCard.leaving} onFix={fixError} onDismiss={() => engine.stop()} />
+        ) : null}
+
+        {reportVisible && snap.lastReport ? (
+          <section className="card report-card" role="status" onPointerEnter={() => setReportHovered(true)} onPointerLeave={() => setReportHovered(false)}>
+            <div className="report-heading">
+              <span className="report-mark" aria-hidden="true">✓</span>
+              <div className="card-copy">
+                <h2>Relatório salvo</h2>
+                <p>{formatDuration(snap.lastReport.durationMs)} · {snap.lastReport.actions} {snap.lastReport.actions === 1 ? "ação" : "ações"}</p>
+              </div>
+              <span className={`friction-badge${snap.lastReport.frictionCount ? " has-friction" : ""}`}>
+                {snap.lastReport.frictionCount ? `${snap.lastReport.frictionCount} ${snap.lastReport.frictionCount === 1 ? "ponto" : "pontos"} de melhoria` : "Tudo fluido"}
+              </span>
+            </div>
+            <div className="card-actions">
+              <button type="button" className="button" onClick={() => void copyReport()}>{copied ? "Copiado!" : "Copiar"}</button>
+              <button type="button" className="button is-primary" onClick={() => inTauri && void shell.openSettings("relatorios").catch(() => {})}>Ver relatórios</button>
+              <button type="button" className="button report-close" onClick={() => setReportDismissed(true)}>Fechar</button>
+            </div>
+          </section>
+        ) : null}
+        {reportErrorVisible ? (
+          <div className="report-error" role="status">
+            <span>Não foi possível salvar o relatório</span>
+            <button type="button" onClick={() => setReportErrorDismissed(true)}>Fechar</button>
+          </div>
         ) : null}
 
         {/* Leaves at once when the captions take its place, so the two are never stacked by surprise. */}

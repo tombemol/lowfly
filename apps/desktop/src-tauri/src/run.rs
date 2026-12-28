@@ -68,9 +68,9 @@ pub fn run(app: &AppHandle, action: &Action, cancel: &Cancel) -> ActResult {
         approved: action.approved,
         before: None,
         settle: Duration::from_millis(match speed {
-            config::Speed::Calm => 1200,
-            config::Speed::Balanced => 700,
-            config::Speed::Fast => 350,
+            config::Speed::Calm => 650,
+            config::Speed::Balanced => 380,
+            config::Speed::Fast => 220,
         }),
         out: ActResult::default(),
     };
@@ -164,6 +164,20 @@ impl Run<'_> {
         let label = spot.target.clone().filter(|t| !t.trim().is_empty());
         if label.is_none() && point.is_none() {
             return Err(Stop::Say("needs a target or x and y".into()));
+        }
+        if label.is_none()
+            && let Some((x, y)) = point
+        {
+            return Ok(eyes::Hit {
+                x,
+                y,
+                name: String::new(),
+                role: "point".into(),
+                source: eyes::Source::Point,
+                rect: None,
+                editable: false,
+                score: 1.0,
+            });
         }
         let shown = label.clone().unwrap_or_default();
         let found = eyes::resolve(&eyes::Query { label, point, editable }, RESOLVE_BUDGET);

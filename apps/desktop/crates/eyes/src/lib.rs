@@ -15,7 +15,7 @@ mod uia;
 mod win;
 mod worker;
 
-pub use capture::{active_monitor, capture, capture_rect, changed, monitors, wait_settled};
+pub use capture::{active_monitor, capture, capture_opts, capture_rect, capture_rect_opts, changed, monitors, wait_settled};
 pub use resolve::{focused, read_screen, resolve};
 
 #[derive(Debug, thiserror::Error)]

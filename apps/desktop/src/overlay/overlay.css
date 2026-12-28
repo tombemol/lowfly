@@ -234,6 +234,8 @@ body[data-test-bg="dark"] {
 /* ------------------------------------------------------------ note bubble */
 
 .note {
+  position: absolute;
+  z-index: 4;
   max-width: 300px;
   padding: 8px 12px;
   border-radius: var(--lf-radius-m);
@@ -241,10 +243,18 @@ body[data-test-bg="dark"] {
   box-shadow: 0 0 0 1px var(--lf-line-outer), inset 0 0 0 1px var(--lf-line-strong), var(--lf-shadow-2);
   line-height: 1.35;
   opacity: 0;
-  transition: opacity var(--lf-dur-base) linear;
+  transform-origin: 50% 100%;
+  transition: opacity 180ms ease, filter 180ms ease;
+  filter: blur(2px);
 }
 .note[data-on="true"] {
   opacity: 1;
+  filter: blur(0);
+  animation: note-in 260ms cubic-bezier(.2,.8,.2,1) both;
+}
+@keyframes note-in {
+  from { opacity: 0; translate: 0 6px; scale: .96; }
+  to { opacity: 1; translate: 0 0; scale: 1; }
 }
 .note-tip {
   position: absolute;
@@ -254,12 +264,27 @@ body[data-test-bg="dark"] {
   height: 12px;
   border-radius: 2px;
   background: var(--lf-signal);
-  z-index: -1;
+  box-shadow: 0 0 0 2px var(--lf-ink-1);
 }
 .note[data-side="above"] .note-tip {
   top: auto;
   bottom: -5px;
 }
+.note-dot {
+  position: absolute;
+  z-index: 5;
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--lf-signal);
+  border-radius: 50%;
+  background: var(--lf-ink-1);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lf-signal) 22%, transparent), 0 0 12px var(--lf-signal);
+  opacity: 0;
+  scale: .5;
+  transition: opacity 160ms ease, scale 220ms var(--lf-ease-out);
+  pointer-events: none;
+}
+.note[data-on="true"] + .note-dot { opacity: 1; scale: 1; }
 .note span {
   position: relative;
 }
@@ -269,9 +294,12 @@ body[data-test-bg="dark"] {
     animation: none;
   }
   .ring i,
-  .chip {
+  .chip,
+  .note,
+  .note-dot {
     transition: none;
   }
+  .note[data-on="true"] { animation: none; }
   /* No growth, but the click still shows: a still circle that fades. */
   .ripple {
     animation-name: ripple-fade;

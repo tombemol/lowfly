@@ -111,7 +111,7 @@ const SAY_AGAIN: Record<string, string> = {
 export function createCascadeBrain(options: CascadeOptions): Brain {
   const { events, provider, config } = options;
   const endpoint = (options.endpoint?.trim() || config.endpoints[provider]?.trim() || CATALOG[provider].endpoint).replace(/\/+$/, "");
-  const llm = createLlm({ provider, model: options.model, endpoint, systemPrompt: options.systemPrompt, tools: options.tools, net: options.net, sleep: options.sleep });
+  const llm = createLlm({ provider, model: options.model, endpoint, systemPrompt: options.systemPrompt, tools: options.tools, net: options.net, sleep: options.sleep, chatgptAuth: provider === "openai" && config.openaiAuth === "chatgpt" });
   const stt = createStt({ net: options.net, config, provider, language: options.language });
 
   const history: Msg[] = [];

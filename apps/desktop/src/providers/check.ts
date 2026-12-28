@@ -27,7 +27,7 @@ export function baseUrl(provider: ProviderId, config: AppConfig): string {
   return (config.endpoints[provider]?.trim() || CATALOG[provider].endpoint).replace(/\/+$/, "");
 }
 
-function listRequest(provider: ProviderId, base: string): HttpRequest {
+function listRequest(provider: ProviderId, base: string, chatgpt = false): HttpRequest {
   if (provider === "gemini") {
     return { url: `${base}/v1beta/models?pageSize=1000`, headers: { "x-goog-api-key": "{{key:gemini}}" }, timeoutMs: 15000 };
   }
@@ -39,12 +39,13 @@ function listRequest(provider: ProviderId, base: string): HttpRequest {
     };
   }
   const headers: Record<string, string> = {};
+  if (chatgpt) headers.authorization = "Bearer {{oauth:chatgpt}}";
   // The key of the user's own server is optional: Rust drops the header when there is none.
-  if (CATALOG[provider].needsKey || provider === "custom") headers.authorization = `Bearer {{key:${provider}}}`;
+  if (!chatgpt && (CATALOG[provider].needsKey || provider === "custom")) headers.authorization = `Bearer {{key:${provider}}}`;
   return { url: `${base}/models`, headers, timeoutMs: provider === "ollama" ? 5000 : 15000 };
 }
 
-function parseIds(provider: ProviderId, body: string): { id: string; label: string }[] | null {
+function parseIds(provider: ProviderId, body: string, chatgpt = false): { id: string; label: string }[] | null {
   let json: unknown;
   try {
     json = JSON.parse(body);
@@ -66,7 +67,8 @@ function parseIds(provider: ProviderId, body: string): { id: string; label: stri
   }
   const list = Array.isArray(root.data) ? root.data : Array.isArray(json) ? json : Array.isArray(root.models) ? root.models : null;
   if (!list) return null;
-  for (const m of list as { id?: string; name?: string; display_name?: string }[]) {
+  for (const m of list as { id?: string; name?: string; display_name?: string; visibility?: string }[]) {
+    if (chatgpt && m.visibility !== undefined && m.visibility !== "list") continue;
     const id = m.id ?? m.name ?? "";
     if (id) out.push({ id, label: m.display_name ?? id });
   }
@@ -86,18 +88,19 @@ export async function checkProvider(net: Net, provider: ProviderId, config: AppC
       const auth = await net.request({ url: `${base}/key`, headers: { authorization: "Bearer {{key:openrouter}}" }, timeoutMs: 15000 });
       if (auth.status >= 400) return fail(explainHttp(provider, auth.status, auth.body).message);
     }
-    const res = await net.request(listRequest(provider, base));
+    const chatgpt = provider === "openai" && config.openaiAuth === "chatgpt";
+    const res = await net.request(listRequest(provider, base, chatgpt));
     if (res.status >= 400) {
       if (provider === "custom" && (res.status === 404 || res.status === 405)) {
         return fail(`Este endereço respondeu, mas não tem a lista de modelos (erro ${res.status}). Ele costuma terminar em /v1.`);
       }
       return fail(explainHttp(provider, res.status, res.body).message);
     }
-    const listed = parseIds(provider, res.body);
+    const listed = parseIds(provider, res.body, chatgpt);
     if (!listed) {
       return fail(`${base} respondeu, mas não parece uma API de modelos. Confira o endereço, ele costuma terminar em /v1.`);
     }
-    const usable = listed.filter((m) => isBrainModel(m.id));
+    const usable = listed.filter((m) => isBrainModel(m.id) && (!chatgpt || !/realtime/i.test(m.id)));
     if (usable.length === 0) {
       if (provider === "ollama") {
         return fail(`O Ollama está rodando, mas sem nenhum modelo. Instale um com: ollama pull ${info.defaultModel}`);
@@ -107,7 +110,7 @@ export async function checkProvider(net: Net, provider: ProviderId, config: AppC
     const ids = new Set(usable.map((m) => m.id));
     // Ollama lists "qwen4:latest" for the catalog's "qwen4".
     const has = (id: string) => ids.has(id) || ids.has(`${id}:latest`);
-    const fromCatalog = info.models.filter((m) => has(m.id));
+    const fromCatalog = info.models.filter((m) => has(m.id) && (!chatgpt || !/realtime/i.test(m.id))).map((m) => chatgpt ? { ...m, mode: "cascade" as const } : m);
     const catalogIds = new Set(info.models.flatMap((m) => [m.id, `${m.id}:latest`]));
     const others: ModelInfo[] = usable
       .filter((m) => !catalogIds.has(m.id))
@@ -115,10 +118,10 @@ export async function checkProvider(net: Net, provider: ProviderId, config: AppC
         id: m.id,
         label: m.label,
         note: "",
-        mode: /live|realtime|native-audio/i.test(m.id) ? "realtime" : "cascade",
+        mode: chatgpt ? "cascade" : /live|realtime|native-audio/i.test(m.id) ? "realtime" : "cascade",
       }));
     const count = fromCatalog.length + others.length;
-    const message = info.needsKey
+    const message = chatgpt ? "Conectado com sua conta ChatGPT." : info.needsKey
       ? `Chave funcionando. ${count} ${count === 1 ? "modelo disponível" : "modelos disponíveis"}.`
       : `Conectado. ${count} ${count === 1 ? "modelo disponível" : "modelos disponíveis"}.`;
     return { ok: true, message, models: [...fromCatalog, ...others] };

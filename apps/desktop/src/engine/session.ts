@@ -16,6 +16,9 @@ import {
   type ObserveOptions,
   type Phase,
   type ProviderId,
+  type DiagnosticEvent,
+  type SessionEndReason,
+  type SessionReportTotals,
   type ToolCall,
   type ToolResult,
 } from "../shared/types.ts";
@@ -119,6 +122,30 @@ export function createEngineWith(deps: Deps): Engine {
   let epoch = 0;
   let ready = false;
   let micLevel = 0;
+  let sessionId = "";
+  let startedAt = 0;
+  let reportFinalized = false;
+  let reportAppVersion = "unknown";
+  let reportOs = "unknown";
+  const totals: SessionReportTotals = emptyTotals();
+  let events: DiagnosticEvent[] = [];
+
+  function emptyTotals(): SessionReportTotals {
+    return { turns: 0, actions: 0, actionFailures: 0, actionCancellations: 0, pointFallbacks: 0, unchangedActions: 0, confirmations: 0, confirmationRejections: 0, takeovers: 0, disconnects: 0, memoryRecalls: 0, memorySaves: 0, inputTokens: 0, outputTokens: 0, estimatedUsd: null, droppedEvents: 0 };
+  }
+  function record(kind: DiagnosticEvent["kind"], code?: string) {
+    if (!startedAt) return;
+    if (events.length >= 500) { totals.droppedEvents += 1; return; }
+    events.push({ atMs: Math.max(0, Date.now() - startedAt), kind, ...(code ? { code } : {}) });
+  }
+  function finalizeReport(reason: SessionEndReason) {
+    if (reportFinalized || startedAt <= 0) return;
+    reportFinalized = true;
+    record("session_ended", reason);
+    if (!shell.reportSave) return;
+    const input = { sessionId, startedAt, endedAt: Date.now(), endReason: reason, appVersion: reportAppVersion, os: reportOs, provider: config.provider, model: activeModel(config).id, totals: { ...totals }, events: [...events] };
+    void shell.reportSave?.(input).then((lastReport) => set({ lastReport, reportError: null })).catch((error) => set({ reportError: String(error) }));
+  }
 
   const queue: ToolCall[] = [];
   const withdrawn = new Set<string>();
@@ -367,7 +394,8 @@ export function createEngineWith(deps: Deps): Engine {
         if (mine !== epoch || !brain) return;
         const last = live.at(-1);
         if (!last) continue;
-        if (!last.image) {
+        const memoryOnly = live.length > 0 && live.every((result) => result.name === "recall_memory" || result.name === "save_memory");
+        if (!last.image && !memoryOnly) {
           try {
             const frame = await shell.observe(frameOptions());
             if (frame.jpeg) last.image = frame.jpeg;
@@ -425,6 +453,35 @@ export function createEngineWith(deps: Deps): Engine {
     if (steps > MAX_STEPS)
       return answer({ ok: false, detail: "Too many steps in a row. Stop now and tell the user in one sentence where you are." });
 
+    if (call.name === "recall_memory" || call.name === "save_memory") {
+      if (!config.memoryEnabled) return answer({ ok: false, detail: "Persistent memory is disabled in LowFly Settings." });
+      set({ action: describe(call.name, config.language) });
+      refresh();
+      try {
+        if (call.name === "recall_memory") {
+          const query = typeof call.args.query === "string" ? call.args.query.trim() : "";
+          if (!query) return answer({ ok: false, detail: "recall_memory needs query" });
+          const hits = await shell.vaultRecall(query);
+          totals.memoryRecalls += 1;
+          record("memory_recalled");
+          return answer({ ok: true, results: hits });
+        }
+        const title = typeof call.args.title === "string" ? call.args.title.trim() : "";
+        const content = typeof call.args.content === "string" ? call.args.content.trim() : "";
+        const tags = Array.isArray(call.args.tags) ? call.args.tags.filter((tag): tag is string => typeof tag === "string") : undefined;
+        const text = `${title}\n${content}\n${tags?.join(" ") ?? ""}`;
+        const sensitive = /(?:sk-|AIza|gsk_|xai-|Bearer\s|senha\s*:|password\s*:)|(?<!\d)\d{13,19}(?!\d)/i.test(text);
+        if (sensitive) return answer({ ok: false, detail: "This note looks like it contains sensitive data and was not saved." });
+        if (!title || !content) return answer({ ok: false, detail: "save_memory needs title and content" });
+        const saved = await shell.vaultRemember(title, content, tags);
+        totals.memorySaves += 1;
+        record("memory_saved");
+        return answer({ ok: true, saved });
+      } catch (error) {
+        return answer({ ok: false, detail: String(error) });
+      }
+    }
+
     const action = toAction(call.name, call.args);
     if (typeof action === "string") return answer({ ok: false, detail: action });
     if (action === null) {
@@ -446,29 +503,42 @@ export function createEngineWith(deps: Deps): Engine {
     set({ action: describe(action, config.language) });
     refresh();
     const mine = epoch;
+    const toolCode = TOOLS.find((tool) => tool.name === call.name)?.name;
+    totals.actions += 1;
+    record("action_started", toolCode);
     try {
       let result = await shell.act(config.confirm === "never" ? { ...action, approved: true } : action);
       // The session ended while the hands were busy: never ask or act for a session that is gone.
       if (mine !== epoch) return answer({ ok: false, detail: "The session ended." });
       if (result.risk) {
+        totals.confirmations += 1;
+        record("confirmation_requested");
         // The call was withdrawn before the question came up: nobody is waiting for it, so nothing risky starts.
         if (withdrawn.has(call.id))
           return answer({ ok: false, detail: "Not done: it needs the user's approval and you were interrupted first. Ask again if they still want it." });
         const yes = await confirm(call, result.risk, action);
         if (!yes) {
+          totals.confirmationRejections += 1;
+          record("confirmation_rejected");
           confirmRejected = true;
           return answer({ ok: false, detail: "The user cancelled this action. Do not retry it. Wait for what they want next." });
         }
         result = await shell.act({ ...action, approved: true });
+        record("confirmation_approved");
         if (result.ok) justDone = { key, at: Date.now(), output: report(result) };
       }
       if (action.kind === "system" && action.action === "lock" && result.ok) {
         later(() => mine === epoch && stop(), 1200);
       }
       log("info", `${call.name} ok=${result.ok} source=${result.hit?.source ?? "-"} ms=${result.ms}`);
+      record(result.ok ? "action_succeeded" : "action_failed", toolCode);
+      if (!result.ok) totals.actionFailures += 1;
+      if (result.ok && !result.changed) totals.unchangedActions += 1;
       return answer(report(result));
     } catch (error) {
       log("error", `${call.name}: ${String(error)}`);
+      totals.actionFailures += 1;
+      record("action_failed", toolCode);
       return answer({ ok: false, detail: String(error) });
     }
   }
@@ -510,9 +580,7 @@ export function createEngineWith(deps: Deps): Engine {
     try {
       const [items, frame] = await Promise.all([
         shell.readScreen(70),
-        shell.observe(
-          zoom ? { region: { x: x!, y: y!, width: width!, height: height! }, maxWidth: 1280, quality: 82 } : frameOptions(),
-        ),
+        shell.observe({ ...(zoom ? { region: { x: x!, y: y!, width: width!, height: height! }, maxWidth: 1280, quality: 82 } : frameOptions()), grid: Boolean(call.args.grid) }),
       ]);
       return answer(
         {
@@ -539,6 +607,8 @@ export function createEngineWith(deps: Deps): Engine {
 
   function fail(message: string, fix: "settings" | "retry" | "microphone" | null, detail = "") {
     log("error", `${message}${detail ? ` | ${detail}` : ""}`);
+    record(fix === "microphone" ? "mic_failed" : "provider_failed");
+    finalizeReport(fix === "microphone" ? "microphone_failed" : "connection_failed");
     shutdown();
     set({ error: { message, fix } });
     refresh();
@@ -590,6 +660,18 @@ export function createEngineWith(deps: Deps): Engine {
     const model = activeModel(config);
     desktop = await shell.desktopContext().catch(() => null);
     if (mine !== epoch) return;
+    const appInfo = await shell.appInfo?.().catch(() => null);
+    if (mine !== epoch) return;
+    reportAppVersion = appInfo?.version ?? "unknown";
+    reportOs = appInfo?.os ?? "unknown";
+    const vaultSummary = config.memoryEnabled ? await shell.vaultSummary?.().catch(() => null) : null;
+    if (mine !== epoch) return;
+    startedAt = Date.now();
+    sessionId = `${startedAt}-${Math.random().toString(36).slice(2, 10)}`;
+    reportFinalized = false;
+    events = [];
+    Object.assign(totals, emptyTotals());
+    record("session_started");
     player ??= deps.createPlayer();
     player.onIdle = refresh;
     steps = 0;
@@ -606,6 +688,7 @@ export function createEngineWith(deps: Deps): Engine {
         providerName: CATALOG[provider].name,
         model: model.label === model.id ? model.id : `${model.label} (${model.id})`,
         desktop,
+        vaultSummary,
       }),
       tools: TOOLS,
       net,
@@ -615,6 +698,7 @@ export function createEngineWith(deps: Deps): Engine {
           if (mine !== epoch) return;
           const first = !ready;
           ready = true;
+          record("provider_ready");
           log("info", `session ready provider=${provider} model=${model.id}`);
           if (first) {
             player?.chime("on");
@@ -627,12 +711,14 @@ export function createEngineWith(deps: Deps): Engine {
         userSpeaking(speaking) {
           if (mine !== epoch) return;
           lastActivity = Date.now();
+          if (speaking) record("user_speech_detected");
           if (!speaking) awaitingUntil = Date.now() + 6000;
           refresh();
         },
         userText(text, final) {
           if (mine !== epoch) return;
           lastActivity = Date.now();
+          if (final) { record("user_speech_final"); totals.turns += 1; }
           set({ userText: text, modelText: "" });
           if (runningId && !pending) {
             saidOver = text;
@@ -659,6 +745,7 @@ export function createEngineWith(deps: Deps): Engine {
         modelText(text) {
           if (mine !== epoch) return;
           awaitingUntil = 0;
+          record("model_turn_ended");
           set({ modelText: text });
         },
         audio(pcm) {
@@ -692,6 +779,8 @@ export function createEngineWith(deps: Deps): Engine {
         toolCancelled(ids) {
           if (mine !== epoch) return;
           for (const id of ids) withdrawn.add(id);
+          totals.actionCancellations += ids.length;
+          if (ids.length) record("action_cancelled");
           if (pending && ids.includes(pending.callId)) {
             // The user spoke over the question. Give the transcript a moment to say yes or no.
             const item = pending;
@@ -725,6 +814,9 @@ export function createEngineWith(deps: Deps): Engine {
               usd: usage.usd === null ? before.usd : (before.usd ?? 0) + usage.usd,
             },
           });
+          totals.inputTokens += usage.inputTokens;
+          totals.outputTokens += usage.outputTokens;
+          if (usage.usd !== null) totals.estimatedUsd = (totals.estimatedUsd ?? 0) + usage.usd;
         },
         failed(message, info) {
           if (mine !== epoch) return;
@@ -751,16 +843,18 @@ export function createEngineWith(deps: Deps): Engine {
         if (mine === epoch) fail("O microfone foi desconectado.", "microphone");
       });
       if (mine !== epoch) opened.close();
-      else mic = opened;
+      else { mic = opened; record("mic_opened"); }
     } catch (error) {
       if (mine !== epoch) return;
+      record("mic_failed");
       // Typed commands work without a microphone.
       if (startedTyped || waitingTexts.length || snapshot.typing) log("warn", `mic: ${String(error)}`);
       else fail(error instanceof Error ? error.message : String(error), "microphone");
     }
   }
 
-  function stop() {
+  function stop(reason: SessionEndReason = "user_stop") {
+    finalizeReport(reason);
     const wasOn = shutdown();
     if (wasOn) {
       player?.chime("off");
@@ -772,6 +866,7 @@ export function createEngineWith(deps: Deps): Engine {
 
   async function restart() {
     if (!brain) return;
+    finalizeReport("reconfigured");
     shutdown();
     await start();
   }
@@ -782,9 +877,10 @@ export function createEngineWith(deps: Deps): Engine {
   void on("escape", () => pending?.settle(false));
   void on("panic-stop", () => {
     log("info", "panic stop");
-    stop();
+    stop("panic_stop");
   });
   void on("takeover", ({ active }) => {
+    if (active) { totals.takeovers += 1; record("user_takeover"); }
     userActive = active;
     refresh();
   });
@@ -816,6 +912,9 @@ export function createEngineWith(deps: Deps): Engine {
         c.micDeviceId,
         c.stt,
         c.sttEndpoint,
+        c.memoryEnabled,
+        c.vaultPath ?? "",
+        c.openaiAuth,
       ]);
     if (identity(before) !== identity(next)) void restart();
   });
@@ -833,11 +932,15 @@ export function createEngineWith(deps: Deps): Engine {
     if (!brain || !config.idleMinutes || working || pending) return;
     if (Date.now() - lastActivity > config.idleMinutes * 60000) {
       log("info", "idle stop");
-      stop();
+      stop("idle_timeout");
     }
   }, 5000);
   // Lets Node finish when tests end.
   (idle as { unref?: () => void }).unref?.();
+  const screenRefresh = setInterval(() => {
+    if (ready && !working && !pending) void showScreen();
+  }, 3500);
+  (screenRefresh as { unref?: () => void }).unref?.();
 
   const engine: Engine = {
     getSnapshot: () => snapshot,

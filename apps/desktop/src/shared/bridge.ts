@@ -6,6 +6,7 @@ import type {
   ActResult,
   AppConfig,
   AppInfo,
+  ChatGptAuthStatus,
   DesktopContext,
   Frame,
   HttpChunk,
@@ -18,6 +19,13 @@ import type {
   ProviderId,
   ScreenItem,
   SecretStatus,
+  SessionReport,
+  SessionReportInput,
+  SessionReportSummary,
+  VaultHit,
+  VaultSaved,
+  VaultStatus,
+  VaultSummary,
   WsEvent,
 } from "./types.ts";
 
@@ -29,6 +37,21 @@ export const shell = {
   secretSet: (provider: ProviderId, key: string) => invoke<void>("secret_set", { provider, key }),
   secretDelete: (provider: ProviderId) => invoke<void>("secret_delete", { provider }),
   secretStatus: () => invoke<SecretStatus>("secret_status"),
+  chatgptAuthStatus: () => invoke<ChatGptAuthStatus>("chatgpt_auth_status"),
+  chatgptSignIn: () => invoke<ChatGptAuthStatus>("chatgpt_sign_in"),
+  chatgptSignOut: () => invoke<void>("chatgpt_sign_out"),
+  vaultInit: () => invoke<VaultStatus>("vault_init"),
+  vaultStatus: () => invoke<VaultStatus>("vault_status"),
+  vaultPickFolder: () => invoke<VaultStatus | null>("vault_pick_folder"),
+  vaultOpen: (openObsidian = false) => invoke<void>("vault_open", { openObsidian }),
+  vaultRecall: (query: string, limit = 8) => invoke<VaultHit[]>("vault_recall", { query, limit }),
+  vaultRemember: (title: string, content: string, tags?: string[], folder?: string) =>
+    invoke<VaultSaved>("vault_remember", { title, content, tags: tags ?? null, folder: folder ?? null }),
+  vaultSummary: () => invoke<VaultSummary>("vault_summary"),
+  reportSave: (input: SessionReportInput) => invoke<SessionReportSummary>("report_save", { input }),
+  reportList: (limit = 50) => invoke<SessionReportSummary[]>("report_list", { limit }),
+  reportRead: (id: string) => invoke<SessionReport>("report_read", { id }),
+  openReportsDir: () => invoke<void>("open_reports_dir"),
   observe: (opts: ObserveOptions = {}) => invoke<Frame>("observe", { opts }),
   act: (action: Action) => invoke<ActResult>("act", { action }),
   actCancel: () => invoke<void>("act_cancel"),
@@ -53,6 +76,7 @@ export interface ShellEvents {
   takeover: { active: boolean };
   "config-changed": AppConfig;
   "secrets-changed": SecretStatus;
+  "chatgpt-auth-changed": ChatGptAuthStatus;
   "settings-tab": string;
   overlay: OverlayEvent;
 }

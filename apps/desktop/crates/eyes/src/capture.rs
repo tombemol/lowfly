@@ -274,7 +274,41 @@ pub(crate) fn resize_bgra(bgra: &[u8], width: u32, height: u32, out_w: u32, out_
     Ok(out)
 }
 
-fn encode(bgra: &[u8], rect: Rect, max_width: u32, quality: u8) -> Result<(Vec<u8>, u32, u32, u64)> {
+/// Subtle translucent 0..1000 coordinate grid (every 100 units) mapped from full-monitor space.
+fn draw_grid(bgra: &mut [u8], out_w: u32, out_h: u32, rect: Rect, monitor: Rect) {
+    let blend = |bgra: &mut [u8], x: u32, y: u32, color: [u8; 3], alpha: u32| {
+        if x < out_w && y < out_h {
+            let i = (y as usize * out_w as usize + x as usize) * 4;
+            for c in 0..3 {
+                bgra[i + c] = ((bgra[i + c] as u32 * (255 - alpha) + color[c] as u32 * alpha) / 255) as u8;
+            }
+        }
+    };
+    let step = if rect.width * 2 < monitor.width || rect.height * 2 < monitor.height { 50 } else { 100 };
+    let mut g = step;
+    while g < 1000 {
+        let major = g % 100 == 0;
+        let color = if major { [255, 210, 60] } else { [200, 200, 200] }; // BGR: cyan-gold for major lines
+        let alpha = if major { 115 } else { 65 };
+        let px = monitor.x + (g as f64 * monitor.width as f64 / 1000.0).round() as i32;
+        if px >= rect.x && px < rect.right() {
+            let sx = ((px - rect.x) as f64 * out_w as f64 / rect.width as f64).round() as u32;
+            for sy in 0..out_h {
+                blend(bgra, sx, sy, color, alpha);
+            }
+        }
+        let py = monitor.y + (g as f64 * monitor.height as f64 / 1000.0).round() as i32;
+        if py >= rect.y && py < rect.bottom() {
+            let sy = ((py - rect.y) as f64 * out_h as f64 / rect.height as f64).round() as u32;
+            for sx in 0..out_w {
+                blend(bgra, sx, sy, color, alpha);
+            }
+        }
+        g += step;
+    }
+}
+
+fn encode(bgra: &[u8], rect: Rect, monitor: Rect, max_width: u32, quality: u8, grid: bool) -> Result<(Vec<u8>, u32, u32, u64)> {
     let hash = luma_hash(bgra, rect.width, rect.height);
     let max_width = max_width.clamp(64, 16384);
     let (out_w, out_h) = if rect.width > max_width {
@@ -288,6 +322,9 @@ fn encode(bgra: &[u8], rect: Rect, max_width: u32, quality: u8) -> Result<(Vec<u
     } else {
         resize_bgra(bgra, rect.width, rect.height, out_w, out_h, true)?
     };
+    if grid {
+        draw_grid(&mut small, out_w, out_h, rect, monitor);
+    }
     if let Some((px, py)) = cursor_position()
         && rect.contains(px, py)
     {
@@ -305,16 +342,27 @@ fn encode(bgra: &[u8], rect: Rect, max_width: u32, quality: u8) -> Result<(Vec<u
 
 /// Captures a whole monitor, downscales it to at most `max_width` and draws the pointer.
 pub fn capture(monitor: &Monitor, max_width: u32, quality: u8) -> Result<Frame> {
+    capture_opts(monitor, max_width, quality, false)
+}
+
+/// Captures a whole monitor, optionally drawing a 0..1000 coordinate grid.
+pub fn capture_opts(monitor: &Monitor, max_width: u32, quality: u8, grid: bool) -> Result<Frame> {
     let rect = monitor.rect();
-    let (jpeg, width, height, hash) = with_grab(rect, |px, _, _| encode(px, rect, max_width, quality))??;
+    let (jpeg, width, height, hash) = with_grab(rect, |px, _, _| encode(px, rect, rect, max_width, quality, grid))??;
     Ok(Frame { jpeg, width, height, monitor: monitor.clone(), hash })
 }
 
 /// Captures a desktop rectangle (zoom). The rectangle is clipped to its monitor.
 pub fn capture_rect(rect: Rect, max_width: u32, quality: u8) -> Result<Frame> {
+    capture_rect_opts(rect, max_width, quality, false)
+}
+
+/// Captures a desktop rectangle (zoom), optionally drawing a 0..1000 coordinate grid.
+pub fn capture_rect_opts(rect: Rect, max_width: u32, quality: u8, grid: bool) -> Result<Frame> {
     let monitor = monitor_for(&rect);
-    let rect = rect.intersect(&monitor.rect()).ok_or(EyesError::InvalidRect)?;
-    let (jpeg, width, height, hash) = with_grab(rect, |px, _, _| encode(px, rect, max_width, quality))??;
+    let mrect = monitor.rect();
+    let rect = rect.intersect(&mrect).ok_or(EyesError::InvalidRect)?;
+    let (jpeg, width, height, hash) = with_grab(rect, |px, _, _| encode(px, rect, mrect, max_width, quality, grid))??;
     Ok(Frame { jpeg, width, height, monitor, hash })
 }
 

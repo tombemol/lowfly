@@ -5,12 +5,15 @@ mod config;
 mod hotkey;
 mod log;
 mod net;
+mod oauth;
 mod observe;
 mod paths;
+mod reports;
 #[cfg(feature = "native")]
 mod run;
 mod secrets;
 mod tray;
+mod vault;
 mod win32;
 mod windows;
 
@@ -25,6 +28,7 @@ pub(crate) const UNAVAILABLE: &str = "As mãos e os olhos do LowFly estão indis
 pub(crate) struct Shell {
     config: Mutex<config::AppConfig>,
     secrets: secrets::Secrets,
+    oauth: oauth::ChatGptOAuth,
     net: net::Net,
     acts: act::Acts,
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
@@ -138,6 +142,9 @@ fn setup(app: &AppHandle, toggle: bool) -> tauri::Result<()> {
         }
     }
     let config = shell.config();
+    if let Err(e) = vault::vault_init(app.clone()) {
+        log::warn(format!("vault init: {e}"));
+    }
     tray::create(app)?;
     windows::create(app)?;
     hotkey::apply(app, &config.hotkey);
@@ -193,6 +200,7 @@ pub fn run() {
         .manage(Shell {
             config: Mutex::new(config::load(&config::path())),
             secrets: secrets::Secrets::load(),
+            oauth: oauth::ChatGptOAuth::load(),
             net: net::Net::default(),
             acts: act::Acts::default(),
             eyes: observe::Eyes::default(),
@@ -206,6 +214,20 @@ pub fn run() {
             secrets::secret_set,
             secrets::secret_delete,
             secrets::secret_status,
+            oauth::chatgpt_auth_status,
+            oauth::chatgpt_sign_in,
+            oauth::chatgpt_sign_out,
+            vault::vault_init,
+            vault::vault_status,
+            vault::vault_pick_folder,
+            vault::vault_open,
+            vault::vault_recall,
+            vault::vault_remember,
+            vault::vault_summary,
+            reports::report_save,
+            reports::report_list,
+            reports::report_read,
+            reports::open_reports_dir,
             net::ws_open,
             net::ws_send,
             net::ws_close,

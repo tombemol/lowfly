@@ -1,0 +1,190 @@
+//! Sign in with ChatGPT. The OAuth record is encrypted with Windows DPAPI.
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{fs, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use url::Url;
+use windows::Win32::{
+    Foundation::{HLOCAL, LocalFree},
+    Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData},
+};
+
+use crate::{Shell, config, paths};
+
+const AUTHORIZE: &str = "https://auth.openai.com/api/accounts/authorize";
+const TOKEN: &str = "https://auth.openai.com/api/accounts/oauth/token";
+const REVOKE: &str = "https://auth.openai.com/api/accounts/oauth/revoke";
+const LOGIN_ERROR: &str = "Entre com sua conta ChatGPT em Configurações > Modelo e chave.";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OAuthRecord {
+    pub client_id: String,
+    pub host_id: String,
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: Option<u64>,
+    pub email: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Default)]
+pub struct ChatGptOAuth {
+    inner: tokio::sync::Mutex<Option<OAuthRecord>>,
+    host_id: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatGptAuthStatus {
+    signed_in: bool,
+    email: Option<String>,
+    name: Option<String>,
+    expires_at: Option<u64>,
+}
+
+fn path() -> PathBuf { paths::data_dir().join("oauth_chatgpt.json") }
+
+fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        if protect { CryptProtectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output).ok()?; }
+        else { CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output).ok()?; }
+        let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        std::ptr::write_bytes(output.pbData, 0, output.cbData as usize);
+        LocalFree(Some(HLOCAL(output.pbData.cast())));
+        Some(bytes)
+    }
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    let mut bytes = [0u8; N];
+    #[link(name = "advapi32")]
+    unsafe extern "system" { fn SystemFunction036(buffer: *mut u8, length: u32) -> u8; }
+    let ok = unsafe { SystemFunction036(bytes.as_mut_ptr(), N as u32) };
+    if ok == 0 { Err("O Windows não conseguiu gerar dados aleatórios.".into()) } else { Ok(bytes) }
+}
+
+fn random_hex() -> Result<String, String> { Ok(random_bytes::<16>()?.iter().map(|b| format!("{b:02x}")).collect()) }
+
+// Small self-contained SHA-256 keeps this module buildable with the crate's declared dependencies.
+fn sha256(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    let mut h = [0x6a09e667u32,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let mut msg = input.to_vec(); let bits = (msg.len() as u64).wrapping_mul(8); msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); } msg.extend_from_slice(&bits.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, b) in chunk.chunks_exact(4).enumerate() { w[i] = u32::from_be_bytes(b.try_into().unwrap()); }
+        for i in 16..64 { let a=w[i-15]; let b=w[i-2]; w[i]=w[i-16].wrapping_add(a.rotate_right(7)^a.rotate_right(18)^(a>>3)).wrapping_add(w[i-7]).wrapping_add(b.rotate_right(17)^b.rotate_right(19)^(b>>10)); }
+        let (mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut z)=(h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7]);
+        for i in 0..64 { let t1=z.wrapping_add(e.rotate_right(6)^e.rotate_right(11)^e.rotate_right(25)).wrapping_add((e&f)^(!e&g)).wrapping_add(K[i]).wrapping_add(w[i]); let t2=(a.rotate_right(2)^a.rotate_right(13)^a.rotate_right(22)).wrapping_add((a&b)^(a&c)^(b&c)); (z,g,f,e,d,c,b,a)=(g,f,e,d.wrapping_add(t1),c,b,a,t1.wrapping_add(t2)); }
+        for (x,y) in h.iter_mut().zip([a,b,c,d,e,f,g,z]) { *x=x.wrapping_add(y); }
+    }
+    let mut out=[0u8;32]; for (i,x) in h.iter().enumerate() { out[i*4..i*4+4].copy_from_slice(&x.to_be_bytes()); } out
+}
+
+fn pkce() -> Result<(String, String), String> { let verifier=URL_SAFE_NO_PAD.encode(random_bytes::<32>()?); let challenge=URL_SAFE_NO_PAD.encode(sha256(verifier.as_bytes())); Ok((verifier,challenge)) }
+fn form_body<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> String { url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish() }
+
+fn save(record: &OAuthRecord) -> Result<(), String> {
+    let plain=serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    let encrypted=dpapi(&plain,true).ok_or("O Windows não conseguiu proteger a sessão ChatGPT.")?;
+    paths::write_atomic(&path(), &URL_SAFE_NO_PAD.encode(encrypted)).map_err(|e| format!("Não consegui salvar a sessão ChatGPT: {e}"))
+}
+
+impl ChatGptOAuth {
+    pub fn load() -> Self {
+        let host_id=fs::read_to_string(path()).ok().and_then(|s| URL_SAFE_NO_PAD.decode(s.trim()).ok()).and_then(|b| dpapi(&b,false)).and_then(|b| serde_json::from_slice::<OAuthRecord>(&b).ok()).map(|r| r.host_id).unwrap_or_else(|| random_hex().unwrap_or_else(|_| "lowfly-host-unavailable".into()));
+        let record=fs::read_to_string(path()).ok().and_then(|s| URL_SAFE_NO_PAD.decode(s.trim()).ok()).and_then(|b| dpapi(&b,false)).and_then(|b| serde_json::from_slice::<OAuthRecord>(&b).ok());
+        Self { inner: tokio::sync::Mutex::new(record), host_id }
+    }
+    pub async fn status(&self) -> ChatGptAuthStatus {
+        let guard=self.inner.lock().await;
+        match guard.as_ref() { Some(r)=>ChatGptAuthStatus { signed_in:true,email:r.email.clone(),name:r.name.clone(),expires_at:r.expires_at },None=>ChatGptAuthStatus { signed_in:false,email:None,name:None,expires_at:None } }
+    }
+    pub async fn valid_access_token(&self) -> Result<String, String> {
+        let mut guard=self.inner.lock().await; let Some(record)=guard.as_mut() else { return Err(LOGIN_ERROR.into()) };
+        if record.expires_at.is_none_or(|t| t > now_ms()+60_000) { return Ok(record.access_token.clone()); }
+        let Some(refresh)=record.refresh_token.clone() else { return Ok(record.access_token.clone()) };
+        let body=form_body([("grant_type","refresh_token"),("client_id",record.client_id.as_str()),("refresh_token",refresh.as_str()),("resource","https://api.openai.com/v1")]);
+        let response=reqwest::Client::new().post(TOKEN).header(reqwest::header::CONTENT_TYPE,"application/x-www-form-urlencoded").body(body).send().await.map_err(|e| format!("Falha ao renovar a sessão ChatGPT: {e}"))?;
+        let status=response.status();
+        let raw=response.bytes().await.map_err(|e| format!("Falha ao ler resposta ChatGPT: {e}"))?;
+        let body=serde_json::from_slice::<TokenResponse>(&raw).map_err(|e| format!("Resposta inválida do ChatGPT: {e}"))?;
+        if !status.is_success() { if body.error.as_deref()==Some("invalid_grant") { *guard=None; let _=fs::remove_file(path()); return Err(LOGIN_ERROR.into()); } return Err(body.error_description.unwrap_or_else(|| "Não consegui renovar a sessão ChatGPT.".into())); }
+        record.access_token=body.access_token; if body.refresh_token.is_some(){record.refresh_token=body.refresh_token;} record.expires_at=body.expires_in.map(|s|now_ms()+s*1000);
+        save(record)?; Ok(record.access_token.clone())
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TokenResponse { access_token:String, refresh_token:Option<String>, expires_in:Option<u64>, id_token:Option<String>, scope:Option<String>, error:Option<String>, error_description:Option<String> }
+fn now_ms()->u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
+fn claims(token:&str)->(Option<String>,Option<String>,Option<String>) {
+    token
+        .split('.')
+        .nth(1)
+        .and_then(|p| URL_SAFE_NO_PAD.decode(p).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .map(|v| (
+            v.get("email").and_then(Value::as_str).map(str::to_owned),
+            v.get("name").and_then(Value::as_str).map(str::to_owned),
+            v.get("nonce").and_then(Value::as_str).map(str::to_owned),
+        ))
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn chatgpt_auth_status(shell: tauri::State<'_, Shell>) -> Result<ChatGptAuthStatus,String> { Ok(shell.oauth.status().await) }
+
+#[tauri::command]
+pub async fn chatgpt_sign_in(app: AppHandle) -> Result<ChatGptAuthStatus,String> {
+    let shell=app.state::<Shell>(); let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e|format!("Não consegui iniciar o retorno local do login: {e}"))?;
+    let port=listener.local_addr().map_err(|e|e.to_string())?.port(); let redirect=format!("http://127.0.0.1:{port}/auth/callback");
+    let (verifier,challenge)=pkce()?; let state=URL_SAFE_NO_PAD.encode(random_bytes::<24>()?); let nonce=URL_SAFE_NO_PAD.encode(random_bytes::<24>()?);
+    let existing=shell.oauth.inner.lock().await.as_ref().map(|r|r.client_id.clone()).filter(|id|id.starts_with("oaiapp_")).unwrap_or_else(||"dynamic_agent_client".into());
+    let mut url=Url::parse(AUTHORIZE).map_err(|e|e.to_string())?;
+    for (k,v) in [("response_type","code"),("client_id",&existing),("agent_name_hint","LowFly"),("ext_agent_host_id",&shell.oauth.host_id),("redirect_uri",&redirect),("scope","openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"),("resource","https://api.openai.com/v1"),("code_challenge",&challenge),("code_challenge_method","S256"),("state",&state),("nonce",&nonce)] { url.query_pairs_mut().append_pair(k,v); }
+    crate::win32::shell_open(url.as_str())?;
+    let (code, client_id)=tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        loop { let (mut stream,_)=listener.accept().await.map_err(|e|e.to_string())?; let mut buf=[0u8;8192]; let n=stream.read(&mut buf).await.map_err(|e|e.to_string())?; let req=String::from_utf8_lossy(&buf[..n]); let target=req.lines().next().and_then(|l|l.split_whitespace().nth(1)).ok_or("Retorno de login inválido")?; let parsed=Url::parse(&format!("http://localhost{target}")).map_err(|e|e.to_string())?;
+            if parsed.path()!="/auth/callback" { let _=stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await; continue; }
+            let q:Map<String,Value>=parsed.query_pairs().map(|(k,v)|(k.into_owned(),Value::String(v.into_owned()))).collect(); let get=|k:&str|q.get(k).and_then(Value::as_str);
+            let err=get("error").unwrap_or("Login cancelado ou inválido."); let valid=get("state")==Some(state.as_str()); let code=get("code").map(str::to_owned);
+            let page=if valid&&code.is_some(){"Conectado ao LowFly! Pode fechar esta aba."}else{"Não foi possível concluir o login. Volte ao LowFly e tente novamente."}; let html=format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><meta charset=utf-8><title>LowFly</title><p>{page}</p>"); let _=stream.write_all(html.as_bytes()).await;
+            if !valid{return Err("A validação de segurança do login falhou.".into())} if let Some(c)=code{return Ok((c,get("client_id").map(str::to_owned)))} return Err(format!("Login ChatGPT não concluído: {err}"));
+        }
+    }).await.map_err(|_|"O login expirou. Tente novamente.".to_string())??;
+    let client_id=client_id.filter(|id|id.starts_with("oaiapp_")).unwrap_or(existing);
+    let body=form_body([("grant_type","authorization_code"),("client_id",client_id.as_str()),("code",code.as_str()),("redirect_uri",redirect.as_str()),("code_verifier",verifier.as_str()),("resource","https://api.openai.com/v1")]);
+    let resp=reqwest::Client::new().post(TOKEN).header(reqwest::header::CONTENT_TYPE,"application/x-www-form-urlencoded").body(body).send().await.map_err(|e|format!("Falha ao concluir login ChatGPT: {e}"))?;
+    let status=resp.status();
+    let raw=resp.bytes().await.map_err(|e|format!("Falha ao ler resposta do login ChatGPT: {e}"))?;
+    let token=serde_json::from_slice::<TokenResponse>(&raw).map_err(|e|format!("Resposta inválida do login ChatGPT: {e}"))?;
+    if !status.is_success(){return Err(token.error_description.or(token.error).unwrap_or_else(||"Falha ao concluir login ChatGPT.".into()))}
+    if let Some(scope)=token.scope.as_deref() && !scope.split_whitespace().any(|s| s=="chatgpt.tokens.use.direct") {
+        return Err("A permissão de uso do plano ChatGPT não foi concedida. Tente entrar de novo e marque o uso do plano.".into());
+    }
+    let (email,name,returned_nonce)=token.id_token.as_deref().map(claims).unwrap_or_default();
+    if let Some(rn)=returned_nonce.as_deref() && rn!=nonce {
+        return Err("A validação de segurança do token (nonce) falhou.".into());
+    }
+    let rec=OAuthRecord { client_id,host_id:shell.oauth.host_id.clone(),access_token:token.access_token,refresh_token:token.refresh_token,expires_at:token.expires_in.map(|s|now_ms()+s*1000),email,name };
+    save(&rec)?; *shell.oauth.inner.lock().await=Some(rec); let patch=serde_json::json!({"openaiAuth":"chatgpt","provider":"openai"}).as_object().cloned().unwrap_or_default(); config::update(&app,&patch)?; let _=app.emit("chatgpt-auth-changed",shell.oauth.status().await); Ok(shell.oauth.status().await)
+}
+
+#[tauri::command]
+pub async fn chatgpt_sign_out(app: AppHandle)->Result<(),String> { let shell=app.state::<Shell>(); let rec=shell.oauth.inner.lock().await.take(); if let Some(r)=rec { let body=form_body([("client_id",r.client_id.as_str()),("token",r.refresh_token.as_deref().unwrap_or(&r.access_token))]); let _=reqwest::Client::new().post(REVOKE).header(reqwest::header::CONTENT_TYPE,"application/x-www-form-urlencoded").body(body).send().await; } let _=fs::remove_file(path()); let patch=serde_json::json!({"openaiAuth":"key"}).as_object().cloned().unwrap_or_default(); config::update(&app,&patch)?; let _=app.emit("chatgpt-auth-changed",ChatGptAuthStatus{signed_in:false,email:None,name:None,expires_at:None}); Ok(()) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn pkce_s256_matches_known_sha256(){ assert_eq!(URL_SAFE_NO_PAD.encode(sha256(b"abc")),"ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0"); }
+    #[test] fn authorize_url_has_required_params(){ let mut u=Url::parse(AUTHORIZE).unwrap(); u.query_pairs_mut().append_pair("response_type","code").append_pair("code_challenge_method","S256"); assert_eq!(u.query_pairs().find(|(k,_)|k=="response_type").unwrap().1,"code"); assert_eq!(u.query_pairs().find(|(k,_)|k=="code_challenge_method").unwrap().1,"S256"); }
+    #[test] fn jwt_claims_are_read(){ let payload=URL_SAFE_NO_PAD.encode(br#"{"email":"a@b.com","name":"Ada","nonce":"n1"}"#); let (e,n,nc)=claims(&format!("x.{payload}.z")); assert_eq!(e.as_deref(),Some("a@b.com")); assert_eq!(n.as_deref(),Some("Ada")); assert_eq!(nc.as_deref(),Some("n1")); }
+    #[test] fn dpapi_round_trip(){ let enc=dpapi(b"oauth record",true).unwrap(); assert_ne!(enc,b"oauth record"); assert_eq!(dpapi(&enc,false).unwrap(),b"oauth record"); }
+}

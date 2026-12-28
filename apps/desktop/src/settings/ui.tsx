@@ -10,6 +10,8 @@ const PATHS = {
   alert: "M12 5 4.5 18.5h15L12 5ZM12 10.5v3.6M12 16.4h.01",
   external: "M13 5.5h5.5V11M18.2 5.8 11 13M9.5 6.5h-4v12h12v-4",
   chevron: "m9 6 6 6-6 6",
+  book: "M4.5 5.5A2.5 2.5 0 0 1 7 3h12.5v16H7a2.5 2.5 0 0 0-2.5 2V5.5ZM4.5 5.5H17M8 7.5h7M8 11h7",
+  report: "M6 3.5h8l4 4V20H6zM14 3.5V8h4M9 12h6M9 15h6",
 } as const;
 export type IconName = keyof typeof PATHS;
 

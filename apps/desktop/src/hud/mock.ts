@@ -72,6 +72,22 @@ export function createMockEngine(search = globalThis.location?.search ?? ""): En
     confirm: null,
     error: null,
     usage: { inputTokens: 0, outputTokens: 0, usd: null, startedAt: null },
+    lastReport: params.has("report")
+      ? {
+          id: "mock-report",
+          startedAt: Date.now() - 125_000,
+          endedAt: Date.now(),
+          endReason: "user_stop",
+          provider: "gemini",
+          model: "gemini-live-1",
+          durationMs: 125_000,
+          actions: 7,
+          frictionCount: params.has("friction") ? 2 : 0,
+          estimatedUsd: 0.03,
+          mdPath: "mock-report.md",
+        }
+      : null,
+    reportError: params.has("report-error") ? "Falha simulada ao salvar" : null,
   };
 
   function forPhase(phase: Phase, previous: EngineSnapshot): EngineSnapshot {

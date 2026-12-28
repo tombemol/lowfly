@@ -26,8 +26,9 @@ function Overlay() {
     const note = pick("note");
     const noteText = pick("note-text");
     const noteTip = pick("note-tip");
+    const noteDot = pick("note-dot");
     const pieces = ring ? (Array.from(ring.children) as HTMLElement[]) : [];
-    if (!ring || !chip || !chipText || !ripples || !note || !noteText || !noteTip) return;
+    if (!ring || !chip || !chipText || !ripples || !note || !noteText || !noteTip || !noteDot) return;
 
     let glow = true;
     let ringShown = false;
@@ -110,9 +111,10 @@ function Overlay() {
       note.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
       note.dataset.side = below ? "below" : "above";
       noteTip.style.transform = `translate3d(${Math.round(Math.max(12, Math.min(x - left, width - 12)))}px, 0, 0) rotate(45deg)`;
+      noteDot.style.transform = `translate3d(${Math.round(x - 4)}px, ${Math.round(y - 4)}px, 0)`;
       note.dataset.on = "true";
       clearTimeout(noteTimer);
-      noteTimer = setTimeout(hideNote, Math.min(12000, 3500 + text.length * 55));
+      noteTimer = setTimeout(hideNote, 10000);
     };
 
     const clearAll = () => {
@@ -194,6 +196,7 @@ function Overlay() {
         <i className="note-tip" data-part="note-tip" />
         <span data-part="note-text" />
       </div>
+      <i className="note-dot" data-part="note-dot" />
     </div>
   );
 }

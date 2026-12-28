@@ -9,6 +9,8 @@ pub struct ObserveOptions {
     max_width: Option<f64>,
     quality: Option<f64>,
     if_changed: bool,
+    #[serde(default)]
+    pub grid: bool,
     region: Option<Region>,
 }
 
@@ -107,7 +109,7 @@ mod native {
             let at = |x, y| to_physical((m.x, m.y), (m.width, m.height), x, y);
             let ((left, top), (right, bottom)) = (at(r.x, r.y), at(r.x + r.width, r.y + r.height));
             let rect = eyes::Rect::new(left, top, (right - left).max(16) as u32, (bottom - top).max(16) as u32);
-            let frame = eyes::capture_rect(rect, width, quality).map_err(|e| e.to_string())?;
+            let frame = eyes::capture_rect_opts(rect, width, quality, opts.grid).map_err(|e| e.to_string())?;
             return Ok(Frame {
                 jpeg: Some(BASE64.encode(&frame.jpeg)),
                 width: frame.width,
@@ -116,7 +118,7 @@ mod native {
                 changed: true,
             });
         }
-        let frame = eyes::capture(&eyes::active_monitor(), width, quality).map_err(|e| e.to_string())?;
+        let frame = eyes::capture_opts(&eyes::active_monitor(), width, quality, opts.grid).map_err(|e| e.to_string())?;
         let mut last = state.last();
         let changed = last.as_ref().is_none_or(|(m, hash)| *m != frame.monitor || *hash != frame.hash);
         let send = changed || !opts.if_changed;

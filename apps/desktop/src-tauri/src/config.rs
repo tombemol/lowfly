@@ -40,6 +40,7 @@ choices!(Speed { Calm = "calm", Balanced = "balanced", Fast = "fast" });
 choices!(ConfirmPolicy { Never = "never", Countdown = "countdown", Ask = "ask" });
 choices!(HudPosition { Left = "left", Center = "center", Right = "right" });
 choices!(VoiceReplies { Normal = "normal", Short = "short", Off = "off" });
+choices!(OpenAiAuth { Key = "key", Chatgpt = "chatgpt" });
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -65,6 +66,9 @@ pub struct AppConfig {
     pub glow: bool,
     pub hud_position: HudPosition,
     pub idle_minutes: u32,
+    pub vault_path: Option<String>,
+    pub memory_enabled: bool,
+    pub openai_auth: OpenAiAuth,
 }
 
 impl Default for AppConfig {
@@ -91,6 +95,9 @@ impl Default for AppConfig {
             glow: true,
             hud_position: HudPosition::Center,
             idle_minutes: 10,
+            vault_path: None,
+            memory_enabled: true,
+            openai_auth: OpenAiAuth::Key,
         }
     }
 }
@@ -190,7 +197,7 @@ mod tests {
                 "language": "pt-BR", "speed": "balanced", "confirm": "countdown", "voiceReplies": "short",
                 "micDeviceId": null, "hotkey": "Ctrl+Space", "autostart": false, "startOnLaunch": false,
                 "instructions": "", "captions": true, "glow": true, "hudPosition": "center",
-                "idleMinutes": 10
+                "idleMinutes": 10, "vaultPath": null, "memoryEnabled": true, "openaiAuth": "key"
             })
         );
     }

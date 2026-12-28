@@ -228,8 +228,8 @@ fn onto_monitor(x: i32, y: i32) -> (i32, i32) {
 
 fn duration_ms(distance: f64, speed: Speed) -> f64 {
     let (low, high) = match speed {
-        Speed::Fast => (60.0, 140.0),
-        Speed::Balanced => (140.0, 320.0),
+        Speed::Fast => (20.0, 65.0),
+        Speed::Balanced => (85.0, 190.0),
         Speed::Calm => (300.0, 700.0),
     };
     low + (high - low) * (distance / 1600.0).clamp(0.0, 1.0).sqrt()
@@ -317,15 +317,15 @@ pub fn drag(from: (i32, i32), to: (i32, i32), speed: Speed, cancel: &Cancel) -> 
     let distance = f64::from(target.0 - from.0).hypot(f64::from(target.1 - from.1));
     let down = ButtonDown::press(Button::Left)?;
     let result = (|| {
-        cancel.sleep(Duration::from_millis(70))?;
+        cancel.sleep(Duration::from_millis(35))?;
         // A nudge past the drag threshold, so the app starts dragging before the long move.
         let nudge = |a: i32, b: i32| a + (b - a).signum() * (b - a).abs().min(6);
         send_move(nudge(from.0, target.0), nudge(from.1, target.1))?;
-        cancel.sleep(Duration::from_millis(20))?;
-        let duration = duration_ms(distance, speed).max(180.0) * 1.3;
+        cancel.sleep(Duration::from_millis(15))?;
+        let duration = duration_ms(distance, speed).max(110.0) * 1.1;
         glide(target, Duration::from_secs_f64(duration / 1000.0), cancel)?;
         land(target)?;
-        cancel.sleep(Duration::from_millis(90))
+        cancel.sleep(Duration::from_millis(45))
     })();
     drop(down);
     result
@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn durations_follow_distance_and_speed() {
-        for (speed, low, high) in [(Speed::Fast, 60.0, 140.0), (Speed::Balanced, 140.0, 320.0), (Speed::Calm, 300.0, 700.0)] {
+        for (speed, low, high) in [(Speed::Fast, 20.0, 65.0), (Speed::Balanced, 85.0, 190.0), (Speed::Calm, 300.0, 700.0)] {
             assert_eq!(duration_ms(0.0, speed), low);
             assert_eq!(duration_ms(9000.0, speed), high);
             assert!(duration_ms(300.0, speed) < duration_ms(900.0, speed));

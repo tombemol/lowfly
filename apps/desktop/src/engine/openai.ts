@@ -20,7 +20,7 @@ export function openAiSession(options: BrainOptions): Json {
       audio: {
         input: {
           format: { type: "audio/pcm", rate: 24000 },
-          turn_detection: { type: "semantic_vad", eagerness: "high", create_response: true, interrupt_response: true },
+          turn_detection: { type: "semantic_vad", eagerness: "medium", create_response: true, interrupt_response: true },
           transcription: { model: "gpt-transcribe", languages: [options.language.slice(0, 2)] },
           noise_reduction: { type: "near_field" },
         },

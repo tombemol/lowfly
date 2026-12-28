@@ -200,6 +200,28 @@ kbd {
   align-items: center;
   gap: 2px;
 }
+.model-chip {
+  position: absolute;
+  left: 48px;
+  bottom: -21px;
+  max-width: 210px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 9px;
+  border-radius: var(--lf-radius-pill);
+  background: var(--lf-surface-float);
+  box-shadow: inset 0 0 0 1px var(--lf-line), 0 0 0 1px var(--lf-line-outer), var(--lf-shadow-2);
+  color: var(--lf-text-dim);
+  font-size: var(--lf-size-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.model-chip:hover { color: var(--lf-text); background: var(--lf-ink-2); }
+.model-chip .meta-dot { flex: none; }
 
 .icon-button {
   flex: none;
@@ -475,6 +497,47 @@ kbd {
     var(--lf-shadow-2);
   animation: drop-in var(--lf-dur-base) var(--lf-ease-out) both;
 }
+.report-card { gap: 11px; }
+.report-heading { display: flex; align-items: center; gap: 10px; }
+.report-mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: var(--lf-signal);
+  background: var(--lf-signal-soft);
+  font-weight: 700;
+}
+.report-heading h2 { font-size: var(--lf-size-m); }
+.report-heading p { font-size: var(--lf-size-s); }
+.friction-badge {
+  flex: none;
+  margin-left: auto;
+  padding: 5px 8px;
+  border-radius: var(--lf-radius-pill);
+  color: var(--lf-signal);
+  background: var(--lf-signal-soft);
+  font-size: var(--lf-size-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.friction-badge.has-friction { color: var(--lf-warn); }
+.report-close { padding: 0 11px; }
+.report-error {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 12px;
+  border-radius: var(--lf-radius-pill);
+  background: var(--lf-surface-float);
+  box-shadow: inset 0 0 0 1px var(--lf-line), 0 0 0 1px var(--lf-line-outer), var(--lf-shadow-2);
+  color: var(--lf-text-dim);
+  font-size: var(--lf-size-s);
+  animation: drop-in var(--lf-dur-base) var(--lf-ease-out) both;
+}
+.report-error button { color: var(--lf-text); font-weight: 600; }
 .is-leaving {
   animation: drop-out var(--lf-dur-fast) var(--lf-ease-in) both;
 }

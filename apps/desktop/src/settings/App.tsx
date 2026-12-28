@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { on } from "../shared/bridge.ts";
 import { activeModel, CATALOG } from "../providers/catalog.ts";
 import { ModelSection } from "./ModelSection.tsx";
+import { MemorySection, ReportsSection } from "./DataSections.tsx";
 import { Onboarding } from "./Onboarding.tsx";
 import { AboutSection, AppearanceSection, ControlSection, VoiceSection } from "./Sections.tsx";
 import { keyStatus } from "./ProviderPicker.tsx";
@@ -12,6 +13,8 @@ const TABS = [
   { id: "modelo", name: "Modelo e chave", icon: "key", view: ModelSection, aliases: ["model", "provider", "key", "chave", "settings"] },
   { id: "voz", name: "Voz e microfone", icon: "mic", view: VoiceSection, aliases: ["voice", "mic", "microphone", "microfone", "audio"] },
   { id: "controle", name: "Controle", icon: "pointer", view: ControlSection, aliases: ["control", "hotkey", "atalho"] },
+  { id: "memoria", name: "Memória (Obsidian)", icon: "book", view: MemorySection, aliases: ["memory", "obsidian", "vault"] },
+  { id: "relatorios", name: "Relatórios", icon: "report", view: ReportsSection, aliases: ["reports", "report", "historico"] },
   { id: "aparencia", name: "Aparência", icon: "display", view: AppearanceSection, aliases: ["appearance", "aparência"] },
   { id: "sobre", name: "Sobre", icon: "info", view: AboutSection, aliases: ["about"] },
 ] as const satisfies { id: string; name: string; icon: IconName; view: () => React.ReactNode; aliases: string[] }[];
@@ -63,7 +66,14 @@ export function App() {
       <aside className="sidebar">
         <p className="brand">LowFly</p>
         <nav aria-label="Configurações">
-          {TABS.map((t) => (
+          <p className="nav-group">Configurações</p>
+          {TABS.filter((t) => t.id !== "memoria" && t.id !== "relatorios").map((t) => (
+            <button key={t.id} type="button" aria-current={t.id === tab ? "page" : undefined} onClick={() => setTab(t.id)}>
+              <Icon name={t.icon} />{t.name}
+            </button>
+          ))}
+          <p className="nav-group">Dados</p>
+          {TABS.filter((t) => t.id === "memoria" || t.id === "relatorios").map((t) => (
             <button key={t.id} type="button" aria-current={t.id === tab ? "page" : undefined} onClick={() => setTab(t.id)}>
               <Icon name={t.icon} />{t.name}
             </button>

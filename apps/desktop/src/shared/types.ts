@@ -53,6 +53,12 @@ export interface AppConfig {
   hudPosition: HudPosition;
   /** Stop the session after this many minutes without speech or actions. 0 = never. */
   idleMinutes: number;
+  /** Custom Obsidian Vault path; null uses %USERPROFILE%\Documents\LowFly Vault. */
+  vaultPath: string | null;
+  /** Allow LowFly to read and write persistent memories in the Obsidian Vault. */
+  memoryEnabled: boolean;
+  /** OpenAI authentication mode: paid API key or Sign in with ChatGPT (OAuth). */
+  openaiAuth: "key" | "chatgpt";
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
@@ -77,9 +83,19 @@ export const DEFAULT_CONFIG: AppConfig = {
   glow: true,
   hudPosition: "center",
   idleMinutes: 10,
+  vaultPath: null,
+  memoryEnabled: true,
+  openaiAuth: "key",
 };
 
 export type SecretStatus = Record<ProviderId, { present: boolean; hint: string }>;
+
+export interface ChatGptAuthStatus {
+  signedIn: boolean;
+  email: string | null;
+  name: string | null;
+  expiresAt: number | null;
+}
 
 export interface AppInfo {
   version: string;
@@ -87,6 +103,163 @@ export interface AppInfo {
   elevated: boolean;
   configPath: string;
   logPath: string;
+  hotkeyError?: string | null;
+}
+
+// ---------------------------------------------------------------- obsidian vault memory
+
+export interface VaultStatus {
+  path: string;
+  exists: boolean;
+  noteCount: number;
+  isObsidianVault: boolean;
+  isDefault: boolean;
+}
+
+export interface VaultHit {
+  title: string;
+  relativePath: string;
+  snippet: string;
+  tags: string[];
+  score: number;
+}
+
+export interface VaultSaved {
+  title: string;
+  relativePath: string;
+  updated: string;
+}
+
+export interface VaultRecentNote {
+  title: string;
+  relativePath: string;
+  updatedAt: number;
+}
+
+export interface VaultSummary {
+  profileExcerpt: string;
+  recentNotes: VaultRecentNote[];
+  /** Compact, capped text ready for the system prompt. */
+  text: string;
+}
+
+// ---------------------------------------------------------------- post-session diagnostic reports
+
+export type SessionEndReason =
+  | "user_stop"
+  | "idle_timeout"
+  | "panic_stop"
+  | "connection_failed"
+  | "microphone_failed"
+  | "reconfigured"
+  | "app_exit";
+
+export type DiagnosticEventKind =
+  | "session_started"
+  | "provider_ready"
+  | "provider_failed"
+  | "socket_closed"
+  | "mic_opened"
+  | "mic_failed"
+  | "user_speech_detected"
+  | "user_speech_final"
+  | "model_turn_started"
+  | "model_turn_ended"
+  | "action_started"
+  | "action_succeeded"
+  | "action_failed"
+  | "action_cancelled"
+  | "confirmation_requested"
+  | "confirmation_approved"
+  | "confirmation_rejected"
+  | "user_takeover"
+  | "memory_recalled"
+  | "memory_saved"
+  | "session_ended";
+
+export interface DiagnosticEvent {
+  /** Milliseconds since session start. */
+  atMs: number;
+  kind: DiagnosticEventKind;
+  /** Allowlisted enum/tool name only. Never free-form user text. */
+  code?: string;
+  source?: "uia" | "ocr" | "point" | "-";
+  changed?: boolean;
+  durationMs?: number;
+}
+
+export interface SessionReportTotals {
+  turns: number;
+  actions: number;
+  actionFailures: number;
+  actionCancellations: number;
+  pointFallbacks: number;
+  unchangedActions: number;
+  confirmations: number;
+  confirmationRejections: number;
+  takeovers: number;
+  disconnects: number;
+  memoryRecalls: number;
+  memorySaves: number;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedUsd: number | null;
+  droppedEvents: number;
+}
+
+export interface SessionReportInput {
+  sessionId: string;
+  startedAt: number;
+  endedAt: number;
+  endReason: SessionEndReason;
+  appVersion: string;
+  os: string;
+  provider: ProviderId;
+  model: string;
+  totals: SessionReportTotals;
+  events: DiagnosticEvent[];
+}
+
+export interface SessionReportSummary {
+  id: string;
+  startedAt: number;
+  endedAt: number;
+  endReason: SessionEndReason;
+  provider: ProviderId;
+  model: string;
+  durationMs: number;
+  actions: number;
+  frictionCount: number;
+  estimatedUsd: number | null;
+  mdPath: string;
+}
+
+export interface SessionDiagnostic {
+  code:
+    | "connection_delay"
+    | "provider_failure"
+    | "microphone_failure"
+    | "frequent_disconnects"
+    | "slow_actions"
+    | "point_fallback_rate"
+    | "unchanged_actions"
+    | "action_failure_rate"
+    | "action_cancellations"
+    | "repeated_user_takeover"
+    | "confirmation_rejections"
+    | "short_session";
+  severity: "info" | "warning" | "error";
+  count: number;
+  message: string;
+}
+
+export interface SessionReport {
+  schemaVersion: 1;
+  summary: SessionReportSummary;
+  totals: SessionReportTotals;
+  diagnostics: SessionDiagnostic[];
+  events: DiagnosticEvent[];
+  markdown: string;
 }
 
 // ---------------------------------------------------------------- eyes
@@ -100,6 +273,8 @@ export interface ObserveOptions {
   ifChanged?: boolean;
   /** Zoom into part of the monitor at native resolution, normalised 0..1000. */
   region?: { x: number; y: number; width: number; height: number };
+  /** Draw a subtle 0..1000 coordinate grid on the image to improve spatial precision. */
+  grid?: boolean;
 }
 
 export interface Frame {
@@ -282,6 +457,9 @@ export interface EngineSnapshot {
   confirm: ConfirmRequest | null;
   error: EngineError | null;
   usage: { inputTokens: number; outputTokens: number; usd: number | null; startedAt: number | null };
+  /** Most recently saved post-session diagnostic report (shown briefly on HUD after stop). */
+  lastReport?: SessionReportSummary | null;
+  reportError?: string | null;
 }
 
 /** What the HUD renders and calls. Works with useSyncExternalStore. */

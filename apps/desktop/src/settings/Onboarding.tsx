@@ -6,7 +6,7 @@ import { CheckLine, KeyField } from "./KeyField.tsx";
 import { MicTest } from "./MicTest.tsx";
 import { EarKey, Server } from "./ModelSection.tsx";
 import { ProviderList } from "./ProviderPicker.tsx";
-import { getState, isReady, missingEar, providerList, test, update, use, useStore } from "./store.ts";
+import { getState, isReady, missingEar, pickVaultFolder, providerList, refreshVault, signInChatGpt, test, update, use, useStore } from "./store.ts";
 import { Icon, Keys } from "./ui.tsx";
 
 const STEPS = ["Sua chave", "Microfone", "Pronto"];
@@ -20,7 +20,7 @@ function findImported(): ProviderId | null {
 }
 
 export function Onboarding() {
-  const { config, secrets, checks, info } = useStore();
+  const { config, secrets, checks, info, chatgptAuth, signingInChatGpt, vault } = useStore();
   const [imported] = useState(findImported);
   const [step, setStep] = useState(() => {
     const asked = Number(new URLSearchParams(location.search).get("step"));
@@ -37,7 +37,7 @@ export function Onboarding() {
   }, []);
 
   const active = CATALOG[config!.provider];
-  const brain = isReady(active.id) && checks[active.id]?.status === "ok";
+  const brain = isReady(active.id) && (checks[active.id]?.status === "ok" || (active.id === "openai" && config!.openaiAuth === "chatgpt" && chatgptAuth.signedIn));
   const working = brain && !missingEar();
   const next = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -77,6 +77,7 @@ export function Onboarding() {
                 {CATALOG[selected].needsKey
                   ? <KeyField key={selected} provider={CATALOG[selected]} />
                   : <Server key={selected} provider={CATALOG[selected]} />}
+                {selected === "openai" && <section className="block auth-card"><h3>Conta ChatGPT (Plus/Pro)</h3><p className="hint">Use a cota da assinatura na Responses API. A voz ao vivo ainda precisa de uma chave de API.</p>{chatgptAuth.signedIn ? <p className="hint">Conectado como {chatgptAuth.email ?? chatgptAuth.name}</p> : <button type="button" className="primary" disabled={signingInChatGpt} onClick={() => void signInChatGpt()}>{signingInChatGpt ? "Abrindo acesso…" : "Entrar com ChatGPT"}</button>}</section>}
                 {brain && selected === active.id && <EarKey key={`ear-${selected}`} />}
               </div>
             </div>
@@ -118,6 +119,7 @@ export function Onboarding() {
             </section>}
             {info?.hotkeyError && <section className="block"><HotkeyRecorder /></section>}
             {!incomplete && <p className="shortcut-line"><Keys combo="Esc" /> duas vezes para tudo na hora.</p>}
+            <section className="block vault-onboarding"><h2>Sua Vault do Obsidian</h2><p className="hint">O LowFly preparou uma pasta para guardar sua memória persistente: <span className="path">{vault?.path ?? config?.vaultPath ?? "Documentos\\LowFly Vault"}</span></p><div className="action-row"><button type="button" onClick={() => void refreshVault()}>Manter esta Vault</button><button type="button" onClick={() => void pickVaultFolder()}>Escolher outra pasta</button></div></section>
           </>
         )}
         <footer className="page-foot">

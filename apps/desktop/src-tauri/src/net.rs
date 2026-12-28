@@ -33,6 +33,7 @@ struct Filler<'a> {
     loopback: bool,
     endpoints: &'a BTreeMap<String, String>,
     lookup: &'a dyn Fn(&str) -> Option<String>,
+    oauth_token: Option<&'a str>,
     used: Vec<String>,
 }
 
@@ -85,23 +86,45 @@ impl Filler<'_> {
     fn fill(&mut self, text: &str, encode: bool) -> Result<String, String> {
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
-        while let Some(start) = rest.find("{{key:") {
-            let after = &rest[start + 6..];
-            let end = after.find("}}").ok_or("Marcador de chave incompleto.")?;
-            let provider = &after[..end];
-            if !host_allowed(provider, &self.host, self.loopback, self.endpoints) {
-                return Err(format!(
-                    "A chave de {} não pode ser enviada para {}. Confira o endereço em Configurações.",
-                    provider_name(provider),
-                    self.host
-                ));
+        while let Some(start) = rest.find("{{") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find("}}") else {
+                return Err("Marcador de chave incompleto.".into());
+            };
+            let token = &after[..end];
+            if let Some(provider) = token.strip_prefix("key:") {
+                if !host_allowed(provider, &self.host, self.loopback, self.endpoints) {
+                    return Err(format!(
+                        "A chave de {} não pode ser enviada para {}. Confira o endereço em Configurações.",
+                        provider_name(provider),
+                        self.host
+                    ));
+                }
+                let key = (self.lookup)(provider).ok_or_else(|| secrets::missing(provider))?;
+                let encoded: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
+                out.push_str(&rest[..start]);
+                out.push_str(if encode { &encoded } else { &key });
+                self.used.extend([key, encoded]);
+                rest = &after[end + 2..];
+            } else if token == "oauth:chatgpt" {
+                if self.host != "api.openai.com" {
+                    return Err(format!(
+                        "A sessão da conta ChatGPT só pode ser enviada para api.openai.com (não para {}).",
+                        self.host
+                    ));
+                }
+                let access = self
+                    .oauth_token
+                    .ok_or_else(|| "Entre com sua conta ChatGPT em Configurações > Modelo e chave.".to_owned())?;
+                let encoded: String = url::form_urlencoded::byte_serialize(access.as_bytes()).collect();
+                out.push_str(&rest[..start]);
+                out.push_str(if encode { &encoded } else { access });
+                self.used.extend([access.to_owned(), encoded]);
+                rest = &after[end + 2..];
+            } else {
+                out.push_str(&rest[..start + 2]);
+                rest = after;
             }
-            let key = (self.lookup)(provider).ok_or_else(|| secrets::missing(provider))?;
-            let encoded: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
-            out.push_str(&rest[..start]);
-            out.push_str(if encode { &encoded } else { &key });
-            self.used.extend([key, encoded]);
-            rest = &after[end + 2..];
         }
         out.push_str(rest);
         Ok(out)
@@ -116,13 +139,14 @@ struct Prepared {
     keys: Vec<String>,
 }
 
-fn prepare(
+fn prepare_with_oauth(
     raw_url: &str,
     headers: &BTreeMap<String, String>,
     protocols: &[String],
     schemes: [&str; 2],
     endpoints: &BTreeMap<String, String>,
     lookup: &dyn Fn(&str) -> Option<String>,
+    oauth_token: Option<&str>,
 ) -> Result<Prepared, String> {
     let bad_url = |_| "O endereço do provedor é inválido. Confira em Configurações.".to_owned();
     // The host is decided before any key is filled in, and a key can not change it.
@@ -132,7 +156,7 @@ fn prepare(
     if template.scheme() != secure && !(template.scheme() == plain && private) {
         return Err(format!("O endereço {host} precisa usar {secure}://."));
     }
-    let mut filler = Filler { host: host.clone(), loopback, endpoints, lookup, used: vec![] };
+    let mut filler = Filler { host: host.clone(), loopback, endpoints, lookup, oauth_token, used: vec![] };
     let url = Url::parse(&filler.fill(raw_url, true)?).map_err(bad_url)?;
     if url.host_str().map(str::to_ascii_lowercase) != Some(host) {
         return Err("O endereço do provedor é inválido.".into());
@@ -152,6 +176,17 @@ fn prepare(
     Ok(Prepared { url, headers, protocols, keys: filler.used })
 }
 
+fn prepare(
+    raw_url: &str,
+    headers: &BTreeMap<String, String>,
+    protocols: &[String],
+    schemes: [&str; 2],
+    endpoints: &BTreeMap<String, String>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Prepared, String> {
+    prepare_with_oauth(raw_url, headers, protocols, schemes, endpoints, lookup, None)
+}
+
 fn redact(text: &str, keys: &[String]) -> String {
     keys.iter().filter(|k| !k.is_empty()).fold(text.to_owned(), |t, key| t.replace(key.as_str(), "***"))
 }
@@ -166,6 +201,30 @@ fn prepare_for(
     let shell = app.state::<Shell>();
     let endpoints = shell.config().endpoints;
     prepare(url, headers, protocols, schemes, &endpoints, &|id| shell.secrets.get(id))
+}
+
+async fn prepare_for_http(
+    app: &AppHandle,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<Prepared, String> {
+    let needs_oauth = url.contains("{{oauth:chatgpt}}") || headers.values().any(|v| v.contains("{{oauth:chatgpt}}"));
+    let oauth_token = if needs_oauth {
+        Some(app.state::<Shell>().oauth.valid_access_token().await?)
+    } else {
+        None
+    };
+    let shell = app.state::<Shell>();
+    let endpoints = shell.config().endpoints;
+    prepare_with_oauth(
+        url,
+        headers,
+        &[],
+        ["https", "http"],
+        &endpoints,
+        &|id| shell.secrets.get(id),
+        oauth_token.as_deref(),
+    )
 }
 
 // ---------------------------------------------------------------- state
@@ -413,8 +472,8 @@ fn is_binary(headers: &reqwest::header::HeaderMap) -> bool {
     ["audio/", "image/", "video/", "application/octet-stream"].iter().any(|p| kind.starts_with(p))
 }
 
-fn build(app: &AppHandle, req: HttpRequest) -> Result<(reqwest::RequestBuilder, Vec<String>), String> {
-    let prepared = prepare_for(app, &req.url, &req.headers, &[], ["https", "http"])?;
+async fn build(app: &AppHandle, req: HttpRequest) -> Result<(reqwest::RequestBuilder, Vec<String>), String> {
+    let prepared = prepare_for_http(app, &req.url, &req.headers).await?;
     let method = match req.method.as_deref().unwrap_or("GET") {
         "GET" => reqwest::Method::GET,
         "POST" => reqwest::Method::POST,
@@ -436,7 +495,7 @@ fn build(app: &AppHandle, req: HttpRequest) -> Result<(reqwest::RequestBuilder, 
 #[tauri::command]
 pub async fn http_request(app: AppHandle, req: HttpRequest) -> Result<HttpResponse, String> {
     let limit = req.timeout_ms.map_or(HTTP_TIMEOUT, Duration::from_millis);
-    let (builder, keys) = build(&app, req)?;
+    let (builder, keys) = build(&app, req).await?;
     let response = builder.timeout(limit).send().await.map_err(|e| http_error(e, &keys))?;
     let status = response.status().as_u16();
     let binary = is_binary(response.headers());
@@ -458,7 +517,7 @@ pub async fn http_request(app: AppHandle, req: HttpRequest) -> Result<HttpRespon
 #[tauri::command]
 pub async fn http_stream(app: AppHandle, req: HttpRequest, on_chunk: Channel<HttpChunk>) -> Result<u32, String> {
     let limit = req.timeout_ms.map_or(HTTP_TIMEOUT, Duration::from_millis);
-    let (builder, keys) = build(&app, req)?;
+    let (builder, keys) = build(&app, req).await?;
     let net = &app.state::<Shell>().net;
     let id = net.id();
     let cancel = Arc::new(Notify::new());
