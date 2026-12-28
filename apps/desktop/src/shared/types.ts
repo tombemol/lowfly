@@ -21,6 +21,7 @@ export type Speed = "calm" | "balanced" | "fast";
 export type ConfirmPolicy = "never" | "countdown" | "ask";
 export type HudPosition = "left" | "center" | "right";
 export type VoiceReplies = "normal" | "short" | "off";
+export type Personality = "parceiro" | "direto" | "zoeiro";
 
 export interface AppConfig {
   version: 1;
@@ -40,6 +41,7 @@ export interface AppConfig {
   speed: Speed;
   confirm: ConfirmPolicy;
   voiceReplies: VoiceReplies;
+  personality: Personality;
   micDeviceId: string | null;
   hotkey: string;
   autostart: boolean;
@@ -74,6 +76,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   speed: "balanced",
   confirm: "countdown",
   voiceReplies: "short",
+  personality: "parceiro",
   micDeviceId: null,
   hotkey: "Ctrl+Space",
   autostart: false,

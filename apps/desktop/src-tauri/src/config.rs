@@ -40,6 +40,7 @@ choices!(Speed { Calm = "calm", Balanced = "balanced", Fast = "fast" });
 choices!(ConfirmPolicy { Never = "never", Countdown = "countdown", Ask = "ask" });
 choices!(HudPosition { Left = "left", Center = "center", Right = "right" });
 choices!(VoiceReplies { Normal = "normal", Short = "short", Off = "off" });
+choices!(Personality { Parceiro = "parceiro", Direto = "direto", Zoeiro = "zoeiro" });
 choices!(OpenAiAuth { Key = "key", Chatgpt = "chatgpt" });
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,6 +58,7 @@ pub struct AppConfig {
     pub speed: Speed,
     pub confirm: ConfirmPolicy,
     pub voice_replies: VoiceReplies,
+    pub personality: Personality,
     pub mic_device_id: Option<String>,
     pub hotkey: String,
     pub autostart: bool,
@@ -86,6 +88,7 @@ impl Default for AppConfig {
             speed: Speed::Balanced,
             confirm: ConfirmPolicy::Countdown,
             voice_replies: VoiceReplies::Short,
+            personality: Personality::Parceiro,
             mic_device_id: None,
             hotkey: "Ctrl+Space".into(),
             autostart: false,
@@ -195,7 +198,7 @@ mod tests {
                 "version": 1, "onboarded": false, "provider": "gemini", "models": {}, "voices": {},
                 "endpoints": {}, "stt": "auto", "sttEndpoint": "http://127.0.0.1:8080/v1",
                 "language": "pt-BR", "speed": "balanced", "confirm": "countdown", "voiceReplies": "short",
-                "micDeviceId": null, "hotkey": "Ctrl+Space", "autostart": false, "startOnLaunch": false,
+                "personality": "parceiro", "micDeviceId": null, "hotkey": "Ctrl+Space", "autostart": false, "startOnLaunch": false,
                 "instructions": "", "captions": true, "glow": true, "hudPosition": "center",
                 "idleMinutes": 10, "vaultPath": null, "memoryEnabled": true, "openaiAuth": "key"
             })

@@ -266,11 +266,10 @@ fn safe_events(events: &[DiagnosticEvent]) -> Vec<DiagnosticEvent> {
             at_ms: e.at_ms,
             kind: e.kind.clone(),
             code: e.code.as_deref().and_then(safe_code).map(str::to_owned),
-            source: e
-                .source
-                .as_deref()
-                .filter(|s| matches!(*s, "uia" | "ocr" | "point" | "-"))
-                .map(str::to_owned),
+            source: e.source.as_deref().and_then(|s| {
+                let clean: String = s.chars().filter(|c| !c.is_control()).take(48).collect();
+                (!clean.trim().is_empty()).then_some(clean)
+            }),
             changed: e.changed,
             duration_ms: e.duration_ms,
         })
@@ -296,16 +295,18 @@ pub fn render_markdown(
     events: &[DiagnosticEvent],
 ) -> String {
     let duration = summary.duration_ms as f64 / 1000.0;
+    let started_at = format_unix_ms(input.started_at);
+    let ended_at = format_unix_ms(input.ended_at);
     let cost = input
         .totals
         .estimated_usd
         .map(|v| format!("${v:.4}"))
         .unwrap_or_else(|| "Não disponível".into());
     let mut md = format!(
-        "---\ntags: [lowfly, relatorio]\ntitle: Relatório de sessão {id}\nstartedAt: {start}\nendReason: {end}\n---\n\n# Relatório de sessão\n\n> Resumo local da sessão. A linha do tempo contém apenas eventos técnicos; nenhum texto falado ou digitado é incluído.\n\n## Resumo\n\n| Métrica | Valor |\n|---|---:|\n| Início (Unix ms) | {start} |\n| Fim (Unix ms) | {finish} |\n| Duração | {duration:.1} s |\n| Encerramento | `{end}` |\n| Provedor / modelo | {provider} / {model} |\n| Versão / sistema | {version} / {os} |\n| Turnos | {turns} |\n| Ações (falhas / canceladas) | {actions} ({fails} / {cancelled}) |\n| Alternativas por ponto | {points} |\n| Ações sem mudança | {unchanged} |\n| Confirmações (recusadas) | {confirms} ({rejects}) |\n| Retomadas de controle | {takeovers} |\n| Desconexões | {disconnects} |\n| Tokens (entrada / saída) | {itokens} / {otokens} |\n| Custo estimado | {cost} |\n| Eventos descartados | {dropped} |\n",
+        "---\ntags: [lowfly, relatorio]\ntitle: Relatório de sessão {id}\nstartedAt: {start}\nendedAt: {finish}\nendReason: {end}\n---\n\n# Relatório de sessão\n\n> Resumo local da sessão. A linha do tempo contém apenas eventos técnicos; nenhum texto falado ou digitado é incluído.\n\n## Resumo\n\n| Métrica | Valor |\n|---|---:|\n| Início | {start} |\n| Fim | {finish} |\n| Duração | {duration:.1} s |\n| Encerramento | `{end}` |\n| Provedor / modelo | {provider} / {model} |\n| Versão / sistema | {version} / {os} |\n| Turnos | {turns} |\n| Ações (falhas / canceladas) | {actions} ({fails} / {cancelled}) |\n| Alternativas por ponto | {points} |\n| Ações sem mudança | {unchanged} |\n| Confirmações (recusadas) | {confirms} ({rejects}) |\n| Retomadas de controle | {takeovers} |\n| Desconexões | {disconnects} |\n| Memórias (consultas / salvas) | {memory_recalls} / {memory_saves} |\n| Tokens (entrada / saída) | {itokens} / {otokens} |\n| Custo estimado | {cost} |\n| Eventos descartados | {dropped} |\n",
         id = summary.id,
-        start = input.started_at,
-        finish = input.ended_at,
+        start = started_at,
+        finish = ended_at,
         end = reason(&input.end_reason),
         provider = provider_label(&input.provider),
         model = md_escape(&input.model),
@@ -321,6 +322,8 @@ pub fn render_markdown(
         rejects = input.totals.confirmation_rejections,
         takeovers = input.totals.takeovers,
         disconnects = input.totals.disconnects,
+        memory_recalls = input.totals.memory_recalls,
+        memory_saves = input.totals.memory_saves,
         itokens = input.totals.input_tokens,
         otokens = input.totals.output_tokens,
         cost = cost,
@@ -342,8 +345,8 @@ pub fn render_markdown(
         let source = e
             .source
             .as_deref()
-            .filter(|s| matches!(*s, "uia" | "ocr" | "point" | "-"))
-            .unwrap_or("—");
+            .map(md_escape)
+            .unwrap_or_else(|| "—".into());
         md.push_str(&format!(
             "| {:.2} s | `{}` | `{}` | {} | {} | {} |\n",
             e.at_ms as f64 / 1000.0,
@@ -354,11 +357,35 @@ pub fn render_markdown(
                 .map(|v| format!("{v} ms"))
                 .unwrap_or_else(|| "—".into()),
             e.changed
-                .map(|v| if v { "sim" } else { "não" })
+                .map(|v| if v { "Sim" } else { "Não" })
                 .unwrap_or("—")
         ));
     }
     md
+}
+
+fn format_unix_ms(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    let days = (seconds / 86_400) as i64;
+    let z = days + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    let day_seconds = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}.{:03} UTC",
+        day_seconds / 3_600,
+        (day_seconds / 60) % 60,
+        day_seconds % 60,
+        ms % 1_000
+    )
 }
 
 fn md_escape(s: &str) -> String {
@@ -493,12 +520,14 @@ pub fn report_save(
         })
     });
     if let Some(vault_root) = vault_root {
-        let vault = vault_root.join("Relatorios");
-        if vault.is_dir() {
-            let _ = atomic_write(
-                &vault.join(format!("{}.md", report.summary.id)),
-                &report.markdown,
-            );
+        if vault_root.is_dir() {
+            let vault = vault_root.join("Relatorios");
+            if fs::create_dir_all(&vault).is_ok() {
+                let _ = atomic_write(
+                    &vault.join(format!("{}.md", report.summary.id)),
+                    &report.markdown,
+                );
+            }
         }
     }
     Ok(report.summary)

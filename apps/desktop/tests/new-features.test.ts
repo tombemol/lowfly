@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createEngineWith, type Deps } from "../src/engine/session.ts";
+import { systemPrompt } from "../src/engine/prompt.ts";
 import { createLlm, type Msg } from "../src/engine/cascade/llm.ts";
 import { activeModel } from "../src/providers/catalog.ts";
 import { checkProvider } from "../src/providers/check.ts";
@@ -10,7 +11,7 @@ const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 const ok: ActResult = { ok: true, detail: "done", yielded: false, changed: true, ms: 1 };
 const call = (id: string, name: string, args: Record<string, unknown> = {}) => ({ id, name, args });
 
-function sessionRig(patch: Partial<AppConfig> = {}) {
+function sessionRig(patch: Partial<AppConfig> = {}, actionResult: ActResult = ok) {
   let config: AppConfig = { ...DEFAULT_CONFIG, onboarded: true, memoryEnabled: true, ...patch };
   const handlers = new Map<string, (payload: never) => void>();
   const savedReports: Record<string, unknown>[] = [];
@@ -30,7 +31,7 @@ function sessionRig(patch: Partial<AppConfig> = {}) {
       vaultRemember: async (...args: unknown[]) => { memories.push(args); return true; },
       reportSave: async (report: Record<string, unknown>) => { savedReports.push(report); return { id: "report-1" }; },
       observe: async () => { observes += 1; return { jpeg: "", width: 1, height: 1, monitor: 0, changed: false }; },
-      act: async (action: Action) => { acts.push(action); return action.target === "Fail" ? { ...ok, ok: false } : ok; },
+      act: async (action: Action) => { acts.push(action); return action.target === "Fail" ? { ...actionResult, ok: false } : actionResult; },
       actCancel: async () => {}, readScreen: async () => [], engineState: async () => {}, log: async () => {},
     } as unknown as Deps["shell"],
     on: (async (name: string, handler: (payload: never) => void) => { handlers.set(name, handler); return () => {}; }) as Deps["on"],
@@ -56,6 +57,34 @@ function sessionRig(patch: Partial<AppConfig> = {}) {
     async start() { await engine.start(); await tick(5); },
   };
 }
+
+test("systemPrompt reflects each configured personality", () => {
+  const promptFor = (personality: AppConfig["personality"]) => systemPrompt({
+    config: { ...DEFAULT_CONFIG, personality }, providerName: "Gemini", model: "flash", desktop: null,
+  });
+  assert.match(promptFor("parceiro"), /warm, charismatic, relaxed co-pilot/);
+  assert.match(promptFor("zoeiro"), /playful, witty and light-hearted/);
+  assert.match(promptFor("direto"), /ultra-crisp and tactical/);
+});
+
+test("session report keeps action metadata and ignores idle takeover events", async () => {
+  const r = sessionRig({}, { ...ok, ms: 450, changed: false, hit: { name: "Save", role: "button", source: "point", x: 20, y: 30 } });
+  await r.start();
+  r.emit("takeover", { active: true });
+  r.emit("takeover", { active: false });
+  r.brains[0]!.events.toolCalls([call("a", "click", { target: "Save" })]);
+  while (r.results.length < 1) await tick(2);
+  r.engine.stop();
+  await tick(0);
+
+  const report = r.savedReports[0]!;
+  const totals = report.totals as Record<string, number>;
+  const events = report.events as { kind: string; source?: string; durationMs?: number; changed?: boolean }[];
+  const action = events.find((event) => event.kind === "action_succeeded");
+  assert.deepEqual({ source: action?.source, durationMs: action?.durationMs, changed: action?.changed }, { source: "point", durationMs: 450, changed: false });
+  assert.equal(totals.pointFallbacks, 1);
+  assert.equal(events.some((event) => event.kind === "user_takeover"), false);
+});
 
 test("vault summary is included as data only and memory tools bypass desktop actions", async () => {
   const r = sessionRig();

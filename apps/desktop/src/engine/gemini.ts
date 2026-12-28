@@ -10,7 +10,7 @@ const MAX_RECONNECTS = 7;
  * socket while resuming the same session. The server's own compression is not an option at small sizes: it cuts
  * the running task out of the context and the model repeats its last action for ever.
  */
-const FRESH_TOKENS = 48000;
+const FRESH_TOKENS = 24000;
 const IDLE_MS = 2500;
 /** Audio kept while a connection is replaced. */
 const KEEP_AUDIO_MS = 8000;

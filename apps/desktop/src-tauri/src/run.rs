@@ -550,11 +550,11 @@ impl Run<'_> {
         }?;
         if action.action.as_deref() == Some("close") {
             // Store apps take a moment to go away.
-            let end = Instant::now() + Duration::from_millis(3000);
-            while wins::list().iter().any(|w| w.hwnd == window.hwnd) {
+            let end = Instant::now() + Duration::from_millis(1400);
+            while wins::list().iter().any(|w| w.hwnd == window.hwnd && !w.minimized) {
                 if Instant::now() > end {
                     return Err(Stop::Say(format!(
-                        "asked '{}' to close but it is still open, probably with a save dialog: look at the screen",
+                        "sent close to '{}' but it stayed visible (save dialog, tray app, or elevated window): look at the screen",
                         window.title
                     )));
                 }

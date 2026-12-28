@@ -106,7 +106,14 @@ fn create_if_missing(path: &Path, text: &str) -> Result<(), String> {
 pub fn vault_init(app: tauri::AppHandle) -> Result<VaultStatus, String> {
     let config = app.state::<crate::Shell>().config();
     let (dir, is_default) = active_vault_dir(&config);
-    ensure_vault(&dir).map(|mut s| { s.is_default = is_default; s })
+    let should_initialize = is_default
+        || !dir.exists()
+        || fs::read_dir(&dir).map_err(|e| e.to_string())?.next().is_none();
+    if should_initialize {
+        ensure_vault(&dir).map(|mut s| { s.is_default = is_default; s })
+    } else {
+        Ok(status(&dir, is_default))
+    }
 }
 
 #[tauri::command]

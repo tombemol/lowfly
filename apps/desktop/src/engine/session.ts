@@ -133,10 +133,14 @@ export function createEngineWith(deps: Deps): Engine {
   function emptyTotals(): SessionReportTotals {
     return { turns: 0, actions: 0, actionFailures: 0, actionCancellations: 0, pointFallbacks: 0, unchangedActions: 0, confirmations: 0, confirmationRejections: 0, takeovers: 0, disconnects: 0, memoryRecalls: 0, memorySaves: 0, inputTokens: 0, outputTokens: 0, estimatedUsd: null, droppedEvents: 0 };
   }
-  function record(kind: DiagnosticEvent["kind"], code?: string) {
+  function record(
+    kind: DiagnosticEvent["kind"],
+    code?: string,
+    details?: Pick<DiagnosticEvent, "source" | "durationMs" | "changed">,
+  ) {
     if (!startedAt) return;
     if (events.length >= 500) { totals.droppedEvents += 1; return; }
-    events.push({ atMs: Math.max(0, Date.now() - startedAt), kind, ...(code ? { code } : {}) });
+    events.push({ atMs: Math.max(0, Date.now() - startedAt), kind, ...(code ? { code } : {}), ...details });
   }
   function finalizeReport(reason: SessionEndReason) {
     if (reportFinalized || startedAt <= 0) return;
@@ -531,7 +535,12 @@ export function createEngineWith(deps: Deps): Engine {
         later(() => mine === epoch && stop(), 1200);
       }
       log("info", `${call.name} ok=${result.ok} source=${result.hit?.source ?? "-"} ms=${result.ms}`);
-      record(result.ok ? "action_succeeded" : "action_failed", toolCode);
+      if (result.hit?.source === "point") totals.pointFallbacks += 1;
+      record(result.ok ? "action_succeeded" : "action_failed", toolCode, {
+        source: result.hit?.source ?? "-",
+        durationMs: Math.round(result.ms),
+        changed: result.changed,
+      });
       if (!result.ok) totals.actionFailures += 1;
       if (result.ok && !result.changed) totals.unchangedActions += 1;
       return answer(report(result));
@@ -880,7 +889,7 @@ export function createEngineWith(deps: Deps): Engine {
     stop("panic_stop");
   });
   void on("takeover", ({ active }) => {
-    if (active) { totals.takeovers += 1; record("user_takeover"); }
+    if (active && working) { totals.takeovers += 1; record("user_takeover"); }
     userActive = active;
     refresh();
   });
@@ -915,6 +924,7 @@ export function createEngineWith(deps: Deps): Engine {
         c.memoryEnabled,
         c.vaultPath ?? "",
         c.openaiAuth,
+        c.personality,
       ]);
     if (identity(before) !== identity(next)) void restart();
   });
@@ -937,11 +947,6 @@ export function createEngineWith(deps: Deps): Engine {
   }, 5000);
   // Lets Node finish when tests end.
   (idle as { unref?: () => void }).unref?.();
-  const screenRefresh = setInterval(() => {
-    if (ready && !working && !pending) void showScreen();
-  }, 3500);
-  (screenRefresh as { unref?: () => void }).unref?.();
-
   const engine: Engine = {
     getSnapshot: () => snapshot,
     subscribe(listener) {

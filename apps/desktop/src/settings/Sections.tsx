@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import type { ConfirmPolicy, HudPosition, Language, Speed, VoiceReplies } from "../shared/types.ts";
+import type { ConfirmPolicy, HudPosition, Language, Personality, Speed, VoiceReplies } from "../shared/types.ts";
 import { HotkeyRecorder } from "./HotkeyRecorder.tsx";
 import { MicTest } from "./MicTest.tsx";
 import { VoicePicker } from "./ModelSection.tsx";
@@ -10,6 +10,12 @@ const REPLIES: { value: VoiceReplies; label: string; note: string }[] = [
   { value: "normal", label: "Normal", note: "Conversa e conta o que está fazendo." },
   { value: "short", label: "Curtas", note: "Fala o mínimo e faz." },
   { value: "off", label: "Sem voz", note: "Só age. A resposta aparece escrita." },
+];
+
+const PERSONALITIES: { value: Personality; label: string; note: string }[] = [
+  { value: "parceiro", label: "Parceiro", note: "Descontraído, natural e expressivo — fala como um parceiro do lado do teclado." },
+  { value: "zoeiro", label: "Bem-humorado", note: "Espirituoso e com humor leve nas respostas, sem perder o foco." },
+  { value: "direto", label: "Direto", note: "Ultra-objetivo e curto, foco total em velocidade." },
 ];
 
 export function VoiceSection() {
@@ -34,6 +40,9 @@ export function VoiceSection() {
         <VoicePicker />
         <Row label="Respostas" hint={REPLIES.find((r) => r.value === config!.voiceReplies)?.note}>
           <Segmented label="Respostas" value={config!.voiceReplies} options={REPLIES} onChange={(voiceReplies) => void update({ voiceReplies })} />
+        </Row>
+        <Row label="Personalidade" hint={PERSONALITIES.find((p) => p.value === config!.personality)?.note}>
+          <Segmented label="Personalidade" value={config!.personality} options={PERSONALITIES} onChange={(personality) => void update({ personality })} />
         </Row>
       </section>
     </>

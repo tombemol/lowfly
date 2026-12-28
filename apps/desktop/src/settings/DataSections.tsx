@@ -4,7 +4,8 @@ import type { VaultHit } from "../shared/types.ts";
 import { openReportsDir, openVault, pickVaultFolder, readReport, refreshReports, refreshVault, update, useStore } from "./store.ts";
 import { Status, Toggle } from "./ui.tsx";
 
-const dateTime = (value: number) => new Intl.DateTimeFormat("pt-BR", { dateStyle: "medium", timeStyle: "short" }).format(value);
+const dateTime = (value: number) => new Date(value).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+const reportCost = (value: number | null) => value === null ? "Custo indisponível" : new Intl.NumberFormat("pt-BR", { style: "currency", currency: "USD" }).format(value);
 const duration = (ms: number) => ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Math.floor(ms / 60_000)} min`;
 
 export function MemorySection() {
@@ -51,7 +52,7 @@ export function ReportsSection() {
   return <>
     <section className="block">
       <div className="block-head"><h2>Sessões recentes</h2><div className="action-row"><button type="button" onClick={() => void refreshReports()}>Atualizar</button><button type="button" onClick={() => void openReportsDir()}>Abrir pasta</button></div></div>
-      {!reports.length ? <p className="hint">Ainda não há relatórios de sessão.</p> : <ul className="data-list report-list">{reports.map((item) => <li key={item.id}><button type="button" className="report-item" aria-pressed={report?.summary.id === item.id} onClick={() => void readReport(item.id)}><strong>{dateTime(item.startedAt)}</strong><span>{item.provider} / {item.model}</span><span>{duration(item.durationMs)} · {item.actions} ações</span><span className={item.frictionCount ? "friction" : "hint"}>{item.frictionCount ? `${item.frictionCount} pontos de atenção` : "Sem atritos"}</span></button></li>)}</ul>}
+      {!reports.length ? <p className="hint">Ainda não há relatórios de sessão.</p> : <ul className="data-list report-list">{reports.map((item) => <li key={item.id}><button type="button" className="report-item" aria-pressed={report?.summary.id === item.id} onClick={() => void readReport(item.id)}><strong>{dateTime(item.startedAt)}</strong><span>{item.provider} / {item.model}</span><span>{duration(item.durationMs)} · {item.actions} ações</span><span className={item.frictionCount ? "friction" : "hint"}>{item.frictionCount} atritos</span><span>{reportCost(item.estimatedUsd)}</span></button></li>)}</ul>}
     </section>
     {report && <section className="block report-detail">
       <div className="block-head"><h2>Relatório da sessão</h2><button type="button" className="primary" onClick={() => void copyMarkdown()}>{copied ? "Copiado!" : "Copiar relatório (Markdown)"}</button></div>

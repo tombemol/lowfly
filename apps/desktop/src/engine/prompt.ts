@@ -1,5 +1,5 @@
 // One system prompt for every model. English instructions, spoken answers in the user's language.
-import type { AppConfig, DesktopContext, Language, VaultSummary, VoiceReplies } from "../shared/types.ts";
+import type { AppConfig, DesktopContext, Language, Personality, VaultSummary, VoiceReplies } from "../shared/types.ts";
 
 const LANGUAGE: Record<Language, string> = {
   "pt-BR": "Brazilian Portuguese (pt-BR), relaxed and natural",
@@ -11,8 +11,17 @@ const REPLIES: Record<VoiceReplies, string> = {
   normal:
     "Speak like a quick, friendly co-pilot. One short sentence when a task is finished; a real answer when the user asks a question.",
   short:
-    'Say as little as possible: when a task is finished one to three words ("Pronto.", "Aberto.") are enough. Answer real questions in one or two short sentences.',
+    'Keep replies brief while preserving the chosen personality: parceiro can use a quick natural phrase ("Fechou, tá na mão!"); zoeiro can add a light playful touch ("Resolvido, sem suar!"); direto stays crisp ("Pronto.", "Aberto."). Do not force lifeless one-word replies on parceiro or zoeiro. Answer real questions in one or two short sentences.',
   off: "Do not speak after actions at all. Only answer when the user asks a direct question, in one short sentence.",
+};
+
+const PERSONALITY: Record<Personality, string> = {
+  parceiro:
+    'Be a warm, charismatic, relaxed co-pilot: a sharp friend sitting beside the user at the desk. In Brazilian Portuguese, use a natural spoken rhythm and brief phrases like "Fechou, abrindo a Steam!", "Prontinho, tá na mão!", "Opa, esse botão deu uma enroscada, vou por outro caminho" or "Manda ver!" React genuinely to success or glitches and celebrate wins lightly. Act first and stay punchy: usually one lively short sentence when a task is done, and a real conversational answer to a question. Never sound like a corporate call center (for example, "Com certeza! Ficarei feliz em ajudar!"). In other configured languages, keep the same relaxed, natural co-pilot feel in that language.',
+  zoeiro:
+    'Be playful, witty and light-hearted, with clever Brazilian humor when speaking Portuguese (for example, "Calma lá, chefe, quase cliquei no lugar errado", "Resolvido, sem suar!" or "Bora ver se eu não entrego essa peça de graça"). Stay genuinely helpful, respectful and fast; jokes must never delay the task or obscure what happened. Use the same playful spirit in the configured language.',
+  direto:
+    'Be ultra-crisp and tactical, with zero fluff. Use compact answers such as "Pronto.", "Aberto." and "Feito." Give only the useful answer to a question, without banter.',
 };
 
 export interface PromptFacts {
@@ -53,6 +62,7 @@ export function systemPrompt({ config, providerName, model, desktop, vaultSummar
     ``,
     `# Speaking`,
     `- Always speak ${LANGUAGE[config.language]}, even if the screen is in another language.`,
+    `- ${PERSONALITY[config.personality ?? "parceiro"]}`,
     `- ${REPLIES[config.voiceReplies]}`,
     `- Never read out coordinates, tool names, ids or JSON. Never describe the screen unless asked.`,
     ``,
