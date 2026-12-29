@@ -1,83 +1,167 @@
-# LowFly 1.0 — Skydive Open-Source para Windows
+<div align="center">
 
-**Controle o Windows pela voz, sem limite semanal de uso — com sua chave de API ou entrando com sua conta ChatGPT.** O LowFly vê a tela, conversa em português brasileiro e usa mouse e teclado para executar tarefas. O aplicativo é gratuito e de código aberto; provedores de IA podem cobrar pelo uso.
+# LowFly 1.0
 
-[![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows)](apps/desktop/README.md)
-[![Rust + TypeScript](https://img.shields.io/badge/Rust%20%2B-TypeScript-3178C6)](apps/desktop/)
+### Controle o Windows pela voz — estilo Skydive, open-source e sem limite semanal
+
+Converse naturalmente em português brasileiro, escolha seu modelo favorito (ou entre com sua conta ChatGPT), dê memória persistente ao agente numa Vault do Obsidian e acompanhe relatórios automáticos após cada chamada.
+
+[![Baixar LowFly 1.0.0 (Windows x64)](https://img.shields.io/badge/Baixar%20Instalador-LowFly%20v1.0.0%20(.exe)-0078D4?style=for-the-badge&logo=windows)](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.0.0_x64-setup.exe)
+[![Ver Releases](https://img.shields.io/badge/GitHub%20Releases-v1.0.0-181717?style=for-the-badge&logo=github)](https://github.com/tombemol/lowfly/releases/latest)
+
+[![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?logo=windows)](https://github.com/tombemol/lowfly/releases/latest)
+[![Rust + Tauri + React](https://img.shields.io/badge/Rust%20%2B%20Tauri%20%2B%20TypeScript-3178C6)](apps/desktop/)
 [![Licença MIT](https://img.shields.io/badge/licença-MIT-blue)](LICENSE)
-[![Idioma principal](https://img.shields.io/badge/idioma-pt--BR-009739)](apps/desktop/README.md)
+[![Idioma pt-BR](https://img.shields.io/badge/idioma-pt--BR%20%7C%20en--US%20%7C%20es--ES-009739)](#tutoriais-passo-a-passo)
 
-> O aplicativo atual é `apps/desktop`. O motor de linha de comando e TUI legado continua em `apps/lowfly/` e está descrito ao fim desta página.
+</div>
 
-## O que o LowFly faz
+---
 
-- **Voz ao vivo e controle real do Windows.** Pressione `Ctrl+Espaço` e fale. O LowFly localiza controles com UI Automation e OCR, amplia áreas pequenas e pode mostrar uma grade de coordenadas. Se você usar o mouse ou teclado, a automação aguarda e retoma sozinha quando você termina.
-- **Oito provedores, incluindo sua conta ChatGPT.** Use Gemini Live, OpenAI Realtime, OpenAI Responses com login ChatGPT (OAuth 2.0 + PKCE), Claude, Grok, OpenRouter, Groq, Ollama local ou um servidor compatível configurado por você.
-- **Memória persistente em Markdown.** O LowFly cria `Documentos\LowFly Vault` ou usa uma Vault do Obsidian escolhida por você. Pode consultar memórias com `recall_memory` e salvar notas Markdown com `save_memory`.
-- **Relatórios após cada chamada.** Ao encerrar uma sessão, salva relatório Markdown e JSON com métricas de latência, taxa de acerto e pontos de melhoria. Os relatórios também aparecem em `Relatorios/` na Vault e ficam prontos para copiar.
-- **Privacidade e segurança no fluxo.** Credenciais são protegidas com Windows DPAPI. HUD e overlay são excluídos da captura. Ações de risco passam pelas regras de confirmação do aplicativo. Com o LowFly desligado, ele não envia áudio nem tela.
+## Download (Windows 10 e 11 — 64 bits)
+
+| Arquivo | Tipo | Tamanho | Link direto |
+| --- | --- | ---: | --- |
+| **`LowFly_1.0.0_x64-setup.exe`** | **Instalador Windows (NSIS — recomendado)** | ~3,95 MiB | **[Baixar instalador](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.0.0_x64-setup.exe)** |
+| **`lowfly-desktop.exe`** | Executável portátil (sem instalar) | ~16,6 MiB | **[Baixar executável](https://github.com/tombemol/lowfly/releases/latest/download/lowfly-desktop.exe)** |
+
+> **Aviso do Windows SmartScreen:** por ser um aplicativo open-source sem certificado pago de assinatura de código, o Windows pode exibir *"O Windows protegeu o computador"* na primeira execução. Clique em **Mais informações → Executar assim mesmo**. Você também pode conferir os hashes SHA-256 na página da [Release v1.0.0](https://github.com/tombemol/lowfly/releases/tag/v1.0.0) ou compilar direto do código-fonte.
+
+---
+
+## Por que o LowFly?
+
+- **Controle real do Windows por voz ou texto:** pressione `Ctrl+Espaço` e fale. O LowFly enxerga a tela, encontra botões com **UI Automation + OCR**, faz zoom em áreas pequenas, mostra onde vai clicar no overlay e **espera automaticamente se você mexer no mouse ou teclado**.
+- **Voz neural natural em pt-BR (grátis e sem chave):** modelos sem voz nativa (como `GPT-6.1 Terra` com conta ChatGPT, Claude, Grok, OpenRouter e Groq) agora falam usando **vozes neurais do Microsoft Edge** (*Thalita Neural*, *Antonio Neural*, *Francisca Neural*) direto no WebAudio — com cancelamento de eco e **interrupção instantânea por voz (barge-in)**, além de fallback para Gemini Neural TTS e voz offline do Windows.
+- **8 provedores + Entrar com ChatGPT:** use **Google Gemini 4 Live** (voz nativa ao vivo e tier grátis), **OpenAI Realtime**, **OpenAI Responses com login oficial ChatGPT (OAuth 2.0 + PKCE)**, **Anthropic Claude**, **xAI Grok**, **OpenRouter**, **Groq**, **Ollama local** ou qualquer endpoint compatível com OpenAI.
+- **Personalidade configurável em pt-BR:** escolha entre **Parceiro** (descontraído e natural), **Bem-humorado** (espirituoso) ou **Direto** (tático e objetivo) em **Configurações → Voz e microfone**.
+- **Memória persistente em Vault do Obsidian:** o LowFly cria `Documentos\LowFly Vault` automaticamente (ou usa uma Vault do Obsidian que você já tem), consulta suas preferências com `recall_memory` e salva notas em Markdown com `save_memory` (bloqueando senhas, cartões e chaves de API).
+- **Relatórios automáticos pós-sessão:** ao encerrar uma chamada, gera relatório em Markdown + JSON com duração, ações, latência, custo estimado e diagnóstico de atritos — salvo localmente, espelhado em `Relatorios/` na Vault e pronto para copiar com 1 clique.
+- **Privacidade e segurança de verdade:** credenciais cifradas com **Windows DPAPI**, HUD e overlay excluídos da captura, campos de senha ocultados, confirmações antes de ações arriscadas (enviar, apagar, pagar) e **parada imediata com `Esc` duas vezes**.
+
+---
 
 ## Como funciona
 
 ```mermaid
 flowchart LR
     U[Você: voz ou texto] --> H[HUD LowFly]
-    H --> E[Motor de sessão]
-    E --> P{Provedor / modelo}
-    P -->|Realtime| R[Gemini Live ou OpenAI Realtime]
-    P -->|Responses / cascade| C[ChatGPT, Claude, Grok, OpenRouter, Groq, Ollama ou servidor customizado]
+    H --> E[Motor de Sessão]
+    E --> P{Provedor / Modelo}
+    P -->|Voz nativa ao vivo| R[Gemini 4 Live / OpenAI Realtime]
+    P -->|Cascade + Voz Neural| C[ChatGPT OAuth, Claude, Grok, OpenRouter, Groq, Ollama]
+    C --> TTS[Voz Neural Edge / Gemini TTS via WebAudio]
+    C --> STT[VAD pt-BR + STT Groq / Gemini / OpenAI / Whisper local]
     R --> E
-    C --> E
-    E --> O[Olhos: captura, UIA, OCR, zoom e coordenadas]
-    O --> W[Mãos: mouse e teclado do Windows]
+    TTS --> H
+    STT --> C
+    E --> O[Olhos: captura, UIA, OCR, zoom e grade]
+    O --> W[Mãos: mouse, teclado e janelas Win32]
     W --> O
-    E <--> V[Vault: memória e relatórios]
+    E <--> V[Obsidian Vault: Memória + Relatórios]
 ```
 
-O HUD e o overlay não entram na imagem enviada ao modelo. Quando a sessão está ativa, imagem e áudio podem ser enviados ao provedor escolhido para processar seu pedido; a transcrição pode usar outro serviço quando o modo de conversa exigir. Veja [Privacidade e segurança](#privacidade-e-segurança).
+---
 
-## Provedores
+## Provedores suportados
 
-| Provedor | Caminho de voz | Autenticação | Onde roda |
+| Provedor | Modo de voz | Autenticação | Destaque |
 | --- | --- | --- | --- |
-| Google Gemini | Gemini Live ou transcrição + modelo | Chave de API | Nuvem |
-| OpenAI | Realtime ou Responses | Chave de API ou conta ChatGPT (OAuth 2.0 + PKCE) | Nuvem |
-| Anthropic Claude | Transcrição + modelo; voz do Windows | Chave de API | Nuvem |
-| xAI Grok | Transcrição + modelo; voz do Windows | Chave de API | Nuvem |
-| OpenRouter | Transcrição + modelo; voz do Windows | Chave de API | Nuvem |
-| Groq | Transcrição e modelos compatíveis | Chave de API | Nuvem |
-| Ollama | Transcrição + modelo; voz do Windows | Sem chave para servidor local | Seu computador |
-| Servidor customizado | API compatível configurada por você | Conforme o servidor | Conforme o endpoint |
+| **Google Gemini** | **Gemini 4 Live** (voz nativa ao vivo) ou Cascade | Chave de API (tem uso grátis) | Mais fácil para começar com voz nativa em tempo real |
+| **OpenAI (ChatGPT)** | **GPT-6.1 Terra / GPT-6 Luna** + Voz Neural | **Entrar com ChatGPT** (OAuth 2.0 + PKCE) | Usa sua assinatura ChatGPT Plus/Pro sem comprar créditos de API |
+| **OpenAI (API)** | **GPT Realtime 2.1** (voz nativa ao vivo) ou Cascade | Chave de API (`sk-...`) | Melhor conversa nativa OpenAI |
+| **Anthropic Claude** | Cascade + Voz Neural integrada | Chave de API | Excelente precisão no uso do computador |
+| **xAI Grok** | Cascade + Voz Neural integrada | Chave de API | Visão de tela rápida + Voz Neural |
+| **OpenRouter** | Cascade + Voz Neural integrada | Chave de API | Uma única chave para dezenas de modelos |
+| **Groq** | Cascade + Voz Neural + **STT Whisper v3 Turbo** | Chave de API (tier grátis) | Transcrição em português em ~250 ms |
+| **Ollama (local)** | Cascade (100% offline por padrão) | Sem chave | Roda localmente na sua GPU sem enviar dados para fora |
+| **Servidor customizado** | Cascade + endpoint OpenAI-compatible | Opcional | LM Studio, vLLM, LiteLLM ou proxy próprio |
 
-Modelos, recursos de voz e custos variam por conta e provedor. O LowFly não remove limites ou cobranças definidos pelo serviço de IA. “Sem limite semanal” significa que o aplicativo não impõe uma cota semanal própria.
+> O LowFly é gratuito e não impõe limite semanal próprio. Custos e cotas dos modelos seguem o plano de cada provedor escolhido por você.
 
-## Começar no Windows
+---
 
-1. Baixe o instalador mais recente em [Releases do LowFly](https://github.com/tombemol/lowfly/releases) e instale o aplicativo.
-2. Abra o LowFly pelo menu Iniciar. No primeiro uso, escolha um provedor ou entre com sua conta ChatGPT e conclua a configuração do microfone.
-3. Pressione `Ctrl+Espaço`, faça um pedido e acompanhe a sessão pelo HUD. Pressione o atalho novamente para desligar.
+## Tutoriais passo a passo
 
-Para pausar a automação enquanto ela está ativa, use o mouse ou teclado: o LowFly aguarda sua intervenção e retoma após você parar. `Esc` duas vezes interrompe a execução. Ajuste confirmações e controles em **Configurações**.
+### 1. Instalar e rodar pela primeira vez (2 minutos)
+1. Baixe e execute **[`LowFly_1.0.0_x64-setup.exe`](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.0.0_x64-setup.exe)**.
+2. Abra o **LowFly** pelo Menu Iniciar (o ícone fica na bandeja do sistema, perto do relógio).
+3. Na tela inicial de boas-vindas:
+   - Escolha seu provedor (veja os tutoriais 2 e 3 abaixo);
+   - Teste seu microfone;
+   - Confirme a pasta da sua **Obsidian Vault** (o padrão `Documentos\LowFly Vault` já vem pronto).
+4. Pressione **`Ctrl+Espaço`** em qualquer lugar do Windows e diga, por exemplo:
+   - *"Abre o Chrome e pesquisa voos pro Rio"*
+   - *"Fecha essa janela"*
+   - *"Lembra na minha memória que meu navegador preferido é o Opera"*
 
-### Desenvolver
+### 2. Começar de graça com voz nativa ao vivo (Google Gemini 4 Live)
+1. Crie uma chave gratuita em [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
+2. No LowFly, vá em **Configurações → Modelo e chave → Google Gemini**.
+3. Cole a chave e deixe o modelo **`Gemini 4 Live`** selecionado.
+4. Escolha sua voz em **Voz e microfone** (*Aoede*, *Kore*, *Puck*, *Sulafat*…) e pressione `Ctrl+Espaço` para conversar ao vivo.
 
-Requisitos e comandos de desenvolvimento estão em [`apps/desktop/README.md`](apps/desktop/README.md). A arquitetura e os contratos ficam em [`apps/desktop/ARCHITECTURE.md`](apps/desktop/ARCHITECTURE.md).
+### 3. Usar sua assinatura ChatGPT (sem comprar créditos de API) + Voz Neural + Ouvido rápido
+1. Vá em **Configurações → Modelo e chave → OpenAI**.
+2. No bloco **Conta ChatGPT (Plus/Pro)**, clique em **Entrar com ChatGPT** e conclua o login no navegador.
+3. O LowFly seleciona automaticamente o **`GPT-6.1 Terra`** usando a cota da sua assinatura ChatGPT pela Responses API.
+   > *Nota:* o modo `GPT Realtime 2.1` da OpenAI só aceita chave de API paga; no login ChatGPT o LowFly usa `GPT-6.1 Terra` / `GPT-6 Luna` com **Voz Neural integrada**.
+4. **Escolha e teste a voz neural:** vá em **Configurações → Voz e microfone → Voz neural**, escolha **Thalita Neural**, **Antonio Neural** ou **Francisca Neural** e clique em **Testar voz**.
+5. **Dica para reconhecimento quase instantâneo em português:** crie uma chave grátis em [console.groq.com/keys](https://console.groq.com/keys) e cole em **Modelo e chave → Groq**. O LowFly usa automaticamente o **`whisper-large-v3-turbo` (~250 ms)** como ouvido enquanto o **`GPT-6.1 Terra`** controla seu PC e a **Voz Neural** responde! *(Se você já tiver chave do Gemini, ele também usa o Gemini automaticamente.)*
+
+### 4. Memória persistente com Obsidian Vault
+1. Ao abrir pela primeira vez, o LowFly cria `Documentos\LowFly Vault` com notas iniciais em Markdown.
+2. Para usar uma Vault do Obsidian que você já tem, vá em **Configurações → Dados → Memória (Obsidian)** e clique em **Escolher pasta da Vault** (pastas existentes não são poluídas com arquivos de boas-vindas).
+3. Durante qualquer chamada, diga *"salva na memória que..."* ou *"o que você lembra sobre..."* — o agente usa `save_memory` e `recall_memory` sem mexer no seu mouse.
+4. Você pode clicar em **Abrir no Obsidian** ou buscar memórias direto nas Configurações.
+
+### 5. Personalidade e Relatórios pós-sessão
+- **Personalidade:** em **Configurações → Voz e microfone**, alterne entre **Parceiro**, **Bem-humorado** e **Direto** (aplicado imediatamente).
+- **Relatórios automáticos:** toda vez que você encerra uma chamada, aparece um resumo rápido no HUD com botão **Copiar relatório**. O histórico completo fica em **Configurações → Dados → Relatórios** (e também em `Relatorios/` dentro da sua Vault), com métricas de duração, ações, falhas, retomadas de controle, tokens e custo estimado — sem gravar sua fala nem texto da tela.
+
+### 6. Atalhos e controle de segurança
+- **`Ctrl+Espaço`** — liga e desliga o LowFly (personalizável em **Configurações → Controle**).
+- **Mexer no mouse ou teclado** — o LowFly detecta que você assumiu o controle, pausa a ação e retoma sozinho quando você parar.
+- **Falar por cima (barge-in)** — interrompe imediatamente a resposta falada e escuta o novo comando.
+- **`Esc` duas vezes** — parada de emergência instantânea (cancela qualquer ação em andamento).
+- **Confirmações de risco** — configure em **Controle** se envios de mensagem e exclusões usam *contagem de 3 s*, *sempre perguntar* ou *nunca* (pagamentos sempre exigem um **"sim"** explícito).
+
+---
+
+## Compilar do código-fonte
+
+Requisitos: **Windows 10/11 x64**, **Node.js 24+**, **Rust 1.92+** e **Visual Studio C++ Build Tools**.
+
+```powershell
+git clone https://github.com/tombemol/lowfly.git
+cd lowfly\apps\desktop
+npm install
+npm test            # 82 testes TypeScript (motor, provedores, TTS neural, VAD/STT, fuzzer)
+npm run test:rust   # 39 testes Rust (shell, OAuth, Vault, relatórios, Edge TTS)
+npm run app         # executa em modo desenvolvimento
+npm run app:build   # gera o executável e o instalador NSIS
+```
+
+Mais detalhes técnicos em [`apps/desktop/README.md`](apps/desktop/README.md) e [`apps/desktop/ARCHITECTURE.md`](apps/desktop/ARCHITECTURE.md).
+
+---
 
 ## Privacidade e segurança
 
-- As chaves e credenciais locais são cifradas com **Windows DPAPI**.
-- O HUD e o overlay são excluídos das capturas do desktop. Campos reconhecidos como senha não são retornados na leitura de controles.
-- Capturas e textos lidos da tela ficam em memória; não são gravados em disco nem em logs pelo mecanismo de visão.
-- Com a sessão desligada, áudio e tela não são enviados. Com ela ligada, os dados necessários ao pedido seguem para o provedor selecionado e, se aplicável, para o serviço de transcrição configurado.
-- Ações classificadas como envio, exclusão ou pagamento passam pela política de risco e confirmação do LowFly. Você também pode interromper com `Esc` duas vezes.
-- A memória e os relatórios são arquivos Markdown/JSON locais na Vault configurada. Revise o conteúdo antes de compartilhar.
+- **Chaves e tokens OAuth cifrados com Windows DPAPI** — credenciais nunca entram em logs nem saem para o frontend.
+- **HUD e overlay invisíveis na captura** — e campos reconhecidos como senha são redigidos/ocultados.
+- **Nada gravado sem permissão** — capturas de tela ficam apenas em memória; relatórios contêm somente telemetria técnica (sem transcrições nem prints).
+- **Modo offline de verdade** — usando **Ollama** ou **Whisper local**, a voz fica estritamente offline (`localService`) por padrão e não envia texto para servidores externos.
+- **Proteção na memória** — `save_memory` bloqueia senhas, números de cartão e chaves de API antes de gravar qualquer nota.
 
-Consulte também [`apps/desktop/ARCHITECTURE.md`](apps/desktop/ARCHITECTURE.md) e [`docs/SECURITY.md`](docs/SECURITY.md).
+Consulte [`docs/SECURITY.md`](docs/SECURITY.md) para detalhes completos.
+
+---
 
 ## Motor CLI/TUI legado
 
-`apps/lowfly/` contém o motor anterior em Rust, com CLI, console TUI, daemon, MCP, rotas de modelos e integrações com sidecars locais. Ele continua no repositório para quem usa esse fluxo. Consulte os exemplos em `apps/lowfly/examples/` e os documentos em `docs/` antes de configurar essa versão; as instruções do aplicativo 1.0 acima se referem a `apps/desktop/`.
+O motor anterior em Rust (`apps/lowfly/`), com CLI, console TUI, daemon e MCP, continua preservado no repositório. Veja `apps/lowfly/examples/` e `docs/` se precisar desse fluxo.
 
 ## Licença
 
-O projeto é distribuído sob a [Licença MIT](LICENSE). Atribuições e componentes de terceiros estão em [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Distribuído sob a [Licença MIT](LICENSE). Avisos de terceiros em [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
