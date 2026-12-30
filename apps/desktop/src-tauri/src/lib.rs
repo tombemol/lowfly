@@ -1,6 +1,7 @@
 //! LowFly shell: windows, tray, hotkey, configuration, secrets, network bridge, and the way to the hands and
 //! the eyes. Contracts are in ../ARCHITECTURE.md and ../src/shared/types.ts.
 mod act;
+mod clipboard;
 mod config;
 mod hotkey;
 mod log;
@@ -241,6 +242,8 @@ pub fn run() {
             observe::desktop_context,
             act::act,
             act::act_cancel,
+            clipboard::clipboard_read,
+            clipboard::clipboard_write,
             windows::hud_resize,
             windows::hud_typing,
             windows::open_settings,

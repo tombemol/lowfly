@@ -280,8 +280,9 @@ pub fn resolve(query: &Query, budget: Duration) -> Resolution {
     // Keep room for the final scoring pass, so the call itself stays inside the budget.
     let margin = (budget / 12).clamp(Duration::from_millis(15), Duration::from_millis(60));
     let deadline = Instant::now() + budget.saturating_sub(margin);
+    let has_label = query.label.as_deref().is_some_and(|s| !s.trim().is_empty());
     let label = query.label.as_deref().map(Label::parse).filter(|l| !l.is_empty());
-    if label.is_none() && query.point.is_none() {
+    if !has_label && query.point.is_none() {
         return Resolution::default();
     }
     let monitor = match query.point {
@@ -359,9 +360,10 @@ pub fn resolve(query: &Query, budget: Duration) -> Resolution {
     if let Some((hit, _)) = pick(&scene, &elems) {
         return Resolution { hit: Some(hit), candidates: Vec::new() };
     }
-    let hit = under_point(&scene, &chain).or(query.point.map(raw_point));
-    let candidates = if label.is_some() { closest_names(&scene, &elems) } else { Vec::new() };
-    Resolution { hit, candidates }
+    if has_label {
+        return Resolution { hit: None, candidates: closest_names(&scene, &elems) };
+    }
+    Resolution { hit: under_point(&scene, &chain).or(query.point.map(raw_point)), candidates: Vec::new() }
 }
 
 fn to_item(elem: &Elem, monitor: &Monitor) -> ScreenItem {
@@ -647,10 +649,9 @@ mod tests {
     }
 
     #[test]
-    fn fallbacks_without_a_match() {
+    fn coordinate_fallbacks_without_a_match() {
         let m = monitor();
-        let label = Label::parse("Inexistente");
-        let scene = Scene { label: Some(&label), point: Some((120, 105)), editable: false, monitor: &m };
+        let scene = Scene { label: None, point: Some((120, 105)), editable: false, monitor: &m };
         let chain = [el("", "text", 110, 100, 20, 10), el("Entrar", "button", 90, 92, 80, 34), el("", "pane", 0, 0, 2560, 1080)];
         let hit = under_point(&scene, &chain).unwrap();
         assert_eq!((hit.source, hit.x, hit.y), (Source::Uia, 130, 109));

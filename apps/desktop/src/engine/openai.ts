@@ -156,7 +156,8 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
         events.userSpeaking(true);
         if (speaking) {
           dropped = speaking.item;
-          const played = Date.now() - speaking.startedAt;
+          const rendered = options.playedMs?.(speaking.item);
+          const played = rendered ?? (Date.now() - speaking.startedAt);
           // Never past the audio the server sent: it refuses that. A fully heard answer needs no cut.
           if (played < speaking.ms)
             push({ type: "conversation.item.truncate", item_id: speaking.item, content_index: 0, audio_end_ms: Math.max(0, Math.floor(played)) });

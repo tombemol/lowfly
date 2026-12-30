@@ -165,6 +165,26 @@ export const TOOLS: ToolSpec[] = [
     ]),
   },
   {
+    name: "show_guide",
+    description: "Mostrar sem clicar: destaque o alvo e uma nota opcional até o usuário dispensar com X ou voz.",
+    parameters: object({ target, x, y, note: { type: "string", description: "Optional short callout in the user's language." } }, ["note"]),
+  },
+  {
+    name: "dismiss_guide",
+    description: "Clear any persistent visual guide from the screen.",
+    parameters: object({}),
+  },
+  {
+    name: "read_clipboard",
+    description: "Read plain text from the Windows clipboard, limited to 4000 characters.",
+    parameters: object({}),
+  },
+  {
+    name: "write_clipboard",
+    description: "Write plain text to the Windows clipboard.",
+    parameters: object({ text: { type: "string" } }, ["text"]),
+  },
+  {
     name: "wait",
     description: "Wait for something slow (loading, download), then get the new screen.",
     parameters: object({ seconds: { type: "number", description: "0.5 to 10." } }, ["seconds"]),
@@ -209,7 +229,7 @@ const oneOf = <T extends string>(value: unknown, options: readonly T[]): T | und
   return options.find((option) => option === text);
 };
 
-/** Returns null for tools the session handles itself (look, end_session) and a string when the call is unusable. */
+/** Returns null for tools the session handles itself (look, recall_memory, save_memory, dismiss_guide, read_clipboard, write_clipboard) and a string when the call is unusable. */
 export function toAction(name: string, args: Record<string, unknown>): Action | string | null {
   switch (name) {
     case "click": {
@@ -301,12 +321,21 @@ export function toAction(name: string, args: Record<string, unknown>): Action | 
       const note = str(args.note);
       return note ? { kind: "highlight", ...at, note } : { kind: "highlight", ...at };
     }
+    case "show_guide": {
+      const at = spot(args.target, args.x, args.y);
+      if (!at.target && at.x === undefined) return "show_guide needs a target or x and y";
+      const note = str(args.note);
+      return note ? { kind: "highlight", ...at, note, persist: true } : { kind: "highlight", ...at, persist: true };
+    }
     case "wait":
       return { kind: "wait", ms: Math.round(clamp(num(args.seconds) ?? 1, 0.2, 10) * 1000) };
     case "look":
     case "end_session":
     case "recall_memory":
     case "save_memory":
+    case "dismiss_guide":
+    case "read_clipboard":
+    case "write_clipboard":
       return null;
     default:
       return `unknown tool ${name}`;
@@ -355,6 +384,10 @@ const PT: Copy = {
   look: "Olhando a tela",
   recall_memory: "Consultando memória",
   save_memory: "Salvando na memória",
+  show_guide: "Mostrando na tela",
+  dismiss_guide: "Limpando destaque",
+  read_clipboard: "Lendo área de transferência",
+  write_clipboard: "Copiando texto",
 };
 const EN: Copy = {
   click: "Clicking {0}",
@@ -397,15 +430,19 @@ const EN: Copy = {
   look: "Looking at the screen",
   recall_memory: "Searching memory",
   save_memory: "Saving to memory",
+  show_guide: "Showing on screen",
+  dismiss_guide: "Clearing highlight",
+  read_clipboard: "Reading clipboard",
+  write_clipboard: "Copying text",
 };
 
 const short = (text: string, max = 34) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 /** What the HUD shows while the hands work. */
-export function describe(action: Action | "look" | "recall_memory" | "save_memory", language: Language): string {
+export function describe(action: Action | "look" | "recall_memory" | "save_memory" | "show_guide" | "dismiss_guide" | "read_clipboard" | "write_clipboard", language: Language): string {
   const copy = language === "en-US" ? EN : PT;
   const say = (key: string, value = "") => (copy[key] ?? key).replace("{0}", value);
-  if (action === "look" || action === "recall_memory" || action === "save_memory") return say(action);
+  if (action === "look" || action === "recall_memory" || action === "save_memory" || action === "show_guide" || action === "dismiss_guide" || action === "read_clipboard" || action === "write_clipboard") return say(action);
   switch (action.kind) {
     case "click":
       if (!action.target) return say("here");

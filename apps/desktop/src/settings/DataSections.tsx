@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { inTauri, shell } from "../shared/bridge.ts";
 import type { VaultHit } from "../shared/types.ts";
-import { openReportsDir, openVault, pickVaultFolder, readReport, refreshReports, refreshVault, update, useStore } from "./store.ts";
+import { openReportsDir, openVault, pickVaultFolder, readReport, refreshReports, refreshVault, searchVault, update, useStore } from "./store.ts";
 import { Status, Toggle } from "./ui.tsx";
 
 const dateTime = (value: number) => new Date(value).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -9,16 +9,14 @@ const reportCost = (value: number | null) => value === null ? "Custo indisponív
 const duration = (ms: number) => ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Math.floor(ms / 60_000)} min`;
 
 export function MemorySection() {
-  const { config, vault, vaultNotes } = useStore();
+  const { config, vault, vaultNotes, vaultSearchStatus, vaultSearchError } = useStore();
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<VaultHit[]>([]);
-  const [searching, setSearching] = useState(false);
   useEffect(() => { void refreshVault(); }, []);
   useEffect(() => {
-    if (!query.trim() || !inTauri) { setHits([]); setSearching(false); return; }
+    if (!query.trim() || !inTauri) { setHits([]); void searchVault(""); return; }
     let active = true;
-    setSearching(true);
-    const timer = window.setTimeout(() => void shell.vaultRecall(query.trim()).then((result) => { if (active) setHits(result); }).catch(() => { if (active) setHits([]); }).finally(() => { if (active) setSearching(false); }), 180);
+    const timer = window.setTimeout(() => void searchVault(query).then((result) => { if (active && result) setHits(result); }), 180);
     return () => { active = false; window.clearTimeout(timer); };
   }, [query]);
   return <>
@@ -34,8 +32,7 @@ export function MemorySection() {
       <div className="block-head"><h2>Buscar na memória</h2></div>
       <label className="sr" htmlFor="vault-search">Buscar notas</label>
       <input id="vault-search" type="text" placeholder="Buscar uma lembrança…" value={query} onChange={(event) => setQuery(event.target.value)} />
-      {searching && <p className="hint search-state">Buscando…</p>}
-      {query.trim() ? <ul className="data-list">{hits.map((hit) => <li key={hit.relativePath}><strong>{hit.title}</strong><span className="hint">{hit.relativePath}</span><p>{hit.snippet}</p></li>)}{!searching && hits.length === 0 && <li className="hint">Nenhuma nota encontrada.</li>}</ul> : <><h3 className="subhead">Notas recentes</h3><ul className="data-list">{vaultNotes?.recentNotes.map((note) => <li key={note.relativePath}><strong>{note.title}</strong><span className="hint">{note.relativePath} · {dateTime(note.updatedAt)}</span></li>)}{!vaultNotes?.recentNotes.length && <li className="hint">As notas recentes aparecerão aqui.</li>}</ul></>}
+      {query.trim() ? <>{vaultSearchStatus === "loading" && <p className="hint search-state">Carregando&#x2026;</p>}{vaultSearchStatus === "empty" && <p className="hint">Nenhuma nota encontrada.</p>}{vaultSearchStatus === "error" && <div className="stack"><Status tone="bad">Erro ao buscar: {vaultSearchError}</Status><div className="action-row"><button type="button" onClick={() => void searchVault(query).then((result) => { if (result) setHits(result); })}>Tentar novamente</button><button type="button" onClick={() => void openVault(false)}>Abrir pasta</button></div></div>}{vaultSearchStatus === "results" && <ul className="data-list">{hits.map((hit) => <li key={hit.relativePath}><strong>{hit.title}</strong><span className="hint">{hit.relativePath}</span><p>{hit.snippet}</p></li>)}</ul>}</> : <><h3 className="subhead">Notas recentes</h3><ul className="data-list">{vaultNotes?.recentNotes.map((note) => <li key={note.relativePath}><strong>{note.title}</strong><span className="hint">{note.relativePath} · {dateTime(note.updatedAt)}</span></li>)}{!vaultNotes?.recentNotes.length && <li className="hint">As notas recentes aparecerão aqui.</li>}</ul></>}
     </section>
   </>;
 }
@@ -56,7 +53,14 @@ export function ReportsSection() {
     </section>
     {report && <section className="block report-detail">
       <div className="block-head"><h2>Relatório da sessão</h2><button type="button" className="primary" onClick={() => void copyMarkdown()}>{copied ? "Copiado!" : "Copiar relatório (Markdown)"}</button></div>
-      {report.diagnostics.length > 0 && <div className="diagnostics"><h3>Pontos de melhoria detectados</h3><ul className="data-list">{report.diagnostics.map((item, index) => <li key={`${item.code}-${index}`}><Status tone={item.severity === "error" ? "bad" : item.severity === "warning" ? "warn" : "idle"}>{item.message}</Status></li>)}</ul></div>}
+      {report.diagnostics.length > 0 && <div className="diagnostics"><h3>Pontos de melhoria detectados</h3><ul className="data-list">
+        {([["Ações sem mudança", ["unchanged_actions", "slow_actions", "action_cancellations"]], ["Falhas de janela/alvo", ["action_failure_rate", "point_fallback_rate"]], ["Desconexões", ["provider_failure", "frequent_disconnects", "connection_delay"]], ["Quedas de voz", ["microphone_failure"]]] as const).map(([title, codes]) => {
+          const items = report.diagnostics.filter((item) => (codes as readonly string[]).includes(item.code));
+          if (!items.length) return null;
+          return <li key={title}><h4>{title}</h4>{items.map((item, index) => <p key={`${item.code}-${index}`}><Status tone={item.severity === "error" ? "bad" : item.severity === "warning" ? "warn" : "idle"}>{item.message}</Status></p>)}<div className="action-row">{title === "Quedas de voz" ? <button type="button" onClick={() => void shell.openSettings("voz")}>Abrir Voz e microfone</button> : <button type="button" onClick={() => void shell.openSettings("modelo")}>Ver Modelo e chave</button>}<button type="button" onClick={() => void openReportsDir()}>Abrir pasta</button></div></li>;
+        })}
+        {report.diagnostics.filter((item) => !["unchanged_actions", "slow_actions", "action_cancellations", "action_failure_rate", "point_fallback_rate", "provider_failure", "frequent_disconnects", "connection_delay", "microphone_failure"].includes(item.code)).map((item, index) => <li key={`${item.code}-${index}`}><Status tone={item.severity === "error" ? "bad" : item.severity === "warning" ? "warn" : "idle"}>{item.message}</Status></li>)}
+      </ul></div>}
       <pre className="markdown-preview">{report.markdown}</pre>
     </section>}
   </>;

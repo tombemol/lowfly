@@ -54,6 +54,7 @@ pub struct Action {
     pub title: Option<String>,
     pub value: Option<f64>,
     pub note: Option<String>,
+    pub persist: bool,
     pub ms: Option<f64>,
     pub approved: bool,
 }
@@ -77,6 +78,8 @@ pub struct Risk {
 pub struct ActResult {
     pub ok: bool,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
     pub hit: Option<HitInfo>,
     pub window: Option<String>,
     pub focused: Option<String>,

@@ -7,6 +7,7 @@ import type {
   AppConfig,
   AppInfo,
   ChatGptAuthStatus,
+  ClipboardResult,
   DesktopContext,
   Frame,
   HttpChunk,
@@ -55,6 +56,8 @@ export const shell = {
   openReportsDir: () => invoke<void>("open_reports_dir"),
   ttsEdgeSpeak: (text: string, voice: string, language: string, rate?: string) =>
     invoke<TtsAudio>("tts_edge_speak", { text, voice, language, rate: rate ?? null }),
+  clipboardRead: (maxChars = 4000) => invoke<ClipboardResult>("clipboard_read", { maxChars }),
+  clipboardWrite: (text: string) => invoke<void>("clipboard_write", { text }),
   observe: (opts: ObserveOptions = {}) => invoke<Frame>("observe", { opts }),
   act: (action: Action) => invoke<ActResult>("act", { action }),
   actCancel: () => invoke<void>("act_cancel"),

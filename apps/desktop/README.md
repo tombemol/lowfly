@@ -1,16 +1,16 @@
-# LowFly 1.0 — Aplicativo Desktop (Windows)
+# LowFly 1.1 — Aplicativo Desktop (Windows)
 
 Aplicativo desktop em **Tauri 2 + Rust + React/TypeScript** para controlar o Windows por voz ou texto, com voz ao vivo (Gemini Live / OpenAI Realtime), **Voz Neural Edge/Gemini via WebAudio** para modelos Cascade (incluindo login oficial com sua **conta ChatGPT**), **memória persistente em Obsidian Vault** e **relatórios diagnósticos pós-sessão**.
 
-[![Baixar Instalador v1.0.0](https://img.shields.io/badge/Baixar%20Instalador-LowFly%20v1.0.0-0078D4?logo=windows)](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.0.0_x64-setup.exe)
-[![Releases](https://img.shields.io/badge/Releases-v1.0.0-181717?logo=github)](https://github.com/tombemol/lowfly/releases/latest)
+[![Baixar Instalador v1.1.0](https://img.shields.io/badge/Baixar%20Instalador-LowFly%20v1.1.0-0078D4?logo=windows)](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.1.0_x64-setup.exe)
+[![Releases](https://img.shields.io/badge/Releases-v1.1.0-181717?logo=github)](https://github.com/tombemol/lowfly/releases/latest)
 [![Licença MIT](https://img.shields.io/badge/licença-MIT-blue)](../../LICENSE)
 
 > Para visão geral do projeto, tabela completa de provedores e tutoriais passo a passo de uso, veja o [README principal](../../README.md).
 
 ## Download rápido (Windows 10/11 x64)
 
-- **Instalador NSIS (recomendado):** [`LowFly_1.0.0_x64-setup.exe`](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.0.0_x64-setup.exe)
+- **Instalador NSIS (recomendado):** [`LowFly_1.1.0_x64-setup.exe`](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.1.0_x64-setup.exe)
 - **Executável portátil:** [`lowfly-desktop.exe`](https://github.com/tombemol/lowfly/releases/latest/download/lowfly-desktop.exe)
 
 ## Destaques técnicos
@@ -23,6 +23,9 @@ Aplicativo desktop em **Tauri 2 + Rust + React/TypeScript** para controlar o Win
 - **Memória persistente (Obsidian Vault):** `src-tauri/src/vault.rs` + ferramentas `recall_memory` / `save_memory` com proteção contra vazamento de segredos e boundary checks.
 - **Relatórios pós-sessão:** `src-tauri/src/reports.rs` grava relatórios sanitizados em `%APPDATA%\LowFly\reports\` e espelha em `Relatorios/` dentro da Vault.
 - **Personalidade em pt-BR:** seletor *Parceiro*, *Bem-humorado* e *Direto* em **Configurações → Voz e microfone**.
+- **Loop agêntico seguro (v1.1):** `src/engine/action-loop.ts` limita a 1 ação mutável por decisão (`parallel_tool_calls: false`), bloqueia repetições idênticas na mesma tela, adiciona `show_guide` (modo persistente *"Mostrar sem clicar"*), `read_clipboard`/`write_clipboard` com owner `HWND_MESSAGE` em Win32 e impede fallback cego quando um rótulo falha.
+- **Voz calibrada & telemetria p50/p95 (v1.1):** buffer de áudio pré-`ready`, cursor real de frames no `AudioContext`, deadlines globais compartilhados (`2 s` STT / `2,5 s` TTS) e tabela p50/p95 por etapa nos relatórios Markdown.
+- **Estados honestos (v1.1):** `oauth.rs` distingue expiração e `reconnect_required`; `catalog.ts`/`check.ts`/`ModelSection.tsx` eliminam troca silenciosa de modelo e adicionam ping explícito do modelo ativo; `DataSections.tsx` separa erro de busca de vazio e agrupa atritos com recuperação.
 
 ## Desenvolver
 
@@ -31,10 +34,10 @@ Requisitos: **Node.js 24+**, **Rust 1.92+** e **Visual Studio C++ Build Tools**.
 ```powershell
 npm install
 npm run check       # verificação TypeScript (tsc --noEmit)
-npm test            # 82 testes unitários + fuzzer de 1.200 sessões
-npm run test:rust   # 39 testes Rust em src-tauri
+npm test            # 90 testes unitários + fuzzer de 1.200 sessões
+npm run test:rust   # testes Rust em src-tauri
 npm run app         # abre o LowFly em modo desenvolvimento
-npm run app:build   # gera lowfly-desktop.exe e LowFly_1.0.0_x64-setup.exe
+npm run app:build   # gera lowfly-desktop.exe e LowFly_1.1.0_x64-setup.exe
 ```
 
 Para testar ao vivo a síntese Edge Neural TTS em Rust:

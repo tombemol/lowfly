@@ -15,7 +15,7 @@ export interface CascadeOptions extends BrainOptions {
 /** The dot after these does not end a sentence: "Sr. João", "1. Abra o menu". */
 const NOT_AN_END = /^\s*\d{1,2}\.$|(?:^|\s)(?:sr|sra|srs|dr|dra|prof|av|ex|p\.?\s?ex|etc|vs|n[ºo]|mr|mrs|ms)\.$/i;
 /** A first sentence longer than this starts being spoken at a comma. */
-const LONG_START = 60;
+const LONG_START = 36;
 
 /** Cuts streamed text into sentences as soon as each one is complete. */
 export function createSentences(emit: (sentence: string) => void): { push(delta: string): void; flush(): void; clear(): void } {
@@ -131,6 +131,9 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
   let spoken = "";
   let spokenUntil = 0;
   let heardFrom = 0;
+  let llmStartedAt = 0;
+  let llmMetricReported = false;
+  let ttsMetricReported = false;
 
   /** The command so far, transcribed during a pause that may not be the end. */
   interface Early {
@@ -146,6 +149,10 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
 
   const sentences = createSentences((sentence) => {
     if (config.voiceReplies === "off") return;
+    if (!ttsMetricReported && llmStartedAt) {
+      ttsMetricReported = true;
+      options.onVoiceMetric?.("voice_tts_first_audio", performance.now() - llmStartedAt);
+    }
     const now = Date.now();
     if (now > spokenUntil) spoken = "";
     spoken += ` ${sentence}`;
@@ -184,11 +191,19 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
   }
 
   function runModel(): void {
+    if (closed) return;
     trimHistory(history);
     const mine = ++generation;
+    llmStartedAt = performance.now();
+    llmMetricReported = false;
+    ttsMetricReported = false;
     let full = "";
     const job = llm.run(history, (delta) => {
-      if (mine !== generation) return;
+      if (mine !== generation || closed) return;
+      if (!llmMetricReported) {
+        llmMetricReported = true;
+        options.onVoiceMetric?.("voice_llm_first_token", performance.now() - llmStartedAt);
+      }
       full += delta;
       const soFar = full;
       show(() => {
@@ -272,7 +287,8 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
   }
 
   /** What to do with the words of a finished utterance. */
-  function heard(text: string, pcm: Int16Array, from: number): void {
+  function heard(text: string, pcm: Int16Array, from: number, deliveredAt: number): void {
+    options.onVoiceMetric?.("voice_stt_final", performance.now() - deliveredAt);
     const echo = from < spokenUntil && isEcho(text, spoken);
     if (text && !echo) {
       misses = 0;
@@ -335,6 +351,7 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
       utterance(pcm) {
         const mine = early;
         const from = heardFrom;
+        const deliveredAt = performance.now();
         if (mine?.turn) {
           // The answer is on its way or ready: let it out.
           const effects = held ?? [];
@@ -343,6 +360,7 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
           misses = 0;
           cut = false;
           vad.accepted();
+          options.onVoiceMetric?.("voice_stt_final", 0);
           events.userText(mine.text, true);
           for (const effect of effects) if (!closed) effect();
           return;
@@ -353,7 +371,7 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
           try {
             if (closed) return;
             const text = await (mine?.job ?? stt.transcribe(pcm));
-            if (!closed) heard(text, pcm, from);
+            if (!closed) heard(text, pcm, from, deliveredAt);
           } catch (error) {
             if (closed) return;
             const known = error instanceof SttError ? error : null;

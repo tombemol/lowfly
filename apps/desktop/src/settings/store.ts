@@ -1,7 +1,7 @@
 // Settings state: config, saved keys and live key checks. Every change is applied at once.
 import { useSyncExternalStore } from "react";
 import { activeModel, CATALOG, type ModelInfo } from "../providers/catalog.ts";
-import { checkProvider, type CheckResult } from "../providers/check.ts";
+import { checkProvider, probeActiveModel, type CheckResult } from "../providers/check.ts";
 import { inTauri, net, on, shell } from "../shared/bridge.ts";
 import { PROVIDERS, type AppConfig, type AppInfo, type ChatGptAuthStatus, type ProviderId, type SecretStatus, type SessionReport, type SessionReportSummary, type VaultStatus, type VaultSummary } from "../shared/types.ts";
 
@@ -20,7 +20,7 @@ export interface Backend {
 
 export type Check =
   | { status: "testing" }
-  | { status: "ok"; message: string; models: ModelInfo[] }
+  | { status: "ok"; message: string; models: ModelInfo[]; activeListed?: boolean }
   | { status: "fail"; message: string };
 
 export interface State {
@@ -38,12 +38,17 @@ export interface State {
   reports: SessionReportSummary[];
   signingInChatGpt: boolean;
   report: SessionReport | null;
+  modelProbes: Partial<Record<ProviderId, { status: "idle" | "testing" | "ok" | "fail"; message: string; modelId: string; ms?: number }>>;
+  vaultSearchStatus: "idle" | "loading" | "results" | "empty" | "error";
+  vaultSearchError: string | null;
 }
 
-const signedOut: ChatGptAuthStatus = { signedIn: false, email: null, name: null, expiresAt: null };
-let state: State = { config: null, secrets: null, info: null, checks: {}, loadError: null, saveError: null, chatgptAuth: signedOut, vault: null, vaultNotes: null, reports: [], signingInChatGpt: false, report: null };
+const signedOut: ChatGptAuthStatus = { signedIn: false, state: "disconnected", message: null, email: null, name: null, expiresAt: null };
+let state: State = { config: null, secrets: null, info: null, checks: {}, loadError: null, saveError: null, chatgptAuth: signedOut, vault: null, vaultNotes: null, reports: [], signingInChatGpt: false, report: null, modelProbes: {}, vaultSearchStatus: "idle", vaultSearchError: null };
 const listeners = new Set<() => void>();
 let backend: Backend;
+const modelProbeRuns: Partial<Record<ProviderId, number>> = {};
+let vaultSearchRun = 0;
 
 function set(patch: Partial<State>) {
   state = { ...state, ...patch };
@@ -75,7 +80,7 @@ export async function load() {
         // Our own queued changes are newer than what this event carries.
         if (pending === 0) set({ config });
       });
-      void on("secrets-changed", () => void refreshSecrets());
+      void on("secrets-changed", () => { for (const id of PROVIDERS) modelProbeRuns[id] = (modelProbeRuns[id] ?? 0) + 1; set({ modelProbes: {} }); void refreshSecrets(); });
       void on("chatgpt-auth-changed", (chatgptAuth) => set({ chatgptAuth }));
       // The network is back: a failed test may pass now.
       window.addEventListener("online", () => {
@@ -121,7 +126,9 @@ let queue: Promise<unknown> = Promise.resolve();
 /** Shows the change at once, saves it in order and goes back to the stored value when saving fails. */
 export function update(patch: Partial<AppConfig>): Promise<boolean> {
   if (!state.config) return Promise.resolve(false);
-  set({ config: { ...state.config, ...patch }, saveError: null });
+  const invalidate = patch.provider !== undefined || patch.models !== undefined || patch.openaiAuth !== undefined;
+  if (invalidate) for (const id of PROVIDERS) modelProbeRuns[id] = (modelProbeRuns[id] ?? 0) + 1;
+  set({ config: { ...state.config, ...patch }, saveError: null, ...(invalidate ? { modelProbes: {} } : {}) });
   pending++;
   const job = queue.then(async () => {
     try {
@@ -145,9 +152,42 @@ export const dismissSaveError = () => set({ saveError: null });
 /** Has a key, or does not need one. */
 export function isReady(id: ProviderId): boolean {
   if (id === "custom" && !state.config?.endpoints.custom) return false;
-  if (id === "openai" && state.config?.openaiAuth === "chatgpt" && state.chatgptAuth.signedIn) return true;
+  if (id === "openai" && state.config?.openaiAuth === "chatgpt") return !!state.chatgptAuth.signedIn && state.chatgptAuth.state !== "expired" && state.chatgptAuth.state !== "reconnect_required";
   if (id === "openai" && state.secrets?.openai?.present) return true;
   return !CATALOG[id].needsKey || !!state.secrets?.[id]?.present;
+}
+
+export async function probeModel(id: ProviderId) {
+  if (!state.config) return;
+  const modelId = activeModel({ ...state.config, provider: id }).id;
+  const run = (modelProbeRuns[id] ?? 0) + 1;
+  modelProbeRuns[id] = run;
+  set({ modelProbes: { ...state.modelProbes, [id]: { status: "testing", message: "Enviando ping curto…", modelId } } });
+  try {
+    const result = await probeActiveModel(net, id, { ...state.config, provider: id });
+    if (modelProbeRuns[id] !== run || activeModel({ ...state.config!, provider: id }).id !== modelId) return;
+    set({ modelProbes: { ...state.modelProbes, [id]: { status: result.ok ? "ok" : "fail", message: result.message, modelId, ms: result.ms } } });
+  } catch (error) {
+    if (modelProbeRuns[id] !== run) return;
+    set({ modelProbes: { ...state.modelProbes, [id]: { status: "fail", message: text(error), modelId } } });
+  }
+}
+
+export async function searchVault(query: string) {
+  const run = ++vaultSearchRun;
+  const value = query.trim();
+  if (!value || !inTauri) { set({ vaultSearchStatus: "idle", vaultSearchError: null }); return []; }
+  set({ vaultSearchStatus: "loading", vaultSearchError: null });
+  try {
+    const hits = await shell.vaultRecall(value);
+    if (run !== vaultSearchRun) return null;
+    set({ vaultSearchStatus: hits.length ? "results" : "empty", vaultSearchError: null });
+    return hits;
+  } catch (error) {
+    if (run !== vaultSearchRun) return null;
+    set({ vaultSearchStatus: "error", vaultSearchError: text(error) });
+    return null;
+  }
 }
 
 export async function signInChatGpt() {
@@ -159,44 +199,44 @@ export async function signInChatGpt() {
       setCheck("openai", undefined);
       await update({ openaiAuth: "chatgpt", provider: "openai" });
     }
-  } catch (error) { set({ saveError: `NÃ£o consegui entrar com ChatGPT. ${text(error)}` }); }
+  } catch (error) { set({ saveError: `Não consegui entrar com ChatGPT. ${text(error)}` }); }
   finally { set({ signingInChatGpt: false }); }
 }
 
 export async function signOutChatGpt() {
-  try { await shell.chatgptSignOut(); set({ chatgptAuth: signedOut }); }
-  catch (error) { set({ saveError: `NÃ£o consegui sair da conta ChatGPT. ${text(error)}` }); }
+  try { await shell.chatgptSignOut(); modelProbeRuns.openai = (modelProbeRuns.openai ?? 0) + 1; set({ chatgptAuth: signedOut, modelProbes: {} }); }
+  catch (error) { set({ saveError: `Não consegui sair da conta ChatGPT. ${text(error)}` }); }
 }
 
 export async function refreshVault() {
   if (!inTauri) return;
   try { const [vault, vaultNotes] = await Promise.all([shell.vaultStatus(), shell.vaultSummary()]); set({ vault, vaultNotes }); }
-  catch (error) { set({ saveError: `NÃ£o consegui atualizar a Vault. ${text(error)}` }); }
+  catch (error) { set({ saveError: `Não consegui atualizar a Vault. ${text(error)}` }); }
 }
 export async function pickVaultFolder() {
   if (!inTauri) return;
   try { const vault = await shell.vaultPickFolder(); if (vault) set({ vault }); }
-  catch (error) { set({ saveError: `NÃ£o consegui escolher a pasta. ${text(error)}` }); }
+  catch (error) { set({ saveError: `Não consegui escolher a pasta. ${text(error)}` }); }
 }
 export async function openVault(openObsidian = false) {
   if (!inTauri) return;
   try { await shell.vaultOpen(openObsidian); }
-  catch (error) { set({ saveError: `NÃ£o consegui abrir a Vault. ${text(error)}` }); }
+  catch (error) { set({ saveError: `Não consegui abrir a Vault. ${text(error)}` }); }
 }
 export async function refreshReports() {
   if (!inTauri) { set({ reports: [] }); return; }
   try { set({ reports: await shell.reportList() }); }
-  catch (error) { set({ saveError: `NÃ£o consegui atualizar os relatÃ³rios. ${text(error)}` }); }
+  catch (error) { set({ saveError: `Não consegui atualizar os relatórios. ${text(error)}` }); }
 }
 export async function readReport(id: string) {
   if (!inTauri) return;
   try { set({ report: await shell.reportRead(id) }); }
-  catch (error) { set({ saveError: `NÃ£o consegui abrir o relatÃ³rio. ${text(error)}` }); }
+  catch (error) { set({ saveError: `Não consegui abrir o relatório. ${text(error)}` }); }
 }
 export async function openReportsDir() {
   if (!inTauri) return;
   try { await shell.openReportsDir(); }
-  catch (error) { set({ saveError: `NÃ£o consegui abrir a pasta de relatÃ³rios. ${text(error)}` }); }
+  catch (error) { set({ saveError: `Não consegui abrir a pasta de relatórios. ${text(error)}` }); }
 }
 
 /**
@@ -226,7 +266,7 @@ export async function test(id: ProviderId, activate = false): Promise<boolean> {
   try {
     const result = await backend.check(id, state.config!);
     check = result.ok
-      ? { status: "ok", message: result.message, models: result.models }
+      ? { status: "ok", message: result.message, models: result.models, activeListed: result.activeListed }
       : { status: "fail", message: result.message.replace(/ em Configurações/g, "") }; // the user is already here
   } catch (error) {
     void shell.log("warn", `check ${id}: ${text(error)}`);
@@ -285,6 +325,8 @@ export async function saveKey(id: ProviderId, key: string, activate = true): Pro
   } catch (error) {
     return `A chave não foi salva. ${text(error)}`;
   }
+  modelProbeRuns[id] = (modelProbeRuns[id] ?? 0) + 1;
+  set({ modelProbes: {} });
   await refreshSecrets();
   void test(id, activate);
   return null;
@@ -297,6 +339,8 @@ export async function removeKey(id: ProviderId): Promise<string | null> {
     return `A chave não foi removida. ${text(error)}`;
   }
   runs[id] = (runs[id] ?? 0) + 1;
+  modelProbeRuns[id] = (modelProbeRuns[id] ?? 0) + 1;
+  set({ modelProbes: {} });
   setCheck(id, undefined);
   await refreshSecrets();
   return null;

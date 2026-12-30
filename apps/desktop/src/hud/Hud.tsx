@@ -457,6 +457,16 @@ export function Hud({ engine }: { engine: Engine }) {
   const config = useConfig();
   const { phase } = snap;
   const running = phase !== "off" && phase !== "error";
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const history = snap.history ?? [];
+  const showHistoryToggle = running || history.length > 0;
+  const actionStatus: Record<string, string> = {
+    pending: "Vou fazer",
+    ok: "Fiz",
+    unchanged: "Sem mudança",
+    failed: "Falhou",
+    cancelled: "Cancelado",
+  };
 
   // ---- window size follows the content
   const stageRef = useRef<HTMLDivElement>(null);
@@ -712,6 +722,61 @@ export function Hud({ engine }: { engine: Engine }) {
             {phase === "acting" ? <span className="runway" aria-hidden="true" /> : null}
           </div>
         )}
+
+        {snap.guideActive ? (
+          <div className="guide-chip" role="status" aria-label="Guia persistente ativo">
+            <span className="guide-chip-label">Mostrando na tela</span>
+            <button type="button" className="guide-dismiss" onClick={() => engine.dismissGuide?.()} aria-label="Dispensar guia" title="Dispensar guia">
+              X
+            </button>
+          </div>
+        ) : null}
+
+        {showHistoryToggle ? (
+          <section className={`history${historyOpen ? " is-open" : ""}`}>
+            <button
+              type="button"
+              className="history-toggle"
+              aria-expanded={historyOpen}
+              aria-controls="session-history"
+              onClick={() => setHistoryOpen((open) => !open)}
+            >
+              <span>Histórico</span>
+              <span className="history-count" aria-label={`${history.length} turnos`}>{history.length}</span>
+              <span className="history-chevron" aria-hidden="true">{historyOpen ? "−" : "+"}</span>
+            </button>
+            {historyOpen ? (
+              <div className="history-panel" id="session-history" aria-label="Histórico desta sessão">
+                {history.length ? (
+                  <ol className="history-list">
+                    {history.map((entry) => (
+                      <li className="history-entry" key={entry.id}>
+                        {entry.userText ? <div className="history-row"><span className="history-label">Ouvi</span><p>{entry.userText}</p></div> : null}
+                        {entry.actions.length ? (
+                          <div className="history-row">
+                            <span className="history-label">Ações</span>
+                            <div className="history-actions">
+                              {entry.actions.map((action, index) => (
+                                <span className={`history-action is-${action.status}`} key={`${entry.id}-${index}`} title={action.detail || undefined}>
+                                  <span>{actionStatus[action.status] ?? action.status}</span>
+                                  <span>{action.label}</span>
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        ) : null}
+                        {entry.modelText ? <div className="history-row"><span className="history-label">Resposta</span><p>{entry.modelText}</p></div> : null}
+                      </li>
+                    ))}
+                  </ol>
+                ) : <p className="history-empty">O histórico desta sessão aparecerá aqui.</p>}
+                <div className="history-footer">
+                  <button type="button" className="history-clear" onClick={() => engine.clearHistory?.()} disabled={!history.length}>Limpar</button>
+                </div>
+              </div>
+            ) : null}
+          </section>
+        ) : null}
 
         {captions.mounted ? (
           <div className={`captions${captions.leaving ? " is-leaving" : ""}`} aria-live="off">

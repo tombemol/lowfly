@@ -96,11 +96,26 @@ export const DEFAULT_CONFIG: AppConfig = {
 
 export type SecretStatus = Record<ProviderId, { present: boolean; hint: string }>;
 
+export type ChatGptAuthState =
+  | "disconnected"
+  | "checking"
+  | "connected"
+  | "expired"
+  | "reconnect_required"
+  | "temporary_failure";
+
 export interface ChatGptAuthStatus {
   signedIn: boolean;
+  state?: ChatGptAuthState;
+  message?: string | null;
   email: string | null;
   name: string | null;
   expiresAt: number | null;
+}
+
+export interface ClipboardResult {
+  text: string;
+  truncated: boolean;
 }
 
 export interface AppInfo {
@@ -179,6 +194,7 @@ export type DiagnosticEventKind =
   | "model_turn_ended"
   | "action_started"
   | "action_succeeded"
+  | "action_unverified"
   | "action_failed"
   | "action_cancelled"
   | "confirmation_requested"
@@ -187,6 +203,10 @@ export type DiagnosticEventKind =
   | "user_takeover"
   | "memory_recalled"
   | "memory_saved"
+  | "voice_stt_final"
+  | "voice_llm_first_token"
+  | "voice_tts_first_audio"
+  | "voice_first_played"
   | "session_ended";
 
 export interface DiagnosticEvent {
@@ -356,17 +376,28 @@ export type Action = (
       value?: number;
     }
   /** Point at something without clicking, with an optional note. */
-  | ({ kind: "highlight"; note?: string } & Spot)
+  | ({ kind: "highlight"; note?: string; persist?: boolean } & Spot)
   | { kind: "wait"; ms: number }
 ) & {
   /** Set after the user (or the countdown) approved a risky action. */
   approved?: boolean;
 };
 
+export interface ActionVerification {
+  dispatch: "sent" | "rejected" | "failed";
+  visibleEffect: "changed" | "unchanged" | "unknown";
+  postcondition: "met" | "not_met" | "unknown";
+  evidence: Array<"uia" | "dom" | "focus" | "frame_diff" | "clipboard">;
+  beforeFrameId?: string;
+  afterFrameId?: string;
+}
+
 export interface ActResult {
   ok: boolean;
   /** Short plain-English outcome for the model. */
   detail: string;
+  /** Optional typed reason code when an action fails or refuses fallback. */
+  reasonCode?: string | null;
   /** What was really hit, normalised coordinates. */
   hit?: { name: string; role: string; source: "uia" | "ocr" | "point"; x: number; y: number } | null;
   /** Foreground window title after the action. */
@@ -386,9 +417,10 @@ export interface ActResult {
 
 export type OverlayEvent =
   /** The pointer is on its way. Logical px inside the overlay window. */
-  | { kind: "target"; x: number; y: number; width: number; height: number; label: string }
+  | { kind: "target"; x: number; y: number; width: number; height: number; label: string; persist?: boolean; id?: string }
   | { kind: "click"; x: number; y: number }
-  | { kind: "note"; x: number; y: number; text: string }
+  | { kind: "note"; x: number; y: number; text: string; persist?: boolean; id?: string }
+  | { kind: "dismiss"; id?: string }
   | { kind: "phase"; phase: Phase }
   | { kind: "clear" };
 
@@ -454,6 +486,20 @@ export interface EngineError {
   fix: "settings" | "retry" | "microphone" | null;
 }
 
+export interface SessionTurnAction {
+  label: string;
+  status: "pending" | "ok" | "unchanged" | "failed" | "cancelled";
+  detail?: string;
+}
+
+export interface SessionTurnEntry {
+  id: string;
+  atMs: number;
+  userText: string;
+  actions: SessionTurnAction[];
+  modelText: string;
+}
+
 export interface EngineSnapshot {
   phase: Phase;
   provider: ProviderId;
@@ -466,6 +512,12 @@ export interface EngineSnapshot {
   modelText: string;
   /** What the hands are doing, in the user's language: "Clicando em Biblioteca". */
   action: string | null;
+  /** Active persistent guide note on overlay ("Mostrar sem clicar"). */
+  guideActive?: boolean;
+  /** Explicit interaction mode hint shown on HUD. */
+  overlayMode?: "act" | "show";
+  /** In-memory session turn log for "Ouvi -> Vou fazer -> Fiz/Falhou" (cleared on new session). */
+  history?: SessionTurnEntry[];
   confirm: ConfirmRequest | null;
   error: EngineError | null;
   usage: { inputTokens: number; outputTokens: number; usd: number | null; startedAt: number | null };
@@ -487,6 +539,8 @@ export interface Engine {
   setTyping(open: boolean): void;
   sendText(text: string): void;
   answerConfirm(id: string, ok: boolean): void;
+  dismissGuide?(): void;
+  clearHistory?(): void;
 }
 
 // ---------------------------------------------------------------- brains (one per wire protocol)
@@ -554,6 +608,10 @@ export interface BrainOptions {
   config: AppConfig;
   /** Optional vocabulary hints (open app names, etc.) to sharpen Cascade STT recognition. */
   sttHints?: string[];
+  /** Returns actually rendered milliseconds for an OpenAI Realtime audio item (from AudioContext cursor). */
+  playedMs?: (itemId: string) => number | null;
+  /** Reports voice pipeline stage durations for p50/p95 telemetry (no transcript or PCM). */
+  onVoiceMetric?: (kind: "voice_stt_final" | "voice_llm_first_token" | "voice_tts_first_audio" | "voice_first_played", durationMs: number, code?: string) => void;
 }
 
 export interface Brain {

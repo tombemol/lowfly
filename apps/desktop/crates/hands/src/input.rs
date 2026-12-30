@@ -5,7 +5,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, POINT};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
@@ -26,7 +26,7 @@ const STEP: Duration = Duration::from_micros(8_333);
 /// Longer texts go through the clipboard.
 const PASTE_ABOVE: usize = 400;
 const CHUNK: usize = 16;
-const CF_TEXT: u32 = 13; // CF_UNICODETEXT
+const CF_UNICODETEXT: u32 = 13;
 /// Unassigned key. Tapping it stops a lone Alt or Win release from opening a menu.
 const NEUTRAL: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
@@ -567,27 +567,58 @@ pub(crate) fn tap_key(vk: VIRTUAL_KEY) -> Result<()> {
 
 // ---------------------------------------------------------------------------------------------- clipboard
 
-struct Clipboard;
+struct Clipboard {
+    owner: Option<HWND>,
+}
 
 impl Clipboard {
     fn open() -> Option<Self> {
+        let owner = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("Static"),
+                w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .ok()
+        };
         for _ in 0..15 {
-            if unsafe { OpenClipboard(None) }.is_ok() {
-                return Some(Self);
+            if unsafe { OpenClipboard(owner) }.is_ok() {
+                return Some(Self { owner });
             }
             sleep(Duration::from_millis(10));
+        }
+        if let Some(hwnd) = owner {
+            let _ = unsafe { DestroyWindow(hwnd) };
         }
         None
     }
 
-    fn text(&self) -> Option<Vec<u16>> {
+    fn text(&self, max_units: usize) -> Option<Vec<u16>> {
         unsafe {
-            let memory = HGLOBAL(GetClipboardData(CF_TEXT).ok()?.0);
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            if handle.0.is_null() {
+                return None;
+            }
+            let memory = HGLOBAL(handle.0);
             let data = GlobalLock(memory) as *const u16;
             if data.is_null() {
                 return None;
             }
-            let units = std::slice::from_raw_parts(data, GlobalSize(memory) / 2);
+            let size = (GlobalSize(memory) / 2).min(max_units);
+            if size == 0 {
+                let _ = GlobalUnlock(memory);
+                return Some(Vec::new());
+            }
+            let units = std::slice::from_raw_parts(data, size);
             let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
             let copy = units[..end].to_vec();
             let _ = GlobalUnlock(memory);
@@ -616,27 +647,61 @@ impl Clipboard {
 
     /// Replaces the content and keeps it out of the Win+V history.
     fn set(&self, units: &[u16]) -> bool {
-        if unsafe { EmptyClipboard() }.is_err() {
+        if self.owner.is_none() || unsafe { EmptyClipboard() }.is_err() {
             return false;
         }
         let private = unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
-        Self::put(CF_TEXT, units) && (private == 0 || Self::put(private, &[]))
+        Self::put(CF_UNICODETEXT, units) && (private == 0 || Self::put(private, &[]))
     }
 }
 
 impl Drop for Clipboard {
     fn drop(&mut self) {
         let _ = unsafe { CloseClipboard() };
+        if let Some(hwnd) = self.owner.take() {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+    }
+}
+
+/// Reads plain Unicode text from the Windows clipboard, truncated to `max_chars`.
+pub fn read_clipboard_text(max_chars: usize) -> Result<(String, bool)> {
+    let clipboard = Clipboard::open().ok_or_else(|| HandsError::Os("Could not open the Windows clipboard.".into()))?;
+    let limit = max_chars.min(16_000);
+    // Read at most one extra code unit past UTF-16 worst case (2 units per char) so we detect truncation without copying unbounded clipboard blobs.
+    let cap_units = limit.saturating_mul(2).saturating_add(1);
+    let Some(units) = clipboard.text(cap_units) else {
+        return Ok((String::new(), false));
+    };
+    let hit_unit_cap = units.len() >= cap_units;
+    let text = String::from_utf16_lossy(&units);
+    let truncated = hit_unit_cap || text.chars().count() > limit;
+    Ok((text.chars().take(limit).collect(), truncated))
+}
+
+/// Writes plain Unicode text to the Windows clipboard (max 64 KiB chars).
+pub fn write_clipboard_text(text: &str) -> Result<()> {
+    let clipboard = Clipboard::open().ok_or_else(|| HandsError::Os("Could not open the Windows clipboard.".into()))?;
+    let text = text.split('\0').next().unwrap_or_default();
+    let units: Vec<u16> = text.chars().take(65_536).collect::<String>().encode_utf16().collect();
+    if clipboard.set(&units) {
+        Ok(())
+    } else {
+        Err(HandsError::Os("Could not write to the Windows clipboard.".into()))
     }
 }
 
 /// Pastes and puts the previous text back. `false` means nothing was pasted and the text should be typed:
 /// the clipboard is busy, or holds something like an image that could not be restored.
 fn paste(text: &str, cancel: &Cancel) -> Result<bool> {
+    const MAX_BACKUP_UNITS: usize = 1_048_576;
     let units: Vec<u16> = text.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().filter(|u| *u != 0).collect();
     let previous = {
         let Some(clipboard) = Clipboard::open() else { return Ok(false) };
-        let previous = clipboard.text();
+        let previous = clipboard.text(MAX_BACKUP_UNITS);
+        if previous.as_ref().is_some_and(|p| p.len() >= MAX_BACKUP_UNITS) {
+            return Ok(false);
+        }
         if previous.is_none() && unsafe { CountClipboardFormats() } > 0 {
             return Ok(false);
         }

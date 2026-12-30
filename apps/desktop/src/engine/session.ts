@@ -19,11 +19,13 @@ import {
   type DiagnosticEvent,
   type SessionEndReason,
   type SessionReportTotals,
+  type SessionTurnEntry,
   type ToolCall,
   type ToolResult,
 } from "../shared/types.ts";
 import type { Mic, Player } from "./audio.ts";
 import { createNeuralTts, type NeuralTts } from "./cascade/tts.ts";
+import { classifyTool, createActionLoop } from "./action-loop.ts";
 import { systemPrompt } from "./prompt.ts";
 import { describe, toAction, TOOLS } from "./tools.ts";
 
@@ -39,8 +41,12 @@ export interface Deps {
   ): Promise<Mic>;
   createPlayer(): Pick<
     Player,
-    "enqueue" | "speak" | "clear" | "level" | "chime" | "playing" | "speakingLocally" | "onIdle"
-  > & { enqueueEncoded?: (bytes: Uint8Array) => Promise<void> };
+    "speak" | "clear" | "level" | "chime" | "playing" | "speakingLocally" | "onIdle"
+  > & {
+    enqueue: (pcm: Int16Array, itemId?: string) => void;
+    playedMs?: (itemId: string) => number | null;
+    enqueueEncoded?: (bytes: Uint8Array) => Promise<void>;
+  };
   createBrain(options: BrainOptions & { provider: ProviderId; sttHints: string[] }): Brain;
 }
 
@@ -52,6 +58,7 @@ const QUESTION_MS = 60000;
 const CONNECT_MS = 15000;
 /** The action label stays this long after a step, so chained steps do not flicker. */
 const LINGER_MS = 1500;
+const PRE_READY_MAX = 25;
 
 const plain = (text: string) =>
   text
@@ -110,6 +117,9 @@ export function createEngineWith(deps: Deps): Engine {
     userText: "",
     modelText: "",
     action: null,
+    history: [],
+    guideActive: false,
+    overlayMode: "act",
     confirm: null,
     error: null,
     usage: { inputTokens: 0, outputTokens: 0, usd: null, startedAt: null },
@@ -123,6 +133,12 @@ export function createEngineWith(deps: Deps): Engine {
   /** Grows with every start and stop; stale async work compares it and gives up. */
   let epoch = 0;
   let ready = false;
+  let preReady: Int16Array[] = [];
+  const loop = createActionLoop();
+  let frameCounter = 0;
+  let currentFrameTag = "f0";
+  let history: SessionTurnEntry[] = [];
+  let currentTurn: SessionTurnEntry | null = null;
   let micLevel = 0;
   let sessionId = "";
   let startedAt = 0;
@@ -248,6 +264,13 @@ export function createEngineWith(deps: Deps): Engine {
     const mine = epoch;
     try {
       const frame = await shell.observe({ ...frameOptions(), ifChanged: !force });
+      if (frame.changed) {
+        loop.resetLastAction();
+        if (mine === epoch && brain && frame.jpeg) {
+          frameCounter += 1;
+          currentFrameTag = `f${frameCounter}`;
+        }
+      }
       if (mine === epoch && brain && frame.jpeg) {
         lastFrameAt = Date.now();
         brain.sendFrame(frame.jpeg);
@@ -267,7 +290,12 @@ export function createEngineWith(deps: Deps): Engine {
     micLevel = snapshot.muted ? 0 : loudness;
     if (deaf) pcm = new Int16Array(pcm.length);
     if (ready) brain.sendAudio(pcm);
+    else if (!deaf) {
+      preReady.push(pcm);
+      if (preReady.length > PRE_READY_MAX) preReady.shift();
+    }
     if (deaf) {
+      preReady = [];
       voice = false;
       return;
     }
@@ -369,20 +397,31 @@ export function createEngineWith(deps: Deps): Engine {
         const batch = queue.splice(0);
         const results: ToolResult[] = [];
         let batchAborted = false;
-        for (const call of batch) {
-          if (withdrawn.has(call.id) || mine !== epoch) continue;
+        const { run: runnable, skipped } = loop.splitBatch(batch);
+        let ranMutation = false;
+        for (const call of runnable) {
+          if (withdrawn.has(call.id) || mine !== epoch) {
+            if (currentTurn && withdrawn.has(call.id)) currentTurn.actions.push({ label: describe(call.name as Parameters<typeof describe>[0], config.language), status: "cancelled" });
+            continue;
+          }
           if (batchAborted) {
             results.push({
               id: call.id,
               name: call.name,
               output: { ok: false, detail: "Skipped because the user cancelled the previous action." },
             });
+            if (currentTurn) currentTurn.actions.push({ label: describe(call.name as Parameters<typeof describe>[0], config.language), status: "cancelled" });
+            continue;
+          }
+          if (ranMutation && classifyTool(call.name) === "mutate") {
+            skipped.push(call);
             continue;
           }
           runningId = call.id;
           saidOver = "";
           stopAsked = false;
           confirmRejected = false;
+          if (classifyTool(call.name) === "mutate") ranMutation = true;
           const result = await perform(call);
           // Set by tests/live/app.ts only.
           (globalThis as { lowflyTrace?: unknown[] }).lowflyTrace?.push({ name: call.name, args: call.args, output: result.output });
@@ -390,20 +429,43 @@ export function createEngineWith(deps: Deps): Engine {
           runningId = null;
           if (confirmRejected) {
             batchAborted = true;
-            batch.push(...queue.splice(0));
+            runnable.push(...queue.splice(0));
           }
         }
         if (mine !== epoch || !brain) return;
-        const live = results.filter((result) => !withdrawn.has(result.id));
+        const drainStaleMutations = () => {
+          if (!ranMutation || !queue.length) return;
+          const extra = queue.splice(0);
+          for (const call of extra) {
+            if (classifyTool(call.name) === "mutate") {
+              const output = { ok: false, reason_code: "observation_stale", detail: "Not executed because a previous action in this turn may have changed the screen. Check the fresh screenshot before deciding the next action." };
+              results.push({ id: call.id, name: call.name, output });
+              if (currentTurn) currentTurn.actions.push({ label: describe(call.name as Parameters<typeof describe>[0], config.language), status: "cancelled" });
+            } else queue.push(call);
+          }
+        };
+        for (const call of skipped) {
+          const output = { ok: false, reason_code: "observation_stale", detail: "Not executed because a previous action in this turn may have changed the screen. Check the fresh screenshot before deciding the next action." };
+          results.push({ id: call.id, name: call.name, output });
+          if (currentTurn) currentTurn.actions.push({ label: describe(call.name as Parameters<typeof describe>[0], config.language), status: "cancelled" });
+        }
+        drainStaleMutations();
         const cut = results.filter((result) => withdrawn.has(result.id));
         if (cut.length) await tellCut(cut, mine);
         if (mine !== epoch || !brain) return;
+        drainStaleMutations();
+        const live = results.filter((result) => !withdrawn.has(result.id));
         const last = live.at(-1);
         if (!last) continue;
         const memoryOnly = live.length > 0 && live.every((result) => result.name === "recall_memory" || result.name === "save_memory");
         if (!last.image && !memoryOnly) {
           try {
             const frame = await shell.observe(frameOptions());
+            if (frame.changed) {
+              loop.resetLastAction();
+              frameCounter += 1;
+              currentFrameTag = `f${frameCounter}`;
+            }
             if (frame.jpeg) last.image = frame.jpeg;
             lastFrameAt = Date.now();
           } catch (error) {
@@ -411,8 +473,11 @@ export function createEngineWith(deps: Deps): Engine {
           }
         }
         if (mine !== epoch || !brain) return;
+        // Drain again after await shell.observe() / tellCut() so mutations arriving mid-observe never bypass the stale gate.
+        drainStaleMutations();
+        const finalLive = results.filter((result) => !withdrawn.has(result.id));
         if (last.image && !brain.attachesImages) brain.sendFrame(last.image);
-        brain.sendToolResults(live.filter((result) => !withdrawn.has(result.id)));
+        brain.sendToolResults(finalLive);
       }
     } finally {
       if (mine === epoch) {
@@ -434,6 +499,11 @@ export function createEngineWith(deps: Deps): Engine {
     const stopped = stopAsked;
     try {
       const frame = await shell.observe(frameOptions());
+      if (frame.changed) {
+        loop.resetLastAction();
+        frameCounter += 1;
+        currentFrameTag = `f${frameCounter}`;
+      }
       if (mine !== epoch || !brain) return;
       if (frame.jpeg) {
         lastFrameAt = Date.now();
@@ -488,6 +558,34 @@ export function createEngineWith(deps: Deps): Engine {
       }
     }
 
+    if (call.name === "dismiss_guide") {
+      engine.dismissGuide?.();
+      return answer({ ok: true, detail: "Guide dismissed." });
+    }
+    if (call.name === "read_clipboard") {
+      try {
+        const maxChars = Math.max(1, Math.min(16000, Number(call.args.max_chars ?? 4000) || 4000));
+        const clipboard = await shell.clipboardRead?.(maxChars);
+        return clipboard
+          ? answer({ ok: true, text: clipboard.text, truncated: clipboard.truncated })
+          : answer({ ok: false, detail: "Clipboard unavailable." });
+      } catch (error) {
+        return answer({ ok: false, detail: String(error) });
+      }
+    }
+    if (call.name === "write_clipboard") {
+      try {
+        if (typeof call.args.text !== "string") {
+          return answer({ ok: false, detail: "write_clipboard needs string text" });
+        }
+        if (!shell.clipboardWrite) return answer({ ok: false, detail: "Clipboard unavailable." });
+        await shell.clipboardWrite(call.args.text);
+        return answer({ ok: true, detail: "Copied to clipboard." });
+      } catch (error) {
+        return answer({ ok: false, detail: String(error) });
+      }
+    }
+
     const action = toAction(call.name, call.args);
     if (typeof action === "string") return answer({ ok: false, detail: action });
     if (action === null) {
@@ -500,10 +598,21 @@ export function createEngineWith(deps: Deps): Engine {
     }
 
     const key = JSON.stringify(action);
-    if (justDone && justDone.key === key && Date.now() - justDone.at < 12000) {
+    const justDoneMatched = Boolean(justDone && justDone.key === key && Date.now() - justDone.at < 12000);
+    if (justDoneMatched && justDone) {
       const { output } = justDone;
       justDone = null;
       return answer({ ...output, detail: `Already done after the user approved it: ${String(output.detail)}` });
+    }
+
+    if (action.kind !== "wait" && !justDoneMatched) {
+      const check = loop.checkBefore(call, desktop?.foreground?.title ?? null, currentFrameTag);
+      if (!check.allowed) {
+        totals.actionFailures += 1;
+        record("action_failed", "loop_blocked");
+        if (currentTurn) currentTurn.actions.push({ label: describe(action, config.language), status: "failed" });
+        return answer({ ok: false, reason_code: check.reasonCode, detail: check.detail });
+      }
     }
 
     set({ action: describe(action, config.language) });
@@ -512,6 +621,12 @@ export function createEngineWith(deps: Deps): Engine {
     const toolCode = TOOLS.find((tool) => tool.name === call.name)?.name;
     totals.actions += 1;
     record("action_started", toolCode);
+    const historyAction: { label: string; status: "pending" | "ok" | "unchanged" | "failed" | "cancelled" } = {
+      label: describe(action, config.language),
+      status: "pending",
+    };
+    if (currentTurn) currentTurn.actions.push(historyAction);
+    const beforeFrameId = currentFrameTag;
     try {
       let result = await shell.act(config.confirm === "never" ? { ...action, approved: true } : action);
       // The session ended while the hands were busy: never ask or act for a session that is gone.
@@ -520,13 +635,16 @@ export function createEngineWith(deps: Deps): Engine {
         totals.confirmations += 1;
         record("confirmation_requested");
         // The call was withdrawn before the question came up: nobody is waiting for it, so nothing risky starts.
-        if (withdrawn.has(call.id))
+        if (withdrawn.has(call.id)) {
+          historyAction.status = "cancelled";
           return answer({ ok: false, detail: "Not done: it needs the user's approval and you were interrupted first. Ask again if they still want it." });
+        }
         const yes = await confirm(call, result.risk, action);
         if (!yes) {
           totals.confirmationRejections += 1;
           record("confirmation_rejected");
           confirmRejected = true;
+          historyAction.status = "cancelled";
           return answer({ ok: false, detail: "The user cancelled this action. Do not retry it. Wait for what they want next." });
         }
         result = await shell.act({ ...action, approved: true });
@@ -545,17 +663,34 @@ export function createEngineWith(deps: Deps): Engine {
       });
       if (!result.ok) totals.actionFailures += 1;
       if (result.ok && !result.changed) totals.unchangedActions += 1;
-      return answer(report(result));
+      if (call.name === "show_guide" && result.ok) set({ guideActive: true, overlayMode: "show" });
+      if (currentTurn) historyAction.status = !result.ok ? "failed" : result.changed ? "ok" : "unchanged";
+      if (result.ok && !result.changed && action.kind !== "highlight" && action.kind !== "wait") record("action_unverified", toolCode);
+      if (action.kind !== "highlight" && action.kind !== "wait" && call.name !== "recall_memory" && call.name !== "save_memory" && call.name !== "show_guide") {
+        try {
+          const frame = await shell.observe(frameOptions());
+          if (frame.changed) {
+            loop.resetLastAction();
+            frameCounter += 1;
+            currentFrameTag = `f${frameCounter}`;
+          }
+        } catch (error) { log("warn", `observe: ${String(error)}`); }
+      }
+      const output = report(result, beforeFrameId, currentFrameTag);
+      return answer(output);
     } catch (error) {
       log("error", `${call.name}: ${String(error)}`);
       totals.actionFailures += 1;
       record("action_failed", toolCode);
+      if (currentTurn) historyAction.status = "failed";
       return answer({ ok: false, detail: String(error) });
     }
   }
 
-  function report(result: ActResult): Record<string, unknown> {
+  function report(result: ActResult, beforeFrameId?: string, afterFrameId: string = currentFrameTag): Record<string, unknown> {
     const output: Record<string, unknown> = { ok: result.ok, detail: result.detail };
+    output.verification = loop.buildVerification(result, beforeFrameId, afterFrameId);
+    if (result.reasonCode) output.reason_code = result.reasonCode;
     if (result.window) output.active_window = result.window;
     if (result.focused) output.focused = result.focused;
     if (result.candidates?.length) output.closest_labels = result.candidates;
@@ -593,6 +728,11 @@ export function createEngineWith(deps: Deps): Engine {
         shell.readScreen(70),
         shell.observe({ ...(zoom ? { region: { x: x!, y: y!, width: width!, height: height! }, maxWidth: 1280, quality: 82 } : frameOptions()), grid: Boolean(call.args.grid) }),
       ]);
+      if (frame.changed) {
+        loop.resetLastAction();
+        frameCounter += 1;
+        currentFrameTag = `f${frameCounter}`;
+      }
       return answer(
         {
           ok: true,
@@ -634,6 +774,7 @@ export function createEngineWith(deps: Deps): Engine {
     mic?.close();
     mic = null;
     ready = false;
+    preReady = [];
     working = false;
     runningId = null;
     userActive = false;
@@ -661,6 +802,12 @@ export function createEngineWith(deps: Deps): Engine {
 
   async function start(): Promise<void> {
     if (brain) return;
+    history = [];
+    currentTurn = null;
+    set({ history: [], guideActive: false, overlayMode: "act" });
+    loop.resetLastAction();
+    frameCounter = 0;
+    currentFrameTag = "f0";
     const mine = ++epoch;
     set({ error: null, userText: "", modelText: "", action: null, confirm: null });
     try {
@@ -693,6 +840,7 @@ export function createEngineWith(deps: Deps): Engine {
       player,
       ttsEdgeSpeak: shell.ttsEdgeSpeak,
       onLog: (message) => log("warn", message),
+      onFirstAudio: (ttfbMs) => record("voice_tts_first_audio", undefined, { durationMs: Math.round(ttfbMs) }),
     });
     steps = 0;
     lastActivity = Date.now();
@@ -719,11 +867,17 @@ export function createEngineWith(deps: Deps): Engine {
       net,
       config,
       sttHints,
+      playedMs: (itemId) => player?.playedMs?.(itemId) ?? null,
+      onVoiceMetric: (kind, durationMs, code) => record(kind, code, { durationMs: Math.round(durationMs) }),
       events: {
         ready() {
           if (mine !== epoch) return;
           const first = !ready;
           ready = true;
+          if (first) {
+            const buffered = preReady.splice(0);
+            if (!snapshot.muted) for (const chunk of buffered) brain?.sendAudio(chunk);
+          }
           record("provider_ready");
           log("info", `session ready provider=${provider} model=${model.id}`);
           if (first) {
@@ -750,7 +904,15 @@ export function createEngineWith(deps: Deps): Engine {
         userText(text, final) {
           if (mine !== epoch) return;
           lastActivity = Date.now();
-          if (final) { record("user_speech_final"); totals.turns += 1; }
+          if (final) {
+            record("user_speech_final"); totals.turns += 1;
+            loop.setGoal(text);
+            loop.resetLastAction();
+            currentTurn = { id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, atMs: Date.now() - startedAt, userText: text, actions: [], modelText: "" };
+            history.push(currentTurn);
+            if (history.length > 20) history.shift();
+            set({ history: [...history] });
+          }
           set({ userText: text, modelText: "" });
           if (runningId && !pending) {
             saidOver = text;
@@ -779,6 +941,7 @@ export function createEngineWith(deps: Deps): Engine {
           awaitingUntil = 0;
           if (final) record("model_turn_ended");
           set({ modelText: text });
+          if (currentTurn) currentTurn.modelText = text;
         },
         audio(pcm) {
           if (mine !== epoch) return;
@@ -997,6 +1160,7 @@ export function createEngineWith(deps: Deps): Engine {
       else void start();
     },
     setMuted(muted) {
+      if (muted) preReady = [];
       set({ muted });
     },
     setTyping(typing) {
@@ -1007,6 +1171,12 @@ export function createEngineWith(deps: Deps): Engine {
       if (!text) return;
       lastActivity = Date.now();
       steps = 0;
+      loop.setGoal(text);
+      loop.resetLastAction();
+      currentTurn = { id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, atMs: Math.max(0, Date.now() - startedAt), userText: text, actions: [], modelText: "" };
+      history.push(currentTurn);
+      if (history.length > 20) history.shift();
+      set({ history: [...history] });
       if (pending) {
         const said = spokenAnswer(text, pending.request.kind);
         if (said !== null) {
@@ -1031,6 +1201,17 @@ export function createEngineWith(deps: Deps): Engine {
       awaitingUntil = Date.now() + 6000;
       refresh();
       void showScreen().then(() => brain?.sendText(text));
+    },
+    dismissGuide() {
+      set({ guideActive: false, overlayMode: "act" });
+      if ("__TAURI_INTERNALS__" in globalThis) {
+        void import("../shared/bridge.ts").then((bridge) => bridge.sendOverlay({ kind: "dismiss" })).catch(() => {});
+      }
+    },
+    clearHistory() {
+      history = [];
+      currentTurn = null;
+      set({ history: [], guideActive: false, overlayMode: "act" });
     },
     answerConfirm(id, ok) {
       if (pending?.request.id === id) {

@@ -32,6 +32,8 @@ function Overlay() {
 
     let glow = true;
     let ringShown = false;
+    let guidePinned = false;
+    let guideId: string | undefined;
     let ringTimer: ReturnType<typeof setTimeout> | undefined;
     let noteTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -42,13 +44,26 @@ function Overlay() {
 
     const hideRing = () => {
       clearTimeout(ringTimer);
+      if (guidePinned) return;
       ringShown = false;
       ring.dataset.on = "false";
       chip.dataset.on = "false";
     };
     const hideNote = () => {
       clearTimeout(noteTimer);
+      if (guidePinned) return;
       note.dataset.on = "false";
+    };
+
+    const dismissGuide = (id?: string) => {
+      if (!guidePinned || (id && guideId && id !== guideId)) return;
+      guidePinned = false;
+      guideId = undefined;
+      ring.dataset.persist = "false";
+      chip.dataset.persist = "false";
+      note.dataset.persist = "false";
+      hideRing();
+      hideNote();
     };
 
     const showTarget = (event: Extract<OverlayEvent, { kind: "target" }>) => {
@@ -68,6 +83,12 @@ function Overlay() {
       place(7, x + w - STROKE, y + CORNER, 1, h - CORNER * 2);
 
       chipText.textContent = event.label;
+      if (event.persist) {
+        guidePinned = true;
+        guideId = event.id;
+      }
+      ring.dataset.persist = event.persist || guidePinned ? "true" : "false";
+      chip.dataset.persist = event.persist || guidePinned ? "true" : "false";
       chip.dataset.jump = ring.dataset.jump;
       const above = y - 30 >= 6;
       const chipX = Math.max(6, Math.min(x, window.innerWidth - chip.offsetWidth - 6));
@@ -78,7 +99,7 @@ function Overlay() {
       ring.dataset.on = "true";
       ringShown = true;
       clearTimeout(ringTimer);
-      ringTimer = setTimeout(hideRing, RING_IDLE_MS);
+      if (!event.persist && !guidePinned) ringTimer = setTimeout(hideRing, RING_IDLE_MS);
     };
 
     const showClick = (x: number, y: number, still = false) => {
@@ -97,12 +118,20 @@ function Overlay() {
       ripples.append(ripple);
       while (ripples.childElementCount > 4) ripples.firstElementChild?.remove();
       // The ring did its job: let it go shortly after the click.
-      clearTimeout(ringTimer);
-      ringTimer = setTimeout(hideRing, 650);
+      if (!guidePinned) {
+        clearTimeout(ringTimer);
+        ringTimer = setTimeout(hideRing, 650);
+      }
     };
 
-    const showNote = (x: number, y: number, text: string) => {
+    const showNote = (x: number, y: number, text: string, persist = false, id?: string) => {
+      if (guidePinned && !persist) return;
       noteText.textContent = text;
+      if (persist) {
+        guidePinned = true;
+        guideId = id;
+      }
+      note.dataset.persist = persist ? "true" : "false";
       const width = note.offsetWidth;
       const height = note.offsetHeight;
       const below = y + 18 + height < window.innerHeight - 8;
@@ -114,19 +143,24 @@ function Overlay() {
       noteDot.style.transform = `translate3d(${Math.round(x - 4)}px, ${Math.round(y - 4)}px, 0)`;
       note.dataset.on = "true";
       clearTimeout(noteTimer);
-      noteTimer = setTimeout(hideNote, 10000);
+      if (!persist && !guidePinned) noteTimer = setTimeout(hideNote, 10000);
     };
 
     const clearAll = () => {
+      guidePinned = false;
+      guideId = undefined;
       hideRing();
       hideNote();
+      ring.dataset.persist = "false";
+      chip.dataset.persist = "false";
+      note.dataset.persist = "false";
       ripples.replaceChildren();
     };
 
     const setPhase = (phase: Phase) => {
       root.dataset.phase = glow ? phase : "off";
       root.dataset.realPhase = phase;
-      if (phase === "off" || phase === "error") clearAll();
+      if (phase === "off") clearAll();
     };
 
     const handle = (event: OverlayEvent) => {
@@ -136,7 +170,9 @@ function Overlay() {
         case "click":
           return showClick(event.x, event.y);
         case "note":
-          return showNote(event.x, event.y, event.text);
+          return showNote(event.x, event.y, event.text, event.persist, event.id);
+        case "dismiss":
+          return dismissGuide(event.id);
         case "phase":
           return setPhase(event.phase);
         case "clear":

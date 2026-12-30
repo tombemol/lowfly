@@ -32,6 +32,10 @@ export interface ProviderInfo {
   defaultVoice: string | null;
 }
 
+export function isModelCompatibleWithAuth(provider: ProviderId, modelId: string, openaiAuth: AppConfig["openaiAuth"]): boolean {
+  return !(provider === "openai" && openaiAuth === "chatgpt" && /realtime/i.test(modelId));
+}
+
 export const CATALOG: Record<ProviderId, ProviderInfo> = {
   gemini: {
     id: "gemini",
@@ -193,10 +197,7 @@ export const CATALOG: Record<ProviderId, ProviderInfo> = {
 /** The model in use. Unknown ids (typed by hand or listed by the API) are kept. */
 export function activeModel(config: AppConfig): ModelInfo {
   const provider = CATALOG[config.provider];
-  const id = config.models[config.provider] ?? provider.defaultModel;
-  if (config.provider === "openai" && config.openaiAuth === "chatgpt" && (!id || /realtime/i.test(id))) {
-    return provider.models.find((m) => m.id === "gpt-6.1-terra")!;
-  }
+  const id = config.models[config.provider] || (config.provider === "openai" && config.openaiAuth === "chatgpt" ? "gpt-6.1-terra" : provider.defaultModel);
   return (
     provider.models.find((m) => m.id === id) ?? {
       id,

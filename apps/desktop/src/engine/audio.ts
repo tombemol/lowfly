@@ -104,6 +104,8 @@ export class Player {
   private readonly analyser = this.context.createAnalyser();
   private readonly scope = new Float32Array(512);
   private readonly sources = new Set<AudioBufferSourceNode>();
+  private currentItemId: string | null = null;
+  private itemSpans = new Map<string, { start: number; duration: number; playedBefore: number }>();
   private next = 0;
   private playGen = 0;
   private decoding = 0;
@@ -121,12 +123,18 @@ export class Player {
     return this.sources.size > 0 || this.utterances.size > 0 || this.decoding > 0;
   }
 
-  /** Windows voices are playing. They bypass the echo canceller, so the microphone must wait. */
   get speakingLocally(): boolean {
-    return this.utterances.size > 0;
+    return false;
   }
 
-  enqueue(pcm: Int16Array): void {
+  playedMs(itemId: string): number | null {
+    const span = this.itemSpans.get(itemId);
+    if (!span) return null;
+    const elapsed = Math.max(0, this.context.currentTime - span.start) * 1000;
+    return Math.max(0, Math.min(span.duration * 1000, span.playedBefore + elapsed));
+  }
+
+  enqueue(pcm: Int16Array, itemId?: string): void {
     if (!pcm.length) return;
     void this.context.resume();
     const buffer = this.context.createBuffer(1, pcm.length, 24000);
@@ -138,6 +146,13 @@ export class Player {
     const start = Math.max(this.context.currentTime + (this.sources.size ? 0 : 0.05), this.next);
     source.start(start);
     this.next = start + buffer.duration;
+    if (itemId) {
+      const old = itemId === this.currentItemId ? this.itemSpans.get(itemId) : undefined;
+      this.itemSpans.set(itemId, old
+        ? { ...old, duration: old.duration + buffer.duration }
+        : { start, duration: buffer.duration, playedBefore: 0 });
+      this.currentItemId = itemId;
+    }
     this.sources.add(source);
     source.onended = () => {
       this.sources.delete(source);
@@ -174,10 +189,10 @@ export class Player {
     };
   }
 
-  speak(text: string, language: string, localOnly = false): void {
+  speak(text: string, language: string, localOnly = false, onError?: (reason: string) => void): boolean {
     const all = speechSynthesis.getVoices().filter((voice) => voice.lang.replace("_", "-").startsWith(language.slice(0, 2)));
     const voices = localOnly ? all.filter((voice) => voice.localService === true) : all;
-    if (localOnly && voices.length === 0) return;
+    if (localOnly && voices.length === 0) return false;
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = language;
     utterance.voice = localOnly
@@ -194,12 +209,23 @@ export class Player {
     };
     // The microphone is deaf while a voice plays, so a lost end event must not last.
     const guard = setTimeout(finish, 6000 + 130 * [...this.utterances].reduce((sum, u) => sum + u.text.length, 0));
-    utterance.onend = utterance.onerror = finish;
+    utterance.onend = finish;
+    utterance.onerror = (event) => {
+      onError?.(event.error || "speech synthesis failed");
+      finish();
+    };
     speechSynthesis.speak(utterance);
+    return true;
   }
 
   clear(): void {
     this.playGen += 1;
+    // Snapshot the AudioContext cursor before stop() changes the rendered span.
+    for (const [id, span] of this.itemSpans) {
+      const played = this.playedMs(id);
+      if (played !== null) this.itemSpans.set(id, { start: Number.POSITIVE_INFINITY, duration: span.duration, playedBefore: played });
+    }
+    this.currentItemId = null;
     const sources = [...this.sources];
     this.sources.clear();
     this.next = 0;

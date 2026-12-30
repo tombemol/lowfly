@@ -31,6 +31,7 @@ body[data-test-bg="dark"] {
   position: fixed;
   inset: 0;
   --glow: 0;
+  pointer-events: none;
 }
 
 /* ------------------------------------------------------------ edge glow
@@ -118,6 +119,10 @@ body[data-test-bg="dark"] {
 .ring[data-on="true"] {
   opacity: 1;
 }
+.ring[data-persist="true"] .corner {
+  border-color: #e8ad58;
+  filter: drop-shadow(0 0 3px rgba(232, 173, 88, 0.45));
+}
 .ring i {
   position: absolute;
   left: 0;
@@ -190,6 +195,16 @@ body[data-test-bg="dark"] {
 .chip[data-on="true"] {
   opacity: 1;
 }
+.chip[data-persist="true"] {
+  box-shadow: 0 0 0 1px rgba(232, 173, 88, 0.72), inset 0 0 0 1px rgba(232, 173, 88, 0.22);
+}
+.chip[data-persist="true"]::after {
+  content: "Dica na tela";
+  flex: none;
+  padding-left: 6px;
+  color: #f0c47e;
+  font-size: var(--lf-size-xs);
+}
 .chip-mark {
   flex: none;
   width: 6px;
@@ -251,6 +266,17 @@ body[data-test-bg="dark"] {
   opacity: 1;
   filter: blur(0);
   animation: note-in 260ms cubic-bezier(.2,.8,.2,1) both;
+}
+.note[data-persist="true"] {
+  box-shadow: 0 0 0 1px rgba(232, 173, 88, 0.72), inset 0 0 0 1px rgba(232, 173, 88, 0.2), var(--lf-shadow-2);
+}
+.note[data-persist="true"]::after {
+  content: "Dica na tela";
+  display: block;
+  margin-top: 5px;
+  color: #f0c47e;
+  font-size: var(--lf-size-xs);
+  font-weight: 600;
 }
 @keyframes note-in {
   from { opacity: 0; translate: 0 6px; scale: .96; }

@@ -40,9 +40,62 @@ pub struct ChatGptOAuth {
 #[serde(rename_all = "camelCase")]
 pub struct ChatGptAuthStatus {
     signed_in: bool,
+    state: ChatGptAuthState,
+    message: Option<String>,
     email: Option<String>,
     name: Option<String>,
     expires_at: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatGptAuthState {
+    Disconnected,
+    Checking,
+    Connected,
+    Expired,
+    ReconnectRequired,
+    TemporaryFailure,
+}
+
+fn status_for(record: Option<&OAuthRecord>, now_ms: u64) -> ChatGptAuthStatus {
+    let Some(r) = record else {
+        return ChatGptAuthStatus {
+            signed_in: false,
+            state: ChatGptAuthState::Disconnected,
+            message: None,
+            email: None,
+            name: None,
+            expires_at: None,
+        };
+    };
+
+    let (signed_in, state, message) = if r.expires_at.is_some_and(|t| t <= now_ms + 60_000) {
+        if r.refresh_token.is_none() {
+            (
+                false,
+                ChatGptAuthState::ReconnectRequired,
+                Some("Sua sessão ChatGPT expirou. Clique em Reconectar ChatGPT.".into()),
+            )
+        } else {
+            (
+                false,
+                ChatGptAuthState::Expired,
+                Some("Sua sessão ChatGPT expirou e será renovada ao conectar.".into()),
+            )
+        }
+    } else {
+        (true, ChatGptAuthState::Connected, None)
+    };
+
+    ChatGptAuthStatus {
+        signed_in,
+        state,
+        message,
+        email: r.email.clone(),
+        name: r.name.clone(),
+        expires_at: r.expires_at,
+    }
 }
 
 fn path() -> PathBuf { paths::data_dir().join("oauth_chatgpt.json") }
@@ -132,12 +185,16 @@ impl ChatGptOAuth {
     }
     pub async fn status(&self) -> ChatGptAuthStatus {
         let guard=self.inner.lock().await;
-        match guard.as_ref() { Some(r)=>ChatGptAuthStatus { signed_in:true,email:r.email.clone(),name:r.name.clone(),expires_at:r.expires_at },None=>ChatGptAuthStatus { signed_in:false,email:None,name:None,expires_at:None } }
+        status_for(guard.as_ref(), now_ms())
     }
     pub async fn valid_access_token(&self) -> Result<String, String> {
         let mut guard=self.inner.lock().await; let Some(record)=guard.as_mut() else { return Err(LOGIN_ERROR.into()) };
+        if record.expires_at.is_some_and(|t| t <= now_ms()+60_000) && record.refresh_token.is_none() {
+            *guard=None; let _=fs::remove_file(path());
+            return Err("Sua sessão ChatGPT expirou. Clique em Reconectar ChatGPT em Configurações > Modelo e chave.".into());
+        }
         if record.expires_at.is_none_or(|t| t > now_ms()+60_000) { return Ok(record.access_token.clone()); }
-        let Some(refresh)=record.refresh_token.clone() else { return Ok(record.access_token.clone()) };
+        let Some(refresh)=record.refresh_token.clone() else { unreachable!("expired token without refresh token handled above") };
         let body=form_body([("grant_type","refresh_token"),("client_id",record.client_id.as_str()),("refresh_token",refresh.as_str()),("resource","https://api.openai.com/v1")]);
         let response=reqwest::Client::new().post(TOKEN).header(reqwest::header::CONTENT_TYPE,"application/x-www-form-urlencoded").body(body).send().await.map_err(|e| format!("Falha ao renovar a sessão ChatGPT: {e}"))?;
         let status=response.status();
@@ -208,11 +265,49 @@ pub async fn chatgpt_sign_in(app: AppHandle) -> Result<ChatGptAuthStatus,String>
 }
 
 #[tauri::command]
-pub async fn chatgpt_sign_out(app: AppHandle)->Result<(),String> { let shell=app.state::<Shell>(); let rec=shell.oauth.inner.lock().await.take(); if let Some(r)=rec { let body=form_body([("client_id",r.client_id.as_str()),("token",r.refresh_token.as_deref().unwrap_or(&r.access_token))]); let _=reqwest::Client::new().post(REVOKE).header(reqwest::header::CONTENT_TYPE,"application/x-www-form-urlencoded").body(body).send().await; } let _=fs::remove_file(path()); let patch=serde_json::json!({"openaiAuth":"key"}).as_object().cloned().unwrap_or_default(); config::update(&app,&patch)?; let _=app.emit("chatgpt-auth-changed",ChatGptAuthStatus{signed_in:false,email:None,name:None,expires_at:None}); Ok(()) }
+pub async fn chatgpt_sign_out(app: AppHandle)->Result<(),String> { let shell=app.state::<Shell>(); let rec=shell.oauth.inner.lock().await.take(); if let Some(r)=rec { let body=form_body([("client_id",r.client_id.as_str()),("token",r.refresh_token.as_deref().unwrap_or(&r.access_token))]); let _=reqwest::Client::new().post(REVOKE).header(reqwest::header::CONTENT_TYPE,"application/x-www-form-urlencoded").body(body).send().await; } let _=fs::remove_file(path()); let patch=serde_json::json!({"openaiAuth":"key"}).as_object().cloned().unwrap_or_default(); config::update(&app,&patch)?; let _=app.emit("chatgpt-auth-changed",ChatGptAuthStatus{signed_in:false,state:ChatGptAuthState::Disconnected,message:None,email:None,name:None,expires_at:None}); Ok(()) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn record(expires_at: Option<u64>, refresh_token: Option<&str>) -> OAuthRecord {
+        OAuthRecord {
+            client_id: "client".into(),
+            host_id: "host".into(),
+            access_token: "access".into(),
+            refresh_token: refresh_token.map(str::to_owned),
+            expires_at,
+            email: Some("ada@example.com".into()),
+            name: Some("Ada".into()),
+        }
+    }
+    #[test]
+    fn status_without_record_is_disconnected() {
+        let status = status_for(None, 1_000_000);
+        assert_eq!(status.state, ChatGptAuthState::Disconnected);
+        assert!(!status.signed_in);
+    }
+    #[test]
+    fn status_with_future_expiry_is_connected() {
+        let record = record(Some(2_000_000), Some("refresh"));
+        let status = status_for(Some(&record), 1_000_000);
+        assert_eq!(status.state, ChatGptAuthState::Connected);
+        assert!(status.signed_in);
+    }
+    #[test]
+    fn status_expired_without_refresh_requires_reconnect() {
+        let record = record(Some(1_000_000), None);
+        let status = status_for(Some(&record), 1_000_000);
+        assert_eq!(status.state, ChatGptAuthState::ReconnectRequired);
+        assert!(!status.signed_in);
+    }
+    #[test]
+    fn status_expired_with_refresh_is_expired() {
+        let record = record(Some(1_000_000), Some("refresh"));
+        let status = status_for(Some(&record), 1_000_000);
+        assert_eq!(status.state, ChatGptAuthState::Expired);
+        assert!(!status.signed_in);
+    }
     #[test] fn new_host_id_is_rfc4122_uuid_v4(){ let id=new_host_id().unwrap(); assert!(is_valid_host_id(&id)); assert_eq!(id.len(),45); let uuid=&id[9..]; assert_eq!(uuid.as_bytes()[14],b'4'); assert!(matches!(uuid.as_bytes()[19],b'8'|b'9'|b'a'|b'b')); }
     #[test] fn pkce_s256_matches_known_sha256(){ assert_eq!(URL_SAFE_NO_PAD.encode(sha256(b"abc")),"ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0"); }
     #[test] fn authorize_url_has_required_params(){ let mut u=Url::parse(AUTHORIZE).unwrap(); u.query_pairs_mut().append_pair("response_type","code").append_pair("code_challenge_method","S256"); assert_eq!(u.query_pairs().find(|(k,_)|k=="response_type").unwrap().1,"code"); assert_eq!(u.query_pairs().find(|(k,_)|k=="code_challenge_method").unwrap().1,"S256"); }

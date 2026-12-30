@@ -5,6 +5,7 @@ import { CATALOG } from "../../providers/catalog.ts";
 import { errorText, explainHttp, explainThrown } from "../../providers/errors.ts";
 
 export type SttEngine = "groq" | "openai" | "gemini" | "local";
+export const AUTO_DEADLINE_MS = 2000;
 const ORDER: SttEngine[] = ["groq", "openai", "gemini", "local"];
 
 export class SttError extends Error {
@@ -177,7 +178,7 @@ export function createStt(options: SttOptions): Stt {
   /** A command takes about a second to transcribe. Waiting 30 s would look like a deaf app. */
   const timeoutFor = (wav: Uint8Array) => 8000 + Math.round(wav.length / 64);
 
-  async function run(engine: SttEngine, wav: Uint8Array): Promise<string> {
+  async function run(engine: SttEngine, wav: Uint8Array, timeoutMs?: number, deadline?: number): Promise<string> {
     const provider: ProviderId = engine === "local" ? "custom" : engine;
     const where = engine === "local" ? config.sttEndpoint : base(provider);
     if (engine === "local" && !/^https?:\/\//i.test(config.sttEndpoint.trim())) {
@@ -187,6 +188,8 @@ export function createStt(options: SttOptions): Stt {
     try {
       if (engine === "gemini") {
         for (;;) {
+          const remaining = deadline === undefined ? timeoutMs ?? timeoutFor(wav) : deadline - performance.now();
+          if (remaining <= 100) throw new SttError("A transcriÃ§Ã£o excedeu o prazo.", "retry", true);
           const model = GEMINI_STT_MODELS[geminiModel]!;
           res = await net.request({
             url: `${where}/v1beta/models/${model}:generateContent`,
@@ -207,7 +210,7 @@ export function createStt(options: SttOptions): Stt {
                 ? { temperature: 0, audioTranscriptionConfig: { languageCodes: [options.language] } }
                 : { temperature: 0 },
             }),
-            timeoutMs: timeoutFor(wav),
+            timeoutMs: Math.max(1, Math.floor(Math.min(timeoutMs ?? timeoutFor(wav), remaining))),
           });
           // The dedicated transcription model may not be enabled for every key: go down the list.
           if ((res.status === 400 || res.status === 403 || res.status === 404) && geminiModel < GEMINI_STT_MODELS.length - 1 && !/api key|api_key/i.test(res.body)) {
@@ -217,7 +220,8 @@ export function createStt(options: SttOptions): Stt {
           break;
         }
       } else {
-        res = await net.request(whisperRequest(engine, wav));
+        const request = whisperRequest(engine, wav);
+        res = await net.request(timeoutMs === undefined ? request : { ...request, timeoutMs: Math.max(1, Math.floor(timeoutMs)) });
       }
     } catch (error) {
       if (engine === "local") {
@@ -227,6 +231,7 @@ export function createStt(options: SttOptions): Stt {
       const e = explainThrown(provider, error, where);
       throw new SttError(`Transcrição: ${e.message}`, e.fix, e.retryable);
     }
+    if (deadline !== undefined && performance.now() >= deadline) throw new SttError("A transcriÃ§Ã£o excedeu o prazo.", "retry", true);
     if (res.status >= 400) {
       if (engine === "local") {
         throw new SttError(`O Whisper local em ${config.sttEndpoint} respondeu erro ${res.status}. O endereço costuma terminar em /v1.`, "settings");
@@ -261,11 +266,14 @@ export function createStt(options: SttOptions): Stt {
     async transcribe(pcm: Int16Array): Promise<string> {
       const wav = wavBytes(normalizePcm(pcm), 16000);
       const started = Date.now();
+      const deadline = performance.now() + AUTO_DEADLINE_MS;
       /** A blip on the network must not cost the user a repeated command. */
       const again = async (engine: SttEngine, error: unknown): Promise<string> => {
         if (!(error instanceof SttError) || !error.retryable || Date.now() - started > 5000) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 250));
-        return run(engine, wav);
+        await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(0, deadline - performance.now()))));
+        const remaining = deadline - performance.now();
+        if (remaining <= 100) throw error;
+        return run(engine, wav, Math.max(1, Math.floor(Math.min(timeoutFor(wav), remaining))), deadline);
       };
       if (config.stt !== "auto") {
         const chosen = config.stt;
@@ -278,8 +286,10 @@ export function createStt(options: SttOptions): Stt {
       const order = working && !oauthOpenAi ? [working, ...autoOrder().filter((e) => e !== working)] : autoOrder();
       let firstReal: SttError | null = null;
       for (const engine of order) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 100) break;
         try {
-          const text = await run(engine, wav);
+          const text = await run(engine, wav, Math.max(1, Math.floor(Math.min(timeoutFor(wav), remaining))), deadline);
           // A refused key stays refused: remember the one that works. A hiccup does not change the order.
           if (!firstReal?.retryable) working = engine;
           return cleanTranscript(text);
@@ -290,7 +300,7 @@ export function createStt(options: SttOptions): Stt {
           else firstReal ??= e;
         }
       }
-      if (firstReal && order[0]) return cleanTranscript(await again(order[0], firstReal));
+      if (firstReal && order[0] && deadline - performance.now() > 100) return cleanTranscript(await again(order[0], firstReal));
       unavailable.clear();
       throw new SttError(
         `Para falar com este modelo falta um serviço de transcrição. Em Configurações, cole uma chave da Groq (grátis), da OpenAI ou do Gemini, ou ligue um Whisper local em ${config.sttEndpoint}. Digitar funciona sem isso.`,

@@ -1,6 +1,6 @@
 import type { AppConfig, HttpRequest, Net, ProviderId } from "../shared/types.ts";
 import type { ModelInfo } from "./catalog.ts";
-import { CATALOG } from "./catalog.ts";
+import { activeModel, CATALOG } from "./catalog.ts";
 import { explainHttp, explainThrown } from "./errors.ts";
 
 export interface CheckResult {
@@ -9,6 +9,7 @@ export interface CheckResult {
   message: string;
   /** Models this key can use, catalog entries first. Empty when the check failed. */
   models: ModelInfo[];
+  activeListed?: boolean;
 }
 
 /** Things a voice-and-screen assistant cannot use as its brain. */
@@ -124,8 +125,48 @@ export async function checkProvider(net: Net, provider: ProviderId, config: AppC
     const message = chatgpt ? "Conectado com sua conta ChatGPT." : info.needsKey
       ? `Chave funcionando. ${count} ${count === 1 ? "modelo disponível" : "modelos disponíveis"}.`
       : `Conectado. ${count} ${count === 1 ? "modelo disponível" : "modelos disponíveis"}.`;
-    return { ok: true, message, models: [...fromCatalog, ...others] };
+    return { ok: true, message, models: [...fromCatalog, ...others], activeListed: listed.some((m) => m.id === activeModel(config).id) };
   } catch (error) {
     return fail(explainThrown(provider, error, base).message);
+  }
+}
+
+/** Sends one short text prompt to the selected model. This does not access a microphone or screen. */
+export async function probeActiveModel(net: Net, provider: ProviderId, config: AppConfig): Promise<{ ok: boolean; message: string; ms: number }> {
+  const started = Date.now();
+  const model = activeModel(config);
+  const done = (ok: boolean, message: string) => ({ ok, message, ms: Date.now() - started });
+  if (!model.id) return done(false, "Escolha um modelo antes de testar.");
+  if (provider === "openai" && config.openaiAuth === "chatgpt" && /realtime/i.test(model.id)) {
+    return done(false, "Este modelo exige chave de API paga; escolha um modelo compatível com o login ChatGPT.");
+  }
+  if ((provider === "openai" || provider === "xai" || provider === "openrouter" || provider === "groq" || provider === "ollama" || provider === "custom") && /realtime/i.test(model.id)) {
+    return done(true, "Modelo de voz ao vivo listado; será validado ao abrir a sessão.");
+  }
+  if (provider === "gemini" && /live|realtime/i.test(model.id)) return done(true, "Modelo Live listado; pronto para testar por voz.");
+  const base = baseUrl(provider, config);
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  let request: HttpRequest;
+  if (provider === "openai" && config.openaiAuth === "chatgpt") {
+    headers.authorization = "Bearer {{oauth:chatgpt}}";
+    request = { url: `${base}/responses`, method: "POST", headers, timeoutMs: 15000, body: JSON.stringify({ model: model.id, input: "Responda apenas OK.", stream: true, store: false, max_output_tokens: 16 }) };
+  } else if (provider === "anthropic") {
+    headers["x-api-key"] = "{{key:anthropic}}";
+    headers["anthropic-version"] = "2023-06-01";
+    request = { url: `${base}/v1/messages`, method: "POST", headers, timeoutMs: 15000, body: JSON.stringify({ model: model.id, max_tokens: 8, messages: [{ role: "user", content: "Responda apenas OK." }] }) };
+  } else if (provider === "gemini") {
+    headers["x-goog-api-key"] = "{{key:gemini}}";
+    request = { url: `${base}/v1beta/models/${encodeURIComponent(model.id)}:generateContent`, method: "POST", headers, timeoutMs: 15000, body: JSON.stringify({ contents: [{ parts: [{ text: "Responda apenas OK." }] }], generationConfig: { maxOutputTokens: 8 } }) };
+  } else {
+    if (provider === "openai") headers.authorization = "Bearer {{key:openai}}";
+    else if (CATALOG[provider].needsKey || provider === "custom") headers.authorization = `Bearer {{key:${provider}}}`;
+    request = { url: `${base}/chat/completions`, method: "POST", headers, timeoutMs: 15000, body: JSON.stringify({ model: model.id, max_tokens: 8, messages: [{ role: "user", content: "Responda apenas OK." }] }) };
+  }
+  try {
+    const response = await net.request(request);
+    if (response.status >= 400) return done(false, explainHttp(provider, response.status, response.body).message);
+    return done(true, "Modelo respondeu ao ping curto.");
+  } catch (error) {
+    return done(false, explainThrown(provider, error, base).message);
   }
 }

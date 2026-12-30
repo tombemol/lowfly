@@ -572,7 +572,7 @@ export function createLlm(options: LlmOptions): Llm {
   const extras: Json = {};
   if (wire === "openai") {
     extras.stream_options = { include_usage: true };
-    if (options.tools.length > 0) extras.parallel_tool_calls = true;
+    if (options.tools.length > 0) extras.parallel_tool_calls = false;
     if (provider === "openai" || provider === "groq" || provider === "ollama") extras.reasoning_effort = "none";
     if (provider === "openrouter") extras.reasoning = { effort: "minimal" };
   } else if (wire === "anthropic") {
@@ -588,7 +588,7 @@ export function createLlm(options: LlmOptions): Llm {
     const system = options.systemPrompt + (textOnly ? TEXT_ONLY_NOTE : "");
     if (wire === "openai") {
       if (responses) {
-        const body: Json = { model, instructions: system, input: responsesInput(history, !textOnly), tools: options.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters })), store: false, stream: true };
+        const body: Json = { model, instructions: system, input: responsesInput(history, !textOnly), tools: options.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters })), parallel_tool_calls: false, store: false, stream: true };
         const headers = { "content-type": "application/json", accept: "text/event-stream", authorization: "Bearer {{oauth:chatgpt}}" };
         return { url: `${base}/responses`, method: "POST", headers, body: JSON.stringify(body), timeoutMs: 120000 };
       }

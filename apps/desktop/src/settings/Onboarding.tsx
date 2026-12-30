@@ -6,7 +6,7 @@ import { CheckLine, KeyField } from "./KeyField.tsx";
 import { MicTest } from "./MicTest.tsx";
 import { EarKey, Server } from "./ModelSection.tsx";
 import { ProviderList } from "./ProviderPicker.tsx";
-import { getState, isReady, missingEar, pickVaultFolder, providerList, refreshVault, signInChatGpt, test, update, use, useStore } from "./store.ts";
+import { getState, isReady, missingEar, pickVaultFolder, probeModel, providerList, refreshVault, signInChatGpt, test, update, use, useStore } from "./store.ts";
 import { Icon, Keys } from "./ui.tsx";
 
 const STEPS = ["Sua chave", "Microfone", "Pronto"];
@@ -20,7 +20,7 @@ function findImported(): ProviderId | null {
 }
 
 export function Onboarding() {
-  const { config, secrets, checks, info, chatgptAuth, signingInChatGpt, vault } = useStore();
+  const { config, secrets, checks, info, chatgptAuth, signingInChatGpt, vault, modelProbes } = useStore();
   const [imported] = useState(findImported);
   const [step, setStep] = useState(() => {
     const asked = Number(new URLSearchParams(location.search).get("step"));
@@ -117,6 +117,7 @@ export function Onboarding() {
               <p>e diga</p>
               <p className="say">“Abre a calculadora”</p>
             </section>}
+            {!incomplete && <section className="block"><h2>Teste real (opcional)</h2><p className="hint">Teste o modelo com um ping curto e sem capturar tela ou áudio. Para testar a voz, aperte o atalho e diga “Abre a calculadora”.</p><div className="action-row"><button type="button" disabled={modelProbes[active.id]?.status === "testing"} onClick={() => void probeModel(active.id)}>{modelProbes[active.id]?.status === "testing" ? "Testando…" : "Testar modelo"}</button><button type="button" onClick={finish}>Pular e começar a usar</button></div>{modelProbes[active.id] && <p className="hint" role="status">{modelProbes[active.id]?.message}{modelProbes[active.id]?.status === "fail" ? " Confira a chave ou escolha outro modelo; você também pode continuar." : ""}</p>}</section>}
             {info?.hotkeyError && <section className="block"><HotkeyRecorder /></section>}
             {!incomplete && <p className="shortcut-line"><Keys combo="Esc" /> duas vezes para tudo na hora.</p>}
             <section className="block vault-onboarding"><h2>Sua Vault do Obsidian</h2><p className="hint">O LowFly preparou uma pasta para guardar sua memória persistente: <span className="path">{vault?.path ?? config?.vaultPath ?? "Documentos\\LowFly Vault"}</span></p><div className="action-row"><button type="button" onClick={() => void refreshVault()}>Manter esta Vault</button><button type="button" onClick={() => void pickVaultFolder()}>Escolher outra pasta</button></div></section>

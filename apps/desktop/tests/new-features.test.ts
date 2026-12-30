@@ -5,7 +5,7 @@ import { systemPrompt } from "../src/engine/prompt.ts";
 import { createLlm, type Msg } from "../src/engine/cascade/llm.ts";
 import { buildSttPrompt, normalizePcm } from "../src/engine/cascade/stt.ts";
 import { cleanForSpeech, createNeuralTts, resolveNeuralVoice } from "../src/engine/cascade/tts.ts";
-import { activeModel } from "../src/providers/catalog.ts";
+import { activeModel, isModelCompatibleWithAuth } from "../src/providers/catalog.ts";
 import { checkProvider } from "../src/providers/check.ts";
 import { DEFAULT_CONFIG, type Action, type ActResult, type AppConfig, type Brain, type BrainOptions, type HttpRequest, type HttpResponse, type Net } from "../src/shared/types.ts";
 
@@ -160,7 +160,8 @@ test("ChatGPT model check uses OAuth and exposes only cascade models; active mod
   assert.equal(request?.headers?.authorization, "Bearer {{oauth:chatgpt}}");
   assert.deepEqual(checked.models.map((m) => [m.id, m.mode]), [["gpt-6.1-terra", "cascade"], ["gpt-custom", "cascade"]]);
   assert.equal(activeModel({ ...config, models: { ...config.models, openai: "" } }).id, "gpt-6.1-terra");
-  assert.equal(activeModel({ ...config, models: { ...config.models, openai: "gpt-realtime-2.1" } }).id, "gpt-6.1-terra");
+  assert.equal(activeModel({ ...config, models: { ...config.models, openai: "gpt-realtime-2.1" } }).id, "gpt-realtime-2.1");
+  assert.equal(isModelCompatibleWithAuth("openai", "gpt-realtime-2.1", "chatgpt"), false);
 });
 
 test("ChatGPT Responses streaming parses text, function calls, and completed usage", async () => {

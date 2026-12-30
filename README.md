@@ -1,13 +1,13 @@
 <div align="center">
 
-# LowFly 1.0
+# LowFly 1.1
 
 ### Controle o Windows pela voz — estilo Skydive, open-source e sem limite semanal
 
 Converse naturalmente em português brasileiro, escolha seu modelo favorito (ou entre com sua conta ChatGPT), dê memória persistente ao agente numa Vault do Obsidian e acompanhe relatórios automáticos após cada chamada.
 
-[![Baixar LowFly 1.0.0 (Windows x64)](https://img.shields.io/badge/Baixar%20Instalador-LowFly%20v1.0.0%20(.exe)-0078D4?style=for-the-badge&logo=windows)](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.0.0_x64-setup.exe)
-[![Ver Releases](https://img.shields.io/badge/GitHub%20Releases-v1.0.0-181717?style=for-the-badge&logo=github)](https://github.com/tombemol/lowfly/releases/latest)
+[![Baixar LowFly 1.1.0 (Windows x64)](https://img.shields.io/badge/Baixar%20Instalador-LowFly%20v1.1.0%20(.exe)-0078D4?style=for-the-badge&logo=windows)](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.1.0_x64-setup.exe)
+[![Ver Releases](https://img.shields.io/badge/GitHub%20Releases-v1.1.0-181717?style=for-the-badge&logo=github)](https://github.com/tombemol/lowfly/releases/latest)
 
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?logo=windows)](https://github.com/tombemol/lowfly/releases/latest)
 [![Rust + Tauri + React](https://img.shields.io/badge/Rust%20%2B%20Tauri%20%2B%20TypeScript-3178C6)](apps/desktop/)
@@ -22,22 +22,27 @@ Converse naturalmente em português brasileiro, escolha seu modelo favorito (ou 
 
 | Arquivo | Tipo | Tamanho | Link direto |
 | --- | --- | ---: | --- |
-| **`LowFly_1.0.0_x64-setup.exe`** | **Instalador Windows (NSIS — recomendado)** | ~3,95 MiB | **[Baixar instalador](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.0.0_x64-setup.exe)** |
-| **`lowfly-desktop.exe`** | Executável portátil (sem instalar) | ~16,6 MiB | **[Baixar executável](https://github.com/tombemol/lowfly/releases/latest/download/lowfly-desktop.exe)** |
+| **`LowFly_1.1.0_x64-setup.exe`** | **Instalador Windows (NSIS — recomendado)** | ~4,0 MiB | **[Baixar instalador](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.1.0_x64-setup.exe)** |
+| **`lowfly-desktop.exe`** | Executável portátil (sem instalar) | ~16,7 MiB | **[Baixar executável](https://github.com/tombemol/lowfly/releases/latest/download/lowfly-desktop.exe)** |
 
-> **Aviso do Windows SmartScreen:** por ser um aplicativo open-source sem certificado pago de assinatura de código, o Windows pode exibir *"O Windows protegeu o computador"* na primeira execução. Clique em **Mais informações → Executar assim mesmo**. Você também pode conferir os hashes SHA-256 na página da [Release v1.0.0](https://github.com/tombemol/lowfly/releases/tag/v1.0.0) ou compilar direto do código-fonte.
+> **Aviso do Windows SmartScreen:** por ser um aplicativo open-source sem certificado pago de assinatura de código, o Windows pode exibir *"O Windows protegeu o computador"* na primeira execução. Clique em **Mais informações → Executar assim mesmo**. Você também pode conferir os hashes SHA-256 na página da [Release v1.1.0](https://github.com/tombemol/lowfly/releases/tag/v1.1.0) ou compilar direto do código-fonte.
 
 ---
 
 ## Por que o LowFly?
 
 - **Controle real do Windows por voz ou texto:** pressione `Ctrl+Espaço` e fale. O LowFly enxerga a tela, encontra botões com **UI Automation + OCR**, faz zoom em áreas pequenas, mostra onde vai clicar no overlay e **espera automaticamente se você mexer no mouse ou teclado**.
-- **Voz neural natural em pt-BR (grátis e sem chave):** modelos sem voz nativa (como `GPT-6.1 Terra` com conta ChatGPT, Claude, Grok, OpenRouter e Groq) agora falam usando **vozes neurais do Microsoft Edge** (*Thalita Neural*, *Antonio Neural*, *Francisca Neural*) direto no WebAudio — com cancelamento de eco e **interrupção instantânea por voz (barge-in)**, além de fallback para Gemini Neural TTS e voz offline do Windows.
+- **Voz neural natural em pt-BR (grátis e sem chave):** modelos sem voz nativa (como `GPT-6.1 Terra` com conta ChatGPT, Claude, Grok, OpenRouter e Groq) falam usando **vozes neurais do Microsoft Edge** (*Thalita Neural*, *Antonio Neural*, *Francisca Neural*) direto no WebAudio — com cancelamento de eco e **interrupção instantânea por voz (barge-in)**, além de fallback para Gemini Neural TTS e voz offline do Windows.
+- **Privacidade e segurança de verdade:** credenciais cifradas com **Windows DPAPI**, HUD e overlay excluídos da captura, campos de senha ocultados, confirmações antes de ações arriscadas (enviar, apagar, pagar) e **parada imediata com `Esc` duas vezes**.
+- **Primeira tarefa guiada no onboarding:** botão **Executar primeira tarefa** para testar *"abre a calculadora"* já na configuração inicial.
 - **8 provedores + Entrar com ChatGPT:** use **Google Gemini 4 Live** (voz nativa ao vivo e tier grátis), **OpenAI Realtime**, **OpenAI Responses com login oficial ChatGPT (OAuth 2.0 + PKCE)**, **Anthropic Claude**, **xAI Grok**, **OpenRouter**, **Groq**, **Ollama local** ou qualquer endpoint compatível com OpenAI.
 - **Personalidade configurável em pt-BR:** escolha entre **Parceiro** (descontraído e natural), **Bem-humorado** (espirituoso) ou **Direto** (tático e objetivo) em **Configurações → Voz e microfone**.
 - **Memória persistente em Vault do Obsidian:** o LowFly cria `Documentos\LowFly Vault` automaticamente (ou usa uma Vault do Obsidian que você já tem), consulta suas preferências com `recall_memory` e salva notas em Markdown com `save_memory` (bloqueando senhas, cartões e chaves de API).
 - **Relatórios automáticos pós-sessão:** ao encerrar uma chamada, gera relatório em Markdown + JSON com duração, ações, latência, custo estimado e diagnóstico de atritos — salvo localmente, espelhado em `Relatorios/` na Vault e pronto para copiar com 1 clique.
-- **Privacidade e segurança de verdade:** credenciais cifradas com **Windows DPAPI**, HUD e overlay excluídos da captura, campos de senha ocultados, confirmações antes de ações arriscadas (enviar, apagar, pagar) e **parada imediata com `Esc` duas vezes**.
+- **Execução verificada e anti-loop (v1.1):** 1 ação mutável por decisão (sem lotes cegos), bloqueio de cliques repetidos em tela sem mudança, fim do fallback cego quando um rótulo não é encontrado (inclusive símbolos como `+`), ferramenta direta de área de transferência e **verificação honesta** (`dispatch` vs. `visibleEffect` vs. `postcondition`).
+- **Modo "Mostrar sem clicar" + Histórico na HUD (v1.1):** peça *"me mostra onde fica..."* para destacar um alvo de forma persistente na tela (dispensável pelo **`X`** ou por voz) e acompanhe **Ouvi → Vou fazer → Fiz/Sem mudança/Falhou** direto na HUD, mesmo com legendas desligadas.
+- **Estados 100% honestos (v1.1):** sem troca silenciosa de modelo no login ChatGPT, **Testar modelo ativo** com ping curto (sem tela/áudio), status real de expiração do OAuth, erros reais na busca da Vault (nunca confundidos com vazio) e relatórios com **latência de voz p50/p95** e botões de recuperação.
+- **Voz mais precisa e sem cortes (v1.1):** buffer de áudio pré-conexão (não perde o primeiro segundo da fala), relógio real do `AudioContext` no truncamento do Realtime, barge-in livre sobre fala local e deadlines globais compartilhados no fallback de STT (`2 s`) e TTS (`2,5 s`).
 
 ---
 
@@ -84,7 +89,7 @@ flowchart LR
 ## Tutoriais passo a passo
 
 ### 1. Instalar e rodar pela primeira vez (2 minutos)
-1. Baixe e execute **[`LowFly_1.0.0_x64-setup.exe`](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.0.0_x64-setup.exe)**.
+1. Baixe e execute **[`LowFly_1.1.0_x64-setup.exe`](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.1.0_x64-setup.exe)**.
 2. Abra o **LowFly** pelo Menu Iniciar (o ícone fica na bandeja do sistema, perto do relógio).
 3. Na tela inicial de boas-vindas:
    - Escolha seu provedor (veja os tutoriais 2 e 3 abaixo);
@@ -136,8 +141,8 @@ Requisitos: **Windows 10/11 x64**, **Node.js 24+**, **Rust 1.92+** e **Visual St
 git clone https://github.com/tombemol/lowfly.git
 cd lowfly\apps\desktop
 npm install
-npm test            # 82 testes TypeScript (motor, provedores, TTS neural, VAD/STT, fuzzer)
-npm run test:rust   # 39 testes Rust (shell, OAuth, Vault, relatórios, Edge TTS)
+npm test            # 90 testes TypeScript (motor, action-loop, deadlines, fuzzer)
+npm run test:rust   # testes Rust (shell, OAuth, Vault, relatórios, Edge TTS)
 npm run app         # executa em modo desenvolvimento
 npm run app:build   # gera o executável e o instalador NSIS
 ```

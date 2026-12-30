@@ -31,6 +31,7 @@ pub enum DiagnosticEventKind {
     ModelTurnEnded,
     ActionStarted,
     ActionSucceeded,
+    ActionUnverified,
     ActionFailed,
     ActionCancelled,
     ConfirmationRequested,
@@ -39,6 +40,10 @@ pub enum DiagnosticEventKind {
     UserTakeover,
     MemoryRecalled,
     MemorySaved,
+    VoiceSttFinal,
+    VoiceLlmFirstToken,
+    VoiceTtsFirstAudio,
+    VoiceFirstPlayed,
     SessionEnded,
 }
 
@@ -339,6 +344,33 @@ pub fn render_markdown(
             d.code, d.severity, d.count, d.message
         ));
     }
+    let stage_summary = [
+        ("STT final", DiagnosticEventKind::VoiceSttFinal),
+        ("1º token LLM", DiagnosticEventKind::VoiceLlmFirstToken),
+        ("1º áudio TTS", DiagnosticEventKind::VoiceTtsFirstAudio),
+        ("1ª amostra tocada", DiagnosticEventKind::VoiceFirstPlayed),
+    ];
+    let mut voice_rows = Vec::new();
+    for (label, kind) in stage_summary {
+        let mut samples: Vec<u64> = events
+            .iter()
+            .filter(|e| e.kind == kind)
+            .filter_map(|e| e.duration_ms)
+            .collect();
+        if !samples.is_empty() {
+            samples.sort_unstable();
+            let p50 = samples[samples.len() / 2];
+            let p95_idx = ((samples.len() * 95) / 100).min(samples.len() - 1);
+            let p95 = samples[p95_idx];
+            voice_rows.push(format!("| {label} | {} | {p50} ms | {p95} ms |\n", samples.len()));
+        }
+    }
+    if !voice_rows.is_empty() {
+        md.push_str("\n## Latência de voz (p50 / p95)\n\n| Etapa | Amostras | p50 | p95 |\n|---|---:|---:|---:|\n");
+        for row in voice_rows {
+            md.push_str(&row);
+        }
+    }
     md.push_str("\n## Linha do tempo técnica\n\n| Tempo | Evento | Código | Origem | Duração | Mudou a tela |\n|---:|---|---|---|---:|---|\n");
     for e in events {
         let code = e.code.as_deref().and_then(safe_code).unwrap_or("—");
@@ -421,6 +453,7 @@ fn event_name(k: &DiagnosticEventKind) -> &'static str {
         DiagnosticEventKind::ModelTurnEnded => "turno encerrado",
         DiagnosticEventKind::ActionStarted => "ação iniciada",
         DiagnosticEventKind::ActionSucceeded => "ação concluída",
+        DiagnosticEventKind::ActionUnverified => "ação sem mudança",
         DiagnosticEventKind::ActionFailed => "ação falhou",
         DiagnosticEventKind::ActionCancelled => "ação cancelada",
         DiagnosticEventKind::ConfirmationRequested => "confirmação solicitada",
@@ -429,6 +462,10 @@ fn event_name(k: &DiagnosticEventKind) -> &'static str {
         DiagnosticEventKind::UserTakeover => "controle retomado",
         DiagnosticEventKind::MemoryRecalled => "memória consultada",
         DiagnosticEventKind::MemorySaved => "memória salva",
+        DiagnosticEventKind::VoiceSttFinal => "STT finalizado",
+        DiagnosticEventKind::VoiceLlmFirstToken => "1º token LLM",
+        DiagnosticEventKind::VoiceTtsFirstAudio => "1º áudio TTS",
+        DiagnosticEventKind::VoiceFirstPlayed => "1ª amostra tocada",
         DiagnosticEventKind::SessionEnded => "sessão encerrada",
     }
 }

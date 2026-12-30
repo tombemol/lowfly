@@ -1,11 +1,11 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { activeModel, CATALOG, type ModelInfo, type ProviderInfo } from "../providers/catalog.ts";
+import { activeModel, CATALOG, isModelCompatibleWithAuth, type ModelInfo, type ProviderInfo } from "../providers/catalog.ts";
 import { base64ToBytes, defaultNeuralVoice, NEURAL_VOICES, resolveNeuralVoice } from "../engine/cascade/tts.ts";
 import { inTauri, shell } from "../shared/bridge.ts";
 import type { AppConfig, ProviderId } from "../shared/types.ts";
 import { CheckLine, KeyField } from "./KeyField.tsx";
 import { ProviderList } from "./ProviderPicker.tsx";
-import { isReady, missingEar, signInChatGpt, signOutChatGpt, test, update, use, useStore, withEntry } from "./store.ts";
+import { isReady, missingEar, probeModel, signInChatGpt, signOutChatGpt, test, update, use, useStore, withEntry } from "./store.ts";
 import { Choices, Icon, Row, Select, Status } from "./ui.tsx";
 
 export function ModelSection() {
@@ -36,7 +36,10 @@ function InUse({ selected, onShow }: { selected: ProviderId; onShow: (id: Provid
   const provider = CATALOG[config!.provider];
   const ready = isReady(provider.id);
   const model = activeModel(config!);
-  const healthy = ready && !!model.id && !missingEar() && checks[provider.id]?.status !== "fail";
+  const compatible = isModelCompatibleWithAuth(provider.id, model.id, config!.openaiAuth);
+  const currentCheck = checks[provider.id];
+  const listed = currentCheck?.status === "ok" && currentCheck.models.some((listedModel) => listedModel.id === model.id);
+  const healthy = ready && !!model.id && compatible && listed && !missingEar();
   return (
     <section className="in-use" aria-label="Em uso agora">
       <div>
@@ -45,7 +48,7 @@ function InUse({ selected, onShow }: { selected: ProviderId; onShow: (id: Provid
         {ready && !model.id ? (
           <Status tone="warn">Falta escolher o modelo. Escolha ou escreva o código abaixo.</Status>
         ) : ready ? (
-          <InUseCheck provider={provider} beside={selected === provider.id} />
+          <InUseCheck provider={provider} beside={selected === provider.id} compatible={compatible} listed={listed} />
         ) : (
           <Status tone="warn">
             {provider.needsKey
@@ -62,10 +65,18 @@ function InUse({ selected, onShow }: { selected: ProviderId; onShow: (id: Provid
 }
 
 /** The full message is next to the key. Here it is only repeated when the key is out of sight. */
-function InUseCheck({ provider, beside }: { provider: ProviderInfo; beside: boolean }) {
-  const check = useStore().checks[provider.id];
+function InUseCheck({ provider, beside, compatible, listed }: { provider: ProviderInfo; beside: boolean; compatible: boolean; listed: boolean }) {
+  const { checks, modelProbes, config } = useStore();
+  const check = checks[provider.id];
+  const probe = modelProbes[provider.id];
+  const model = activeModel(config!);
+  if (!compatible) return <div className="stack"><Status tone="bad">Modelo incompatível com este tipo de acesso. Troque para um modelo de chat.</Status><button type="button" onClick={() => void update({ models: withEntry(config!.models, provider.id, "gpt-6.1-terra") })}>Trocar para GPT-6.1 Terra</button></div>;
   if (check?.status === "ok" && missingEar()) return <Status tone="warn">Falta uma chave para ele entender sua voz. Veja abaixo.</Status>;
-  if (check?.status === "ok") return <Status tone="ok">Pronto para usar</Status>;
+  if (check?.status === "ok" && !listed) return <div className="stack"><Status tone="warn">Não listado na conta</Status><button type="button" disabled={probe?.status === "testing"} onClick={() => void probeModel(provider.id)}>Testar modelo</button><span className="hint">Envia um ping curto (sem tela/áudio)</span></div>;
+  if (probe?.status === "testing") return <Status tone="busy">Testando o modelo…</Status>;
+  if (probe?.status === "ok" && probe.modelId === model.id) return <Status tone="ok">Testado agora ({probe.ms} ms): {probe.message}</Status>;
+  if (probe?.status === "fail") return <div className="stack"><Status tone="bad">Teste falhou: {probe.message}</Status><button type="button" onClick={() => void probeModel(provider.id)}>Testar novamente</button></div>;
+  if (check?.status === "ok" && listed) return <div className="stack"><Status tone="ok">Modelo compatível e listado</Status><span className="hint">Ainda não foi enviado um ping.</span><button type="button" onClick={() => void probeModel(provider.id)}>Testar modelo</button><span className="hint">Envia um ping curto (sem tela/áudio)</span></div>;
   if (check?.status === "fail" && beside) return <Status tone="bad">Não está funcionando. Veja o motivo abaixo.</Status>;
   return <CheckLine provider={provider} />;
 }
@@ -105,7 +116,12 @@ function ProviderDetail({ provider }: { provider: ProviderInfo }) {
       {provider.id === "openai" && <section className="block auth-card">
         <h3>Conta ChatGPT (Plus/Pro)</h3>
         <p className="hint">Usa a cota da sua assinatura ChatGPT (GPT-6.1 Terra e GPT-6 Luna) com voz neural integrada. O modo GPT Realtime ao vivo da OpenAI exige chave de API paga.</p>
-        {chatgptAuth.signedIn ? <div className="field-note"><span className="value">Conectado como {chatgptAuth.email ?? chatgptAuth.name ?? "sua conta"}</span><button type="button" onClick={() => void update({ openaiAuth: "key" })}>Trocar para chave de API</button><button type="button" onClick={() => void signOutChatGpt()}>Sair</button></div> : <button type="button" className="primary" disabled={signingInChatGpt} onClick={() => void signInChatGpt()}>{signingInChatGpt ? "Abrindo acesso…" : "Entrar com ChatGPT"}</button>}
+        {chatgptAuth.state === "connected" && <Status tone="ok">Conectado como {chatgptAuth.email ?? chatgptAuth.name ?? "sua conta"}</Status>}
+        {chatgptAuth.state === "expired" && <div className="stack"><Status tone="bad">A sessão expirou. Entre novamente para continuar.</Status><button type="button" className="primary" disabled={signingInChatGpt} onClick={() => void signInChatGpt()}>Entrar novamente</button></div>}
+        {chatgptAuth.state === "reconnect_required" && <div className="stack"><Status tone="bad">É preciso reconectar sua conta ChatGPT.</Status><button type="button" className="primary" disabled={signingInChatGpt} onClick={() => void signInChatGpt()}>Reconectar ChatGPT</button></div>}
+        {chatgptAuth.state === "temporary_failure" && <Status tone="warn">O serviço de login falhou temporariamente. Tente novamente em instantes.</Status>}
+        {(!chatgptAuth.state || chatgptAuth.state === "disconnected") && <button type="button" className="primary" disabled={signingInChatGpt} onClick={() => void signInChatGpt()}>{signingInChatGpt ? "Abrindo acesso…" : "Entrar com ChatGPT"}</button>}
+        {chatgptAuth.signedIn && <div className="field-note"><button type="button" onClick={() => void update({ openaiAuth: "key" })}>Trocar para chave de API</button><button type="button" onClick={() => void signOutChatGpt()}>Sair</button></div>}
       </section>}
 
       {keyFirst && key}
@@ -328,17 +344,19 @@ function ModelPicker({ provider, config, model }: { provider: ProviderInfo; conf
   const id = useId();
   const [query, setQuery] = useState("");
   const listed = check?.status === "ok" ? check.models : [];
+  const compatible = (choice: ModelInfo) => provider.id !== "openai" || config.openaiAuth !== "chatgpt" || isModelCompatibleWithAuth(provider.id, choice.id, config.openaiAuth);
   const inCatalog = provider.models.some((m) => m.id === model.id);
-  const main = inCatalog || !model.id ? provider.models : [model, ...provider.models];
+  const main = (inCatalog || !model.id ? provider.models : [model, ...provider.models]).filter(compatible);
 
   const others = useMemo(
-    () => listed.filter((m) => !provider.models.some((known) => known.id === m.id)),
-    [listed, provider],
+    () => listed.filter((m) => compatible(m) && !provider.models.some((known) => known.id === m.id)),
+    [listed, provider, config.openaiAuth],
   );
   const needle = query.trim().toLowerCase();
   const found = others.filter((m) => `${m.id} ${m.label}`.toLowerCase().includes(needle));
   const exact = [...others, ...provider.models].some((m) => m.id.toLowerCase() === needle);
   const pick = (value: string) => {
+    if (!compatible({ id: value, label: value, note: "", mode: /realtime/i.test(value) ? "realtime" : "cascade" })) return;
     void update({ models: withEntry(config.models, provider.id, value) });
     setQuery("");
   };
@@ -347,6 +365,7 @@ function ModelPicker({ provider, config, model }: { provider: ProviderInfo; conf
   return (
     <section className="block">
       <div className="block-head"><h3>Modelo</h3></div>
+      {!compatible(model) && <div className="stack"><Status tone="bad">O modelo salvo ({model.id}) exige chave de API paga e não roda no login ChatGPT.</Status><button type="button" className="primary" onClick={() => pick("gpt-6.1-terra")}>Trocar para GPT-6.1 Terra</button></div>}
       {main.length > 0 && (
         <Choices
           label="Modelo"

@@ -82,15 +82,24 @@ pub fn run(app: &AppHandle, action: &Action, cancel: &Cancel) -> ActResult {
             true
         }
         Err(Stop::Say(detail)) => {
+            run.out.reason_code = Some(if detail.contains("runs as administrator") {
+                "elevated_target"
+            } else if detail.starts_with("cancelled") {
+                "cancelled"
+            } else {
+                "action_failed"
+            }.to_owned());
             run.out.detail = detail;
             false
         }
         Err(Stop::Missing(detail, candidates)) => {
+            run.out.reason_code = Some("target_not_found".to_owned());
             run.out.detail = detail;
             run.out.candidates = candidates;
             false
         }
         Err(Stop::Risk(risk)) => {
+            run.out.reason_code = Some("needs_approval".to_owned());
             run.out.detail = format!("not done yet: '{}' needs the user's approval first", risk.label);
             run.out.risk = Some(risk);
             false
@@ -198,7 +207,7 @@ impl Run<'_> {
         }
     }
 
-    fn show_target(&self, hit: &eyes::Hit, label: &str) {
+    fn show_target(&self, hit: &eyes::Hit, label: &str, persist: bool) {
         let rect = hit.rect.unwrap_or_else(|| eyes::Rect::new(hit.x - 20, hit.y - 20, 40, 40));
         // The overlay follows the monitor of the point, not of the corner of a large element.
         let (px, py, scale) = windows::overlay_point(self.app, hit.x, hit.y);
@@ -209,6 +218,8 @@ impl Run<'_> {
             "width": f64::from(rect.width) / scale,
             "height": f64::from(rect.height) / scale,
             "label": label,
+            "persist": persist,
+            "id": persist.then_some("guide"),
         }));
     }
 
@@ -237,7 +248,7 @@ impl Run<'_> {
                 });
                 self.need(risk)?;
             }
-            self.show_target(&hit, if hit.name.is_empty() { spot.target.as_deref().unwrap_or("") } else { &hit.name });
+            self.show_target(&hit, if hit.name.is_empty() { spot.target.as_deref().unwrap_or("") } else { &hit.name }, false);
             let monitor = self.monitor.clone();
             let need_hash = self.before.is_none();
             let (moved, before) = thread::scope(|scope| {
@@ -360,12 +371,7 @@ impl Run<'_> {
         self.show_click(&hit);
         input::click(button, count)?;
         let verb = if count == 2 { "double-clicked" } else { verb };
-        let note = if hit.source == eyes::Source::Point && action.spot.target.is_some() {
-            "; the label was not found, so the given point was used: check the next frame"
-        } else {
-            ""
-        };
-        Ok(format!("{verb} {}{note}", name_of(&hit)))
+        Ok(format!("{verb} {}", name_of(&hit)))
     }
 
     fn type_text(&mut self, action: &Action) -> Step<String> {
@@ -494,7 +500,7 @@ impl Run<'_> {
         let end = self.resolve(to, false)?;
         self.clear_way(end.x, end.y);
         let start = self.aim(from, false, false)?;
-        self.show_target(&end, &end.name);
+        self.show_target(&end, &end.name, false);
         input::drag((start.x, start.y), (end.x, end.y), self.speed, self.cancel)?;
         Ok(format!("dragged {} to {}", name_of(&start), name_of(&end)))
     }
@@ -592,10 +598,10 @@ impl Run<'_> {
                 name_of(&hit)
             )));
         }
-        self.show_target(&hit, &hit.name);
+        self.show_target(&hit, &hit.name, action.persist);
         if let Some(note) = action.note.as_deref().filter(|n| !n.is_empty()) {
             let (x, y, _) = windows::overlay_point(self.app, hit.x, hit.y);
-            self.overlay(json!({ "kind": "note", "x": x, "y": y, "text": note }));
+            self.overlay(json!({ "kind": "note", "x": x, "y": y, "text": note, "persist": action.persist, "id": action.persist.then_some("guide") }));
         }
         Ok(format!("pointed at {}", name_of(&hit)))
     }

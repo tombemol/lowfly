@@ -76,7 +76,7 @@ export function base64ToPcm16(b64: string): Int16Array {
 export interface NeuralTtsPlayer {
   enqueue(pcm: Int16Array): void;
   enqueueEncoded?: (bytes: Uint8Array) => Promise<void>;
-  speak(text: string, language: string, localOnly?: boolean): void;
+  speak(text: string, language: string, localOnly?: boolean, onError?: (reason: string) => void): boolean | void;
   clear(): void;
   readonly playing?: boolean;
 }
@@ -87,6 +87,7 @@ export interface NeuralTtsOptions {
   player: NeuralTtsPlayer;
   ttsEdgeSpeak?: (text: string, voice: string, language: string, rate?: string) => Promise<TtsAudio>;
   onLog?: (message: string) => void;
+  onFirstAudio?: (ttfbMs: number) => void;
 }
 
 export interface NeuralTts {
@@ -124,6 +125,8 @@ export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
   let gen = 0;
   let pending = 0;
   let chain: Promise<void> = Promise.resolve();
+  let firstAudioReported = false;
+  let turnStartedAt = 0;
   const cooldownUntil = new Map<string, number>();
   const base = (provider: "gemini") => (config.endpoints[provider]?.trim() || CATALOG[provider].endpoint).replace(/\/+$/, "");
 
@@ -132,12 +135,27 @@ export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
   }
 
   async function synthesize(clean: string, myGen: number): Promise<Synthesis> {
+    const deadline = performance.now() + 2500;
+    const remaining = () => Math.max(0, deadline - performance.now());
+    const raced = async <T>(promise: Promise<T>, timeoutMs: number): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error("TTS deadline exceeded")), timeoutMs); }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
     const canTry = (provider: string) => (cooldownUntil.get(provider) ?? 0) <= Date.now();
     if (myGen !== gen) return { kind: "cancelled" };
 
     if (options.ttsEdgeSpeak && player.enqueueEncoded && canTry("edge")) {
       try {
-        const audio = await options.ttsEdgeSpeak(clean, resolveNeuralVoice(config.ttsVoice, config.language), config.language, "+6%");
+        const ms = remaining();
+        if (ms <= 0) return { kind: "local" };
+        const audio = await raced(options.ttsEdgeSpeak(clean, resolveNeuralVoice(config.ttsVoice, config.language), config.language, "+6%"), ms);
         if (myGen !== gen) return { kind: "cancelled" };
         if (audio.audioBase64) return { kind: "encoded", bytes: base64ToBytes(audio.audioBase64) };
         throw new Error("Edge TTS returned no audio");
@@ -156,6 +174,8 @@ export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
       const endpoint = base("gemini");
       for (const model of ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"]) {
         if (myGen !== gen) return { kind: "cancelled" };
+        const ms = remaining();
+        if (ms <= 0) break;
         try {
           const response = await net.request({
             url: `${endpoint}/v1beta/models/${model}:generateContent`,
@@ -168,9 +188,10 @@ export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
                 speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: geminiVoice } } },
               },
             }),
-            timeoutMs: 12000,
+            timeoutMs: Math.max(1, Math.floor(Math.min(2500, ms))),
           });
           if (myGen !== gen) return { kind: "cancelled" };
+          if (performance.now() >= deadline) return { kind: "local" };
           if (response.status === 401 || response.status === 403 || /missing.*api.?key|api.?key.*(missing|required|invalid)|falta a chave de api/i.test(response.body)) {
             failed("gemini", 10 * 60_000);
             break;
@@ -202,10 +223,15 @@ export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
       const clean = cleanForSpeech(rawText);
       if (!clean) return;
       if (prefersLocalTts(config)) {
-        player.speak(clean, config.language, true);
+        if (player.speak(clean, config.language, true) === false) options.onLog?.("Nenhuma voz local offline disponível neste Windows.");
         return;
       }
       const myGen = gen;
+      if (pending === 0 && !player.playing) {
+        firstAudioReported = false;
+        turnStartedAt = 0;
+      }
+      if (!turnStartedAt) turnStartedAt = performance.now();
       pending += 1;
       const audioPromise = synthesize(clean, myGen);
       chain = chain
@@ -213,12 +239,16 @@ export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
           if (myGen !== gen) return;
           const result = await audioPromise;
           if (myGen !== gen || result.kind === "cancelled") return;
+          if ((result.kind === "encoded" || result.kind === "pcm") && !firstAudioReported) {
+            firstAudioReported = true;
+            options.onFirstAudio?.(performance.now() - turnStartedAt);
+          }
           if (result.kind === "encoded" && player.enqueueEncoded) {
             await player.enqueueEncoded(result.bytes);
           } else if (result.kind === "pcm") {
             player.enqueue(result.pcm);
           } else {
-            player.speak(clean, config.language, false);
+            if (player.speak(clean, config.language, false) === false) options.onLog?.("Nenhuma voz local offline disponível neste Windows.");
           }
         })
         .catch(() => {})
@@ -228,6 +258,8 @@ export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
     },
     clear() {
       gen += 1;
+      firstAudioReported = false;
+      turnStartedAt = 0;
       pending = 0;
       chain = Promise.resolve();
       player.clear();
