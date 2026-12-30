@@ -153,7 +153,7 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
         }
         return;
       case "input_audio_buffer.speech_started":
-        events.userSpeaking(true);
+        events.userSpeaking(true, text(message.item_id) || undefined);
         if (speaking) {
           dropped = speaking.item;
           const rendered = options.playedMs?.(speaking.item);
@@ -173,11 +173,11 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
         if (item !== heardItem) heard = "";
         heardItem = item;
         heard += text(message.delta);
-        if (heard.trim()) events.userText(heard.trim(), false);
+        if (heard.trim()) events.userText(heard.trim(), false, item || undefined);
         return;
       }
       case "conversation.item.input_audio_transcription.completed":
-        if (text(message.transcript).trim()) events.userText(text(message.transcript).trim(), true);
+        if (text(message.transcript).trim()) events.userText(text(message.transcript).trim(), true, text(message.item_id) || undefined);
         return;
       case "response.created":
         responding = true;
@@ -349,6 +349,7 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
   return {
     inputRate: 24000,
     attachesImages: true,
+    usesUtteranceIds: true,
     connect: dial,
     sendAudio(pcm) {
       if (ready) push({ type: "input_audio_buffer.append", audio: pcmToBase64(pcm) });

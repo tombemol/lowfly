@@ -15,8 +15,12 @@ mod uia;
 mod win;
 mod worker;
 
-pub use capture::{active_monitor, capture, capture_opts, capture_rect, capture_rect_opts, changed, monitors, wait_settled};
-pub use resolve::{focused, read_screen, resolve};
+pub use capture::{
+    active_monitor, capture, capture_opts, capture_patch, capture_rect, capture_rect_opts, capture_rect_som,
+    capture_rect_som_on, capture_som, changed, frame_sig, monitors, patch_changed, sig_changed, wait_settled, FrameSig,
+    LocalPatch,
+};
+pub use resolve::{focused, focused_checked, read_screen, resolve};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EyesError {
@@ -119,6 +123,8 @@ pub struct Frame {
     pub height: u32,
     pub monitor: Monitor,
     pub hash: u64,
+    #[serde(skip)]
+    pub sig: Option<FrameSig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -156,6 +162,12 @@ pub struct Hit {
 pub struct Resolution {
     pub hit: Option<Hit>,
     pub candidates: Vec<String>,
+    /// True when UIA answered the point query without timing out.
+    #[serde(skip)]
+    pub at_point_checked: bool,
+    /// Names of actionable UIA ancestors containing the queried point (for risk checks).
+    #[serde(skip)]
+    pub ancestor_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

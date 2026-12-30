@@ -6,13 +6,14 @@
   color-scheme: dark;
 
   /* Ink surfaces, darkest to lightest */
-  --lf-ink-0: #07090c; /* window background */
-  --lf-ink-1: #0d1014; /* panels, the pill */
-  --lf-ink-2: #151920; /* cards, inputs */
-  --lf-ink-3: #1e242d; /* hover, raised */
-  --lf-ink-4: #2a323d; /* pressed, selected */
+  --lf-ink-0: #07090d; /* window background */
+  --lf-ink-1: #0c1016; /* panels, the pill */
+  --lf-ink-2: #131822; /* cards, inputs */
+  --lf-ink-3: #1b2230; /* hover, raised */
+  --lf-ink-4: #252f40; /* pressed, selected */
   /* The pill sits on a transparent window: solid enough for white and black apps */
   --lf-surface-float: rgba(13, 16, 20, 0.95);
+  --lf-surface-glass: linear-gradient(180deg, rgba(20, 26, 36, 0.94), rgba(11, 14, 20, 0.96));
 
   /* Lines */
   --lf-line: rgba(255, 255, 255, 0.09);
@@ -22,7 +23,7 @@
   /* Text */
   --lf-text: #f2f5f8;
   --lf-text-dim: #a9b3bf;
-  --lf-text-faint: #7d8896;
+  --lf-text-faint: #98a4b2;
 
   /* Signal: the only accent */
   --lf-signal: #ff5b14;
@@ -67,6 +68,10 @@
   /* Depth */
   --lf-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
   --lf-shadow-2: 0 6px 18px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.4);
+  --lf-shadow-float: 0 14px 36px rgba(0, 0, 0, 0.55), 0 3px 10px rgba(0, 0, 0, 0.4);
+  --lf-bevel: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --lf-signal-glow: 0 0 18px rgba(255, 91, 20, 0.24);
+  --lf-press-scale: 0.96;
   --lf-focus-ring: 0 0 0 2px var(--lf-ink-1), 0 0 0 4px var(--lf-signal);
 
   /* Motion: quick and physical */

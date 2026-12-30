@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     Shell,
-    act::{ActResult, Action, HitInfo, KeyRisk, Risk, Spot, is_messaging, key_risk, risky_name, to_normalized, to_physical},
+    act::{ActResult, Action, ApprovedRisk, HitInfo, KeyRisk, Risk, Spot, is_messaging, key_risk, risky_name, to_normalized, to_physical},
     config, windows,
 };
 
@@ -45,7 +45,11 @@ struct Run<'a> {
     monitor: eyes::Monitor,
     speed: Speed,
     approved: bool,
-    before: Option<u64>,
+    approved_risk: Option<ApprovedRisk>,
+    before_sig: Option<eyes::FrameSig>,
+    before_patch: Option<eyes::LocalPatch>,
+    patch_at: Option<(i32, i32)>,
+    aim_hwnd: Option<isize>,
     settle: Duration,
     out: ActResult,
 }
@@ -66,7 +70,11 @@ pub fn run(app: &AppHandle, action: &Action, cancel: &Cancel) -> ActResult {
             config::Speed::Fast => Speed::Fast,
         },
         approved: action.approved,
-        before: None,
+        approved_risk: action.approved_risk.clone(),
+        before_sig: None,
+        before_patch: None,
+        patch_at: None,
+        aim_hwnd: None,
         settle: Duration::from_millis(match speed {
             config::Speed::Calm => 650,
             config::Speed::Balanced => 380,
@@ -113,10 +121,18 @@ pub fn run(app: &AppHandle, action: &Action, cancel: &Cancel) -> ActResult {
         eyes::wait_settled(&run.monitor, SETTLE_MIN, run.settle, &|| cancel.is_cancelled());
     }
     let window = wins::foreground();
-    if let (Some(before), Some(after)) = (run.before, run.hash()) {
-        run.out.changed = before != after;
+    let mut screen_changed = false;
+    if let (Some(before), Some(after)) = (&run.before_sig, run.sig()) {
+        screen_changed |= eyes::sig_changed(before, &after);
     }
-    run.out.changed |= acted && window.as_ref().map(|w| w.hwnd) != front;
+    if !screen_changed
+        && let Some(before_patch) = &run.before_patch
+        && let Some((x, y)) = run.patch_at
+        && let Some(after_patch) = eyes::capture_patch(x, y, 64)
+    {
+        screen_changed |= eyes::patch_changed(before_patch, &after_patch);
+    }
+    run.out.changed = screen_changed || (acted && window.as_ref().map(|w| w.hwnd) != front);
     run.out.window = window.map(|w| w.title);
     if acted {
         run.describe_focus(action);
@@ -131,8 +147,8 @@ impl Run<'_> {
         let _ = self.app.emit("overlay", event);
     }
 
-    fn hash(&self) -> Option<u64> {
-        eyes::capture(&self.monitor, 160, 30).ok().map(|f| f.hash)
+    fn sig(&self) -> Option<eyes::FrameSig> {
+        eyes::frame_sig(&self.monitor).ok()
     }
 
     fn sleep(&self, total: Duration) -> Step<()> {
@@ -162,7 +178,11 @@ impl Run<'_> {
         Err(Stop::Say("not done: the user kept using the mouse or keyboard for 30 s. Ask before trying again.".into()))
     }
 
-    fn resolve(&self, spot: &Spot, editable: bool) -> Step<eyes::Hit> {
+    fn is_unconditional(&self) -> bool {
+        self.approved && self.approved_risk.is_none()
+    }
+
+    fn resolve(&self, spot: &Spot, editable: bool, risky_click: bool) -> Step<(eyes::Hit, Vec<String>)> {
         let point = match (spot.x, spot.y) {
             (Some(x), Some(y)) => {
                 let m = &self.monitor;
@@ -177,33 +197,83 @@ impl Run<'_> {
         if label.is_none()
             && let Some((x, y)) = point
         {
-            return Ok(eyes::Hit {
-                x,
-                y,
-                name: String::new(),
-                role: "point".into(),
-                source: eyes::Source::Point,
-                rect: None,
-                editable: false,
-                score: 1.0,
-            });
+            // Keep exact requested coordinates for canvas/board precision, but verify UIA metadata at the
+            // point so payment/delete/send guards cannot be bypassed by omitting `target`.
+            let found = eyes::resolve(&eyes::Query { label: None, point: Some((x, y)), editable }, RESOLVE_BUDGET);
+            let unconditional = self.approved && self.approved_risk.is_none();
+            if risky_click && !unconditional && !found.at_point_checked {
+                return Err(Stop::Say(
+                    "not done: could not verify what is under that point (accessibility timed out). Try again or pass the visible button label."
+                        .into(),
+                ));
+            }
+            let hit = match found.hit {
+                Some(mut hit) => {
+                    hit.x = x;
+                    hit.y = y;
+                    hit
+                }
+                None => eyes::Hit {
+                    x,
+                    y,
+                    name: String::new(),
+                    role: "point".into(),
+                    source: eyes::Source::Point,
+                    rect: None,
+                    editable: false,
+                    score: 1.0,
+                },
+            };
+            return Ok((hit, found.ancestor_names));
         }
         let shown = label.clone().unwrap_or_default();
         let found = eyes::resolve(&eyes::Query { label, point, editable }, RESOLVE_BUDGET);
-        found.hit.ok_or_else(|| {
+        let Some(hit) = found.hit else {
             let closest = if found.candidates.is_empty() {
                 "nothing similar is visible; look again or scroll".to_owned()
             } else {
                 format!("closest: {}", found.candidates.join(", "))
             };
-            Stop::Missing(format!("no visible element matches '{shown}'; {closest}"), found.candidates)
-        })
+            return Err(Stop::Missing(
+                format!(
+                    "no visible element matches '{shown}'; {closest}. For unlabeled icons, canvas squares or game boards, call look with grid=true and retry click with x, y only (omit target)."
+                ),
+                found.candidates,
+            ));
+        };
+        if risky_click && !self.is_unconditional() && !found.at_point_checked {
+            return Err(Stop::Say(
+                "not done: could not verify the element under that target (accessibility timed out or was incomplete). Try again or confirm directly."
+                    .into(),
+            ));
+        }
+        Ok((hit, found.ancestor_names))
     }
 
     fn need(&self, risk: Option<Risk>) -> Step<()> {
         match risk {
             Some(risk) if !self.approved => Err(Stop::Risk(risk)),
-            _ => Ok(()),
+            Some(risk) => {
+                if let Some(bound) = &self.approved_risk {
+                    let same_kind = risk.kind == bound.kind;
+                    let same_label = risk.label == bound.label;
+                    let same_target = match (&bound.target_id, &risk.target_id) {
+                        (Some(expected), Some(actual)) => expected == actual,
+                        (Some(_), None) | (None, Some(_)) => false,
+                        (None, None) => true,
+                    };
+                    let same_spot = match (bound.x, bound.y, self.out.hit.as_ref()) {
+                        (Some(bx), Some(by), Some(hit)) => (hit.x - bx).abs() <= 24 && (hit.y - by).abs() <= 24,
+                        (Some(_), Some(_), None) => false,
+                        _ => true,
+                    };
+                    if !same_kind || !same_label || !same_target || !same_spot {
+                        return Err(Stop::Risk(risk));
+                    }
+                }
+                Ok(())
+            }
+            None => Ok(()),
         }
     }
 
@@ -230,7 +300,8 @@ impl Run<'_> {
 
     /// Finds the spot, checks it, and puts the pointer on it. When the user takes the mouse on the way, waits
     /// and starts over, because the screen may be different by then.
-    fn aim(&mut self, spot: &Spot, editable: bool, risky_click: bool) -> Step<eyes::Hit> {
+    /// Returns `(hit, risk_found)`.
+    fn aim(&mut self, spot: &Spot, editable: bool, risky_click: bool, defer_missing_risk: bool) -> Step<(eyes::Hit, bool)> {
         for _ in 0..4 {
             self.yield_to_user()?;
             if let (Some(x), Some(y)) = (spot.x, spot.y) {
@@ -238,25 +309,68 @@ impl Run<'_> {
                 let (x, y) = to_physical((m.x, m.y), (m.width, m.height), x, y);
                 self.clear_way(x, y);
             }
-            let hit = self.resolve(spot, editable)?;
+            let (hit, ancestors) = self.resolve(spot, editable, risky_click)?;
             self.note_hit(&hit);
             self.clear_way(hit.x, hit.y);
-            if risky_click && !hit.editable {
+            let mut risk_found = false;
+            let mut target_hwnd_opt = None;
+            if risky_click {
                 let label = spot.target.as_deref().unwrap_or_default();
-                let risk = [hit.name.as_str(), label].into_iter().find_map(|name| {
-                    risky_name(name).map(|kind| Risk { kind, label: name.chars().take(80).collect() })
+                // Check actionable ancestors even when the hit itself is editable; skip the editable field's own label
+                // so a search/chat input named "Enviar..." does not falsely trigger click confirmation.
+                let own_names = if hit.editable {
+                    ["", ""]
+                } else {
+                    [hit.name.as_str(), label]
+                };
+                let target_hwnd = match wins::root_hwnd_at(hit.x, hit.y) {
+                    Some(hwnd) => hwnd,
+                    None if !self.is_unconditional() => {
+                        return Err(Stop::Say(
+                            "not done: could not identify the exact window under that point.".into(),
+                        ));
+                    }
+                    None => 0,
+                };
+                target_hwnd_opt = (target_hwnd != 0).then_some(target_hwnd);
+                let hit_target_id = Some(match hit.rect {
+                    Some(r) => format!("hwnd:{target_hwnd}|{}|{}|rect:{},{},{},{}", hit.role, hit.name, r.x, r.y, r.width, r.height),
+                    None => format!("hwnd:{target_hwnd}|{}|{}|pt:{},{}", hit.role, hit.name, hit.x, hit.y),
                 });
+                let risk = own_names
+                    .into_iter()
+                    .chain(ancestors.iter().map(String::as_str))
+                    .filter(|name| !name.is_empty())
+                    .filter_map(|name| {
+                        risky_name(name).map(|kind| Risk {
+                            kind,
+                            label: name.chars().take(80).collect(),
+                            target_id: hit_target_id.clone(),
+                        })
+                    })
+                    .max_by_key(|r| risk_rank(r.kind));
+                risk_found = risk.is_some();
+                if risk.is_none() && !defer_missing_risk && self.approved && self.approved_risk.is_some() {
+                    return Err(Stop::Say(
+                        "not done: the previously confirmed target changed or disappeared. Look again before acting.".into(),
+                    ));
+                }
                 self.need(risk)?;
             }
             self.show_target(&hit, if hit.name.is_empty() { spot.target.as_deref().unwrap_or("") } else { &hit.name }, false);
             let monitor = self.monitor.clone();
-            let need_hash = self.before.is_none();
-            let (moved, before) = thread::scope(|scope| {
-                let shot = need_hash.then(|| scope.spawn(move || eyes::capture(&monitor, 160, 30).ok().map(|f| f.hash)));
+            let need_sig = self.before_sig.is_none();
+            let (patch_x, patch_y) = (hit.x, hit.y);
+            let (moved, before_sig, before_patch) = thread::scope(|scope| {
+                let shot = need_sig.then(|| scope.spawn(move || eyes::frame_sig(&monitor).ok()));
+                let patch = scope.spawn(move || eyes::capture_patch(patch_x, patch_y, 64));
                 let moved = input::move_to(hit.x, hit.y, self.speed, self.cancel);
-                (moved, shot.and_then(|s| s.join().ok().flatten()))
+                (moved, shot.and_then(|s| s.join().ok().flatten()), patch.join().ok().flatten())
             });
-            self.before = self.before.or(before);
+            self.before_sig = self.before_sig.take().or(before_sig);
+            self.patch_at = before_patch.as_ref().map(|_| (hit.x, hit.y));
+            self.before_patch = before_patch;
+            self.aim_hwnd = target_hwnd_opt;
             match moved {
                 // The user took the mouse in the last moment: wait and aim again.
                 Err(HandsError::Os(_)) if guard::user_active() => continue,
@@ -265,7 +379,7 @@ impl Run<'_> {
             self.check()?;
             let (x, y) = input::cursor();
             if !guard::user_active() && (x - hit.x).abs() <= 2 && (y - hit.y).abs() <= 2 {
-                return Ok(hit);
+                return Ok((hit, risk_found));
             }
         }
         Err(Stop::Say("not done: the pointer kept moving away, the user is probably using the mouse".into()))
@@ -316,7 +430,7 @@ impl Run<'_> {
         match action.kind.as_str() {
             "click" => self.click(action),
             "hover" => {
-                let hit = self.aim(&action.spot, false, false)?;
+                let (hit, _) = self.aim(&action.spot, false, false, false)?;
                 Ok(format!("pointer is on {}", name_of(&hit)))
             }
             "type" => self.type_text(action),
@@ -329,7 +443,11 @@ impl Run<'_> {
                 let url = action.url.as_deref().unwrap_or_default();
                 let has_payload = (url.contains('?') || url.contains('#')) && url.len() > 80;
                 if has_payload && !is_search_url(url) {
-                    self.need(Some(Risk { kind: "other", label: format!("Abrir link: {}", url.chars().take(80).collect::<String>()) }))?;
+                    self.need(Some(Risk {
+                        kind: "other",
+                        label: format!("Abrir link: {}", url.chars().take(80).collect::<String>()),
+                        target_id: Some(format!("url:{}", url.chars().take(240).collect::<String>())),
+                    }))?;
                 }
                 apps::open_url(url)?;
                 self.settle = SETTLE_OPEN;
@@ -339,7 +457,7 @@ impl Run<'_> {
             "system" => self.system(action),
             "highlight" => self.highlight(action),
             "wait" => {
-                self.before = self.hash();
+                self.before_sig = self.sig();
                 self.sleep(Duration::from_millis(action.ms.unwrap_or(1000.0).clamp(0.0, 10_000.0) as u64))?;
                 Ok("waited".into())
             }
@@ -350,7 +468,9 @@ impl Run<'_> {
     /// For actions that do not aim at a spot.
     fn start(&mut self) -> Step<()> {
         self.yield_to_user()?;
-        self.before = self.before.or_else(|| self.hash());
+        if self.before_sig.is_none() {
+            self.before_sig = self.sig();
+        }
         self.check()
     }
 
@@ -361,12 +481,19 @@ impl Run<'_> {
             _ => (input::Button::Left, "clicked"),
         };
         let count = action.count.unwrap_or(1).clamp(1, 3);
-        let hit = self.aim(&action.spot, false, button == input::Button::Left)?;
+        let (hit, _) = self.aim(&action.spot, false, button == input::Button::Left, false)?;
         if windows::on_settings(self.app, hit.x, hit.y) {
             return Err(Stop::Say(
                 "not done: that click would land on LowFly's own settings window; let the user change settings themselves"
                     .into(),
             ));
+        }
+        self.ensure_ready_to_inject()?;
+        if !self.is_unconditional()
+            && let Some(expected) = self.aim_hwnd
+            && wins::root_hwnd_at(hit.x, hit.y) != Some(expected)
+        {
+            return Err(Stop::Say("not done: the window under the cursor changed right before clicking.".into()));
         }
         self.show_click(&hit);
         input::click(button, count)?;
@@ -379,18 +506,24 @@ impl Run<'_> {
         let aimed = action.spot.target.is_some() || action.spot.x.is_some();
         self.start()?;
         self.leave_own_window()?;
-        if action.submit && !aimed {
-            self.need(self.enter_risk())?;
+        if action.submit && !aimed && !self.is_unconditional() {
+            let risk = self.enter_risk()?;
+            if risk.is_none() && self.approved && self.approved_risk.is_some() {
+                return Err(Stop::Say(
+                    "not done: the previously confirmed submit target changed or disappeared. Look again before typing.".into(),
+                ));
+            }
+            self.need(risk)?;
         }
         if aimed {
-            let hit = self.aim(&action.spot, true, true)?;
+            let (hit, aim_had_risk) = self.aim(&action.spot, true, true, action.submit)?;
             if windows::on_settings(self.app, hit.x, hit.y) {
                 return Err(Stop::Say(
                     "not done: that click would land on LowFly's own settings window; let the user change settings themselves"
                         .into(),
                 ));
             }
-            if action.submit {
+            if action.submit && !self.is_unconditional() {
                 // The field may be in another window than the one in front so far.
                 let (x, y) = (hit.x, hit.y);
                 let inside = |w: &&WindowInfo| {
@@ -403,7 +536,19 @@ impl Run<'_> {
                     .find(inside)
                     .and_then(message_risk)
                     .filter(|r| !(r.kind == "send" && lookup));
+                if !aim_had_risk && risk.is_none() && self.approved && self.approved_risk.is_some() {
+                    return Err(Stop::Say(
+                        "not done: the previously confirmed submit target changed or disappeared. Look again before acting.".into(),
+                    ));
+                }
                 self.need(risk)?;
+            }
+            self.ensure_ready_to_inject()?;
+            if !self.is_unconditional()
+                && let Some(expected) = self.aim_hwnd
+                && wins::root_hwnd_at(hit.x, hit.y) != Some(expected)
+            {
+                return Err(Stop::Say("not done: the window under the field changed right before clicking.".into()));
             }
             self.show_click(&hit);
             input::click(input::Button::Left, 1)?;
@@ -411,16 +556,48 @@ impl Run<'_> {
         }
         if action.clear {
             self.yield_to_user()?;
+            if action.submit && !aimed && !self.is_unconditional() {
+                let risk = self.enter_risk()?;
+                if risk.is_none() && self.approved && self.approved_risk.is_some() {
+                    return Err(Stop::Say(
+                        "not done: the previously confirmed submit target changed or disappeared. Look again before clearing.".into(),
+                    ));
+                }
+                self.need(risk)?;
+            }
+            self.ensure_ready_to_inject()?;
             input::key_chord("ctrl+a", 1)?;
+            self.ensure_ready_to_inject()?;
             input::key_chord("delete", 1)?;
         }
         if !text.is_empty() {
             self.yield_to_user()?;
+            if action.submit && !aimed && !self.is_unconditional() {
+                let risk = self.enter_risk()?;
+                if risk.is_none() && self.approved && self.approved_risk.is_some() {
+                    return Err(Stop::Say(
+                        "not done: the previously confirmed submit target changed or disappeared. Look again before typing.".into(),
+                    ));
+                }
+                self.need(risk)?;
+            }
+            self.ensure_ready_to_inject()?;
             input::type_text(text, self.cancel)?;
         }
         if action.submit {
             self.sleep(Duration::from_millis(40))?;
             self.yield_to_user()?;
+            // Typing (e.g. Tab) or a user takeover can move focus to Pay/Delete before Enter fires.
+            if !self.is_unconditional() {
+                let risk = self.enter_risk()?;
+                if risk.is_none() && self.approved && self.approved_risk.is_some() {
+                    return Err(Stop::Say(
+                        "not done: the previously confirmed submit target changed or disappeared. Look again before pressing Enter.".into(),
+                    ));
+                }
+                self.need(risk)?;
+            }
+            self.ensure_ready_to_inject()?;
             input::key_chord("enter", 1)?;
         }
         let mut detail = match (text.is_empty(), action.clear) {
@@ -434,36 +611,114 @@ impl Run<'_> {
         Ok(detail)
     }
 
-    /// Enter in a messaging app sends, and in a shell/Run dialog executes a command; skip search/address bars.
-    fn enter_risk(&self) -> Option<Risk> {
-        let window = wins::foreground()?;
-        let risk = message_risk(&window)?;
-        if risk.kind == "send" && eyes::focused().is_some_and(|item| is_lookup(&item.name)) {
-            return None;
+    fn ensure_ready_to_inject(&self) -> Step<()> {
+        self.check()?;
+        if guard::user_active() {
+            return Err(Stop::Say(
+                "not done: the user started using the mouse or keyboard right before pressing the key.".into(),
+            ));
         }
-        Some(risk)
+        Ok(())
+    }
+
+    /// Enter in a messaging app sends, in a shell/Run dialog runs a command, or clicks a focused risky button.
+    /// Strict UIA lookup fails closed when verification is unavailable or a focused button has no accessible name.
+    fn enter_risk(&self) -> Step<Option<Risk>> {
+        let focused = eyes::focused_checked().map_err(|()| {
+            Stop::Say(
+                "not done: could not verify the focused control before pressing Enter (accessibility timed out or was incomplete)."
+                    .into(),
+            )
+        })?;
+        let fg = wins::foreground();
+        let fg_hwnd = fg.as_ref().map(|w| w.hwnd).unwrap_or(0);
+        let window_risk = fg.as_ref().and_then(|window| {
+            let mut risk = message_risk(window)?;
+            if risk.kind == "send" && focused.as_ref().is_some_and(|item| is_lookup(&item.name)) {
+                return None;
+            }
+            risk.target_id = Some(format!("hwnd:{fg_hwnd}|win"));
+            Some(risk)
+        });
+        let button_risk = match focused {
+            Some(item) if !item.editable && item.role.to_lowercase().contains("button") => {
+                if item.name.trim().is_empty() && !self.is_unconditional() {
+                    return Err(Stop::Say(
+                        "not done: the focused button has no accessible name, so its safety cannot be verified before pressing Enter.".into(),
+                    ));
+                }
+                risky_name(&item.name).map(|kind| Risk {
+                    kind,
+                    label: item.name,
+                    target_id: Some(format!(
+                        "hwnd:{fg_hwnd}|rect:{},{},{},{}",
+                        item.rect.x, item.rect.y, item.rect.width, item.rect.height
+                    )),
+                })
+            }
+            _ => None,
+        };
+        Ok([window_risk, button_risk].into_iter().flatten().max_by_key(|r| risk_rank(r.kind)))
     }
 
     fn key(&mut self, action: &Action) -> Step<String> {
         let keys = action.keys.as_deref().unwrap_or_default();
+        match lowfly_hands::non_modifier_count(keys) {
+            Ok(count) if count <= 1 => {}
+            Ok(_) => {
+                return Err(Stop::Say(format!(
+                    "refused chord '{keys}': send one non-modifier key per call."
+                )));
+            }
+            Err(err) => return Err(err.into()),
+        }
         self.start()?;
         self.leave_own_window()?;
-        if !self.approved {
-            let risk = match key_risk(keys) {
-                Some(KeyRisk::DeleteForGood) => {
-                    Some(Risk { kind: "delete", label: "Excluir permanentemente (Shift+Delete)".into() })
-                }
-                Some(KeyRisk::Enter) => self.enter_risk().or_else(|| {
-                    let item = eyes::focused().filter(|i| !i.editable && i.role.to_lowercase().contains("button"))?;
-                    risky_name(&item.name).map(|kind| Risk { kind, label: item.name })
-                }),
-                None => None,
-            };
-            self.need(risk)?;
-        }
-        self.yield_to_user()?;
         let repeat = action.repeat.unwrap_or(1).clamp(1, 50);
-        input::key_chord(keys, repeat)?;
+        let start_at = action.skip_repeats.min(repeat);
+        self.out.completed_repeats = start_at;
+        for _ in start_at..repeat {
+            self.yield_to_user()?;
+            if !self.is_unconditional() {
+                let fg_hwnd = wins::foreground().map(|w| w.hwnd).unwrap_or(0);
+                let risk = match key_risk(keys) {
+                    Some(KeyRisk::DeleteForGood) => {
+                        let focused = eyes::focused_checked().map_err(|()| {
+                            Stop::Say(
+                                "not done: could not verify the selected item before Shift+Delete.".into(),
+                            )
+                        })?;
+                        let target_id = match focused {
+                            Some(item) if !item.name.trim().is_empty() => format!(
+                                "hwnd:{fg_hwnd}|delete|{}|rect:{},{},{},{}",
+                                item.name, item.rect.x, item.rect.y, item.rect.width, item.rect.height
+                            ),
+                            _ => {
+                                return Err(Stop::Say(
+                                    "not done: could not identify the selected item before Shift+Delete.".into(),
+                                ));
+                            }
+                        };
+                        Some(Risk {
+                            kind: "delete",
+                            label: "Excluir permanentemente (Shift+Delete)".into(),
+                            target_id: Some(target_id),
+                        })
+                    }
+                    Some(KeyRisk::Enter) => self.enter_risk()?,
+                    None => None,
+                };
+                if risk.is_none() && self.approved && self.approved_risk.is_some() {
+                    return Err(Stop::Say(
+                        "not done: the previously confirmed key action target changed. Look again before pressing it.".into(),
+                    ));
+                }
+                self.need(risk)?;
+            }
+            self.ensure_ready_to_inject()?;
+            input::key_chord(keys, 1)?;
+            self.out.completed_repeats += 1;
+        }
         Ok(if repeat > 1 { format!("pressed {keys} {repeat} times") } else { format!("pressed {keys}") })
     }
 
@@ -479,7 +734,7 @@ impl Run<'_> {
         };
         self.start()?;
         if action.spot.target.is_some() || action.spot.x.is_some() {
-            self.aim(&action.spot, false, false)?;
+            let _ = self.aim(&action.spot, false, false, false)?;
         } else if let Some(window) = wins::foreground() {
             // The wheel goes to whatever is under the pointer.
             let (r, (x, y)) = (window.rect, input::cursor());
@@ -497,9 +752,9 @@ impl Run<'_> {
             return Err(Stop::Say("drag needs from and to".into()));
         };
         self.yield_to_user()?;
-        let end = self.resolve(to, false)?;
+        let (end, _) = self.resolve(to, false, false)?;
         self.clear_way(end.x, end.y);
-        let start = self.aim(from, false, false)?;
+        let (start, _) = self.aim(from, false, true, false)?;
         self.show_target(&end, &end.name, false);
         input::drag((start.x, start.y), (end.x, end.y), self.speed, self.cancel)?;
         Ok(format!("dragged {} to {}", name_of(&start), name_of(&end)))
@@ -571,7 +826,7 @@ impl Run<'_> {
     }
 
     fn system(&mut self, action: &Action) -> Step<String> {
-        self.before = self.hash();
+        self.before_sig = self.sig();
         let command = match action.action.as_deref().unwrap_or_default() {
             "volume_set" => SystemAction::VolumeSet(action.value.unwrap_or(50.0).clamp(0.0, 100.0) as u8),
             "volume_up" => SystemAction::VolumeUp,
@@ -590,7 +845,7 @@ impl Run<'_> {
     }
 
     fn highlight(&mut self, action: &Action) -> Step<String> {
-        let hit = self.resolve(&action.spot, false)?;
+        let (hit, _) = self.resolve(&action.spot, false, false)?;
         self.note_hit(&hit);
         if !self.app.state::<Shell>().config().glow {
             return Err(Stop::Say(format!(
@@ -674,10 +929,26 @@ fn is_command_window(window: &WindowInfo) -> bool {
 
 fn message_risk(window: &WindowInfo) -> Option<Risk> {
     if is_command_window(window) {
-        return Some(Risk { kind: "other", label: format!("Executar comando em {}", window.title) });
+        return Some(Risk {
+            kind: "other",
+            label: format!("Executar comando em {}", window.title),
+            target_id: Some(format!("hwnd:{}|win", window.hwnd)),
+        });
     }
-    is_messaging(&window.title, &window.process)
-        .then(|| Risk { kind: "send", label: format!("Enviar mensagem em {}", window.title) })
+    is_messaging(&window.title, &window.process).then(|| Risk {
+        kind: "send",
+        label: format!("Enviar mensagem em {}", window.title),
+        target_id: Some(format!("hwnd:{}|win", window.hwnd)),
+    })
+}
+
+fn risk_rank(kind: &str) -> u8 {
+    match kind {
+        "pay" => 3,
+        "delete" => 2,
+        "send" => 1,
+        _ => 0,
+    }
 }
 
 fn name_of(hit: &eyes::Hit) -> String {

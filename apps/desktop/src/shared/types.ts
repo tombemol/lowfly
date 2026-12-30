@@ -307,6 +307,8 @@ export interface ObserveOptions {
   region?: { x: number; y: number; width: number; height: number };
   /** Draw a subtle 0..1000 coordinate grid on the image to improve spatial precision. */
   grid?: boolean;
+  /** Draw numbered orange Set-of-Mark badges matching Frame.items. */
+  som?: boolean;
 }
 
 export interface Frame {
@@ -315,9 +317,12 @@ export interface Frame {
   height: number;
   monitor: number;
   changed: boolean;
+  items?: ScreenItem[];
 }
 
 export interface ScreenItem {
+  /** 1-based badge id when returned by observe({ som: true }). */
+  id?: number;
   name: string;
   role: string;
   /** Centre, normalised 0..1000 on the active monitor. */
@@ -381,6 +386,16 @@ export type Action = (
 ) & {
   /** Set after the user (or the countdown) approved a risky action. */
   approved?: boolean;
+  /** Binds approval to the exact risk, window/element identity, and normalized spot shown to the user. */
+  approvedRisk?: {
+    kind: "send" | "delete" | "pay" | "other";
+    label: string;
+    x?: number;
+    y?: number;
+    targetId?: string;
+  };
+  /** Key presses already completed before a mid-repeat confirmation retry. */
+  skipRepeats?: number;
 };
 
 export interface ActionVerification {
@@ -411,7 +426,9 @@ export interface ActResult {
   /** The screen looks different from before the action. */
   changed: boolean;
   /** Nothing was done: this needs the user's approval first (send, delete, pay). */
-  risk?: { kind: "send" | "delete" | "pay" | "other"; label: string } | null;
+  risk?: { kind: "send" | "delete" | "pay" | "other"; label: string; targetId?: string } | null;
+  /** Key presses already injected before pausing on a confirmation mid-repeat. */
+  completedRepeats?: number;
   ms: number;
 }
 
@@ -558,6 +575,8 @@ export interface ToolResult {
   output: Record<string, unknown>;
   /** Screen after the action, JPEG base64. Brains that cannot attach it use the last sendFrame instead. */
   image?: string;
+  /** true when `image` is a full-screen frame (including full-screen `look`/`som`) rather than a zoomed crop. */
+  fullFrame?: boolean;
 }
 
 export interface ToolSpec {
@@ -578,8 +597,8 @@ export interface BrainEvents {
   /** The session is configured and accepts audio. */
   ready(): void;
   /** User speech began (server or local voice detection). */
-  userSpeaking(on: boolean): void;
-  userText(text: string, final: boolean): void;
+  userSpeaking(on: boolean, utteranceId?: string): void;
+  userText(text: string, final: boolean, utteranceId?: string): void;
   modelText(text: string, final: boolean): void;
   /** 24 kHz mono PCM16 to play. */
   audio(pcm: Int16Array): void;
@@ -612,6 +631,7 @@ export interface BrainOptions {
   playedMs?: (itemId: string) => number | null;
   /** Reports voice pipeline stage durations for p50/p95 telemetry (no transcript or PCM). */
   onVoiceMetric?: (kind: "voice_stt_final" | "voice_llm_first_token" | "voice_tts_first_audio" | "voice_first_played", durationMs: number, code?: string) => void;
+  onDisconnect?: (reason: "planned_renewal" | "go_away" | "socket_closed" | "error") => void;
 }
 
 export interface Brain {
@@ -619,6 +639,8 @@ export interface Brain {
   readonly inputRate: 16000 | 24000;
   /** true: ToolResult.image is attached to the result. Otherwise it arrives through sendFrame first. */
   readonly attachesImages?: boolean;
+  /** true: speech_started/delta/completed carry per-utterance IDs bound to confirmations. */
+  readonly usesUtteranceIds?: boolean;
   connect(): Promise<void>;
   sendAudio(pcm: Int16Array): void;
   /** Latest screen, JPEG base64. The brain keeps only what it needs. */

@@ -182,7 +182,7 @@ pub fn diagnose(input: &SessionReportInput) -> Vec<SessionDiagnostic> {
             "frequent_disconnects",
             "warning",
             disconnects,
-            "A conexão caiu várias vezes. Uma rede mais estável pode evitar interrupções.",
+            "A conexão caiu ou foi reconectada várias vezes. Confira a estabilidade da rede e o tamanho da sessão.",
         ));
     }
     let action_durations: Vec<u64> = input
@@ -192,6 +192,7 @@ pub fn diagnose(input: &SessionReportInput) -> Vec<SessionDiagnostic> {
             e.kind == DiagnosticEventKind::ActionSucceeded
                 || e.kind == DiagnosticEventKind::ActionFailed
         })
+        .filter(|e| e.code.as_deref() != Some("wait"))
         .filter_map(|e| e.duration_ms)
         .collect();
     let slow = action_durations.iter().filter(|&&d| d >= 2_500).count() as u32;
@@ -686,6 +687,27 @@ mod tests {
         assert!(codes.contains(&"slow_actions"));
         assert!(codes.contains(&"point_fallback_rate"));
         assert!(codes.contains(&"action_cancellations"));
+    }
+    #[test]
+    fn wait_does_not_trigger_slow_actions() {
+        let mut input = fixture();
+        input.events = vec![DiagnosticEvent {
+            at_ms: 1000,
+            kind: DiagnosticEventKind::ActionSucceeded,
+            code: Some("wait".into()),
+            source: None,
+            changed: None,
+            duration_ms: Some(3084),
+        }];
+        assert!(!diagnose(&input)
+            .iter()
+            .any(|diagnostic| diagnostic.code == "slow_actions"));
+
+        input.events[0].code = Some("click".into());
+        input.events[0].duration_ms = Some(3000);
+        assert!(diagnose(&input)
+            .iter()
+            .any(|diagnostic| diagnostic.code == "slow_actions"));
     }
     #[test]
     fn renders_sanitized_markdown() {

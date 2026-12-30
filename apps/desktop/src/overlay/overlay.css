@@ -41,7 +41,6 @@ body[data-test-bg="dark"] {
   position: absolute;
   opacity: 0;
   transition: opacity var(--lf-dur-slow) linear;
-  will-change: opacity;
 }
 .edge-top,
 .edge-bottom {
@@ -123,13 +122,16 @@ body[data-test-bg="dark"] {
   border-color: #e8ad58;
   filter: drop-shadow(0 0 3px rgba(232, 173, 88, 0.45));
 }
+.ring[data-persist="true"] .side {
+  background: #e8ad58;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.72), 0 0 5px rgba(232, 173, 88, 0.7);
+}
 .ring i {
   position: absolute;
   left: 0;
   top: 0;
   transform-origin: 0 0;
   transition: transform var(--lf-dur-slow) var(--lf-ease-out);
-  will-change: transform;
 }
 .ring[data-jump="true"] i,
 .chip[data-jump="true"] {
@@ -139,6 +141,7 @@ body[data-test-bg="dark"] {
   width: 12px;
   height: 12px;
   border: 2.5px solid var(--lf-signal);
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.78)) drop-shadow(0 0 2px rgba(255, 91, 20, 0.62));
 }
 .corner.tl {
   border-right: 0;
@@ -162,6 +165,7 @@ body[data-test-bg="dark"] {
 }
 .side {
   background: var(--lf-signal);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.72), 0 0 4px rgba(255, 91, 20, 0.72);
 }
 .side-h {
   width: 1px;
@@ -180,8 +184,9 @@ body[data-test-bg="dark"] {
   padding: 0 9px 0 7px;
   max-width: 320px;
   border-radius: var(--lf-radius-s);
-  background: var(--lf-ink-1);
-  box-shadow: 0 0 0 1px var(--lf-line-outer), inset 0 0 0 1px var(--lf-line-strong);
+  border: 1px solid var(--lf-line-strong);
+  background: var(--lf-surface-glass);
+  box-shadow: var(--lf-bevel), 0 0 0 1px var(--lf-line-outer), var(--lf-shadow-float);
   font-size: var(--lf-size-s);
   font-weight: 600;
   white-space: nowrap;
@@ -196,7 +201,8 @@ body[data-test-bg="dark"] {
   opacity: 1;
 }
 .chip[data-persist="true"] {
-  box-shadow: 0 0 0 1px rgba(232, 173, 88, 0.72), inset 0 0 0 1px rgba(232, 173, 88, 0.22);
+  border-color: rgba(232, 173, 88, 0.72);
+  box-shadow: var(--lf-bevel), 0 0 0 1px rgba(0, 0, 0, 0.72), 0 0 5px rgba(232, 173, 88, 0.4), var(--lf-shadow-float);
 }
 .chip[data-persist="true"]::after {
   content: "Dica na tela";
@@ -254,21 +260,23 @@ body[data-test-bg="dark"] {
   max-width: 300px;
   padding: 8px 12px;
   border-radius: var(--lf-radius-m);
-  background: var(--lf-ink-1);
-  box-shadow: 0 0 0 1px var(--lf-line-outer), inset 0 0 0 1px var(--lf-line-strong), var(--lf-shadow-2);
+  border: 1px solid var(--lf-line-strong);
+  background: var(--lf-surface-glass);
+  box-shadow: var(--lf-bevel), 0 0 0 1px var(--lf-line-outer), var(--lf-shadow-float);
   line-height: 1.35;
   opacity: 0;
+  transform: translateY(6px) scale(0.96);
   transform-origin: 50% 100%;
-  transition: opacity 180ms ease, filter 180ms ease;
-  filter: blur(2px);
+  transition: opacity 180ms var(--lf-ease-out), transform 180ms var(--lf-ease-out);
 }
 .note[data-on="true"] {
   opacity: 1;
-  filter: blur(0);
+  transform: none;
   animation: note-in 260ms cubic-bezier(.2,.8,.2,1) both;
 }
 .note[data-persist="true"] {
-  box-shadow: 0 0 0 1px rgba(232, 173, 88, 0.72), inset 0 0 0 1px rgba(232, 173, 88, 0.2), var(--lf-shadow-2);
+  border-color: rgba(232, 173, 88, 0.72);
+  box-shadow: var(--lf-bevel), 0 0 0 1px rgba(0, 0, 0, 0.72), 0 0 5px rgba(232, 173, 88, 0.4), var(--lf-shadow-float);
 }
 .note[data-persist="true"]::after {
   content: "Dica na tela";
@@ -279,7 +287,7 @@ body[data-test-bg="dark"] {
   font-weight: 600;
 }
 @keyframes note-in {
-  from { opacity: 0; translate: 0 6px; scale: .96; }
+  from { opacity: 0; translate: 0 6px; scale: 0.96; }
   to { opacity: 1; translate: 0 0; scale: 1; }
 }
 .note-tip {
@@ -306,11 +314,11 @@ body[data-test-bg="dark"] {
   background: var(--lf-ink-1);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--lf-signal) 22%, transparent), 0 0 12px var(--lf-signal);
   opacity: 0;
-  scale: .5;
-  transition: opacity 160ms ease, scale 220ms var(--lf-ease-out);
+  transform: scale(0.5);
+  transition: opacity 160ms var(--lf-ease-out), transform 220ms var(--lf-ease-out);
   pointer-events: none;
 }
-.note[data-on="true"] + .note-dot { opacity: 1; scale: 1; }
+.note[data-on="true"] + .note-dot { opacity: 1; transform: scale(1); }
 .note span {
   position: relative;
 }
@@ -325,7 +333,7 @@ body[data-test-bg="dark"] {
   .note-dot {
     transition: none;
   }
-  .note[data-on="true"] { animation: none; }
+  .note[data-on="true"] { animation: none; transform: none; }
   /* No growth, but the click still shows: a still circle that fades. */
   .ripple {
     animation-name: ripple-fade;

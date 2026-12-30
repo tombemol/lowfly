@@ -5,12 +5,8 @@ import { base64ToPcm, level, pcmToBase64, VoiceGate } from "./pcm.ts";
 
 const PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const MAX_RECONNECTS = 7;
-/**
- * Every model call bills the whole context again. Past this size, and only while nobody is talking, renew the
- * socket while resuming the same session. The server's own compression is not an option at small sizes: it cuts
- * the running task out of the context and the model repeats its last action for ever.
- */
-const FRESH_TOKENS = 24000;
+/** Safety valve for extreme sessions if server-side context compression does not keep up. */
+const FRESH_TOKENS = 56000;
 const IDLE_MS = 2500;
 /** Audio kept while a connection is replaced. */
 const KEEP_AUDIO_MS = 8000;
@@ -30,7 +26,7 @@ export function geminiSetup(options: BrainOptions, handle: string | null, recap 
       model: `models/${model}`,
       generationConfig: {
         responseModalities: ["AUDIO"],
-        mediaResolution: "MEDIA_RESOLUTION_HIGH",
+        mediaResolution: "MEDIA_RESOLUTION_MEDIUM",
         speechConfig: {
           languageCode: options.language,
           ...(options.voice ? { voiceConfig: { prebuiltVoiceConfig: { voiceName: options.voice } } } : {}),
@@ -51,8 +47,7 @@ export function geminiSetup(options: BrainOptions, handle: string | null, recap 
       inputAudioTranscription: { languageCodes: [options.language] },
       outputAudioTranscription: {},
       sessionResumption: handle ? { handle } : {},
-      // Lifts the two minute limit of sessions with images. Only a very long task ever gets this far.
-      contextWindowCompression: { triggerTokens: "64000", slidingWindow: { targetTokens: "32000" } },
+      contextWindowCompression: { triggerTokens: "48000", slidingWindow: { targetTokens: "24000" } },
     },
   };
 }
@@ -90,6 +85,7 @@ export function createGeminiBrain(options: BrainOptions): Brain {
   let modelText = "";
   let userDone = true;
   let modelDone = true;
+  let userInterrupted = false;
   /** The server announced that it will close this socket. */
   let leaving = false;
   /** The first session is up: from here on a lost connection is repaired in silence. */
@@ -107,7 +103,7 @@ export function createGeminiBrain(options: BrainOptions): Brain {
   let idleTimer: ReturnType<typeof setInterval> | null = null;
   /** Told to a session that starts without the history of the previous one. */
   let recap = "";
-  const history: { user: string; did: string[]; said: string }[] = [];
+  const history: { user: string; did: string[]; said: string; sent: boolean }[] = [];
   const calls = new Map<string, { step: string[]; at: number }>();
   const gate = new VoiceGate();
   /** Sound the server has not reacted to yet; a new connection gets it again. */
@@ -116,14 +112,21 @@ export function createGeminiBrain(options: BrainOptions): Brain {
   /** Calls the server still waits for. Results for anything else are dropped. */
   const open = new Set<string>();
 
-  const push = (message: Json) => {
+  const push = (message: Json): boolean => {
     const body = JSON.stringify(message);
-    if (ready && socket) socket.send(body);
-    else if (outbox.length < 200) outbox.push(body);
+    if (ready && socket) {
+      socket.send(body);
+      return true;
+    }
+    if (outbox.length < 200) {
+      outbox.push(body);
+      return true;
+    }
+    return false;
   };
 
-  const remember = (user: string) => {
-    history.push({ user, did: [], said: "" });
+  const remember = (user: string, sent = true) => {
+    history.push({ user, did: [], said: "", sent });
     if (history.length > 8) history.shift();
   };
 
@@ -133,8 +136,14 @@ export function createGeminiBrain(options: BrainOptions): Brain {
   const finishUser = () => {
     if (!userDone) {
       userDone = true;
-      if (userText.trim()) remember(userText.trim());
-      events.userText(userText.trim(), true);
+      const value = userText.trim();
+      userText = "";
+      if (userInterrupted) {
+        userInterrupted = false;
+        return;
+      }
+      if (value) remember(value);
+      events.userText(value, true);
     }
   };
   const finishModel = () => {
@@ -152,7 +161,10 @@ export function createGeminiBrain(options: BrainOptions): Brain {
       begun = true;
       lastEvent = Date.now();
       if (lastFrame) push({ realtimeInput: { video: { data: lastFrame, mimeType: "image/jpeg" } } });
+      const hadQueued = history.some((entry) => !entry.sent);
       for (const body of outbox.splice(0)) socket?.send(body);
+      for (const entry of history) entry.sent = true;
+      if (hadQueued) busy = true;
       for (const pcm of unheard) sendPcm(pcm);
       idleTimer ??= setInterval(whenIdle, 500);
       events.ready();
@@ -176,11 +188,13 @@ export function createGeminiBrain(options: BrainOptions): Brain {
         if (userDone) {
           userDone = false;
           userText = "";
+          userInterrupted = false;
         }
         userText += heard;
         events.userText(userText.trim(), false);
       }
       if (content.interrupted) {
+        userInterrupted = true;
         events.interrupted();
         finishModel();
       }
@@ -208,7 +222,7 @@ export function createGeminiBrain(options: BrainOptions): Brain {
         finishModel();
         busy = open.size > 0;
         events.turnEnd();
-        if (leaving && !busy) renew(handle);
+        if (leaving && !busy) renew(handle, "go_away");
       }
       cancelled(record(content.toolCallCancellation));
     }
@@ -241,14 +255,18 @@ export function createGeminiBrain(options: BrainOptions): Brain {
       leaving = true;
       const left = Number.parseFloat(text(record(message.goAway).timeLeft)) || 7;
       const mine = generation;
-      if (!busy) renew(handle);
-      else setTimeout(() => leaving && !closed && mine === generation && reconnect(), Math.max(1000, left * 1000 - 3000));
+      if (!busy) renew(handle, "go_away");
+      else
+        setTimeout(
+          () => leaving && !closed && mine === generation && reconnect("go_away"),
+          Math.max(1000, left * 1000 - 3000),
+        );
     }
   }
 
   /** What a session without history has to know. */
   function recall(): string {
-    const lines = history.slice(-6).map(({ user, did, said }) => {
+    const lines = history.filter((entry) => entry.sent).slice(-6).map(({ user, did, said }) => {
       const steps = did.slice(-6).join("; ");
       return `- User: "${user.slice(0, 200)}"${steps ? `. You did: ${steps}` : ""}${said ? `. You said: "${said.slice(0, 160)}"` : ""}`;
     });
@@ -267,17 +285,17 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     }
     if (!ready || busy || open.size || !userDone || !modelDone || context < FRESH_TOKENS) return;
     if (now - lastEvent < IDLE_MS) return;
-    // In a loud room the pause never comes; at twice the size any quiet moment of the server will do.
+    // In a loud room the pause never comes; at twice the safety threshold any quiet moment will do.
     if (now - lastLoud < 1200 && context < FRESH_TOKENS * 2) return;
-    renew(handle);
+    renew(null, "planned_renewal");
   }
 
-  /** A planned new connection: with a handle the server keeps the history, without one the recap replaces it. */
-  function renew(resume: string | null) {
+  /** A planned new connection; starting fresh replaces the old context with a short recap. */
+  function renew(resume: string | null, reason: "planned_renewal" | "go_away" = "planned_renewal") {
     handle = resume;
     if (!resume) recap = recall();
     reconnects = 0;
-    reconnect();
+    reconnect(reason);
   }
 
   function cancelled(value: Json) {
@@ -364,7 +382,7 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     // Right after a drop the old session may still count against the limit of the key.
     if (begun && !wasReady && /quota|exhausted/i.test(detail)) info = { ...info, retryable: true };
     if (info.retryable && reconnects < (begun ? MAX_RECONNECTS : 1)) {
-      reconnect();
+      reconnect(status ? "error" : "socket_closed");
       return;
     }
     stop();
@@ -386,13 +404,16 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     open.clear();
   }
 
-  function reconnect() {
-    finishUser();
+  function reconnect(reason: "planned_renewal" | "go_away" | "socket_closed" | "error") {
+    if (begun) options.onDisconnect?.(reason);
+    // Discard unfinished user speech on reconnect so a partial "yes" never becomes a fabricated final transcript.
+    userDone = true;
+    userText = "";
     finishModel();
     const task = history.at(-1);
     // A resumed handle already contains the in-flight request. Replaying it here would
     // make Gemini act twice; only hand it over when the old context was actually lost.
-    if (busy && begun && task && !handle) {
+    if (busy && begun && task && task.sent && !handle) {
       // The server forgets a turn that was cut: hand the request over.
       const steps = task.did.length ? ` Steps already done: ${task.did.slice(-8).join("; ")}.` : "";
       outbox.unshift(
@@ -465,21 +486,23 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     },
     sendText(value) {
       finishUser();
-      remember(value);
-      busy = begun;
+      const sentNow = Boolean(ready && socket);
+      if (push({ realtimeInput: { text: value } })) {
+        remember(value, sentNow);
+        if (sentNow) busy = begun;
+      }
       lastEvent = Date.now();
-      push({ realtimeInput: { text: value } });
     },
     sendToolResults(results: ToolResult[]) {
       const live = results.filter((result) => open.delete(result.id));
       if (!live.length) return;
       lastEvent = Date.now();
-      for (const { id, output, image, name } of live) {
+      for (const { id, output, image, name, fullFrame } of live) {
         const call = calls.get(id);
         if (call) call.step[call.at] += output.ok === false ? " (failed)" : " (ok)";
         calls.delete(id);
-        // A new connection must show the screen after the action, not the one before. Zoomed pictures do not count.
-        if (image && name !== "look") lastFrame = image;
+        // A new connection must show the newest full screen, including full-screen SoM/look, but never zoomed crops.
+        if (image && (name !== "look" || fullFrame)) lastFrame = image;
       }
       push({
         toolResponse: {

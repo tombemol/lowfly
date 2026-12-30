@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 pub use apps::{AppEntry, Opened};
+pub use chord::{ChordClass, classify_chord, non_modifier_count};
 pub use guard::GuardEvent;
 pub use input::Button;
 pub use system::SystemAction;

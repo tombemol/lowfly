@@ -226,6 +226,67 @@ pub(crate) fn luma_hash(bgra: &[u8], width: u32, height: u32) -> u64 {
     grid.iter().enumerate().fold(0u64, |acc, (i, v)| acc | ((((*v >> 5).count_ones() as u64) & 1) << i))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameSig {
+    pub cols: usize,
+    pub rows: usize,
+    pub cells: Vec<u16>,
+    pub hash: u64,
+}
+
+const SIG_COLS: usize = 32;
+const SIG_ROWS: usize = 18;
+
+/// Captures a compact cell signature for detecting small on-screen changes.
+pub fn frame_sig(monitor: &Monitor) -> Result<FrameSig> {
+    let rect = monitor.rect();
+    with_grab(rect, |px, w, h| frame_sig_from(px, w, h, luma_hash(px, w, h)))
+}
+
+/// True when a coarse hash or any high-resolution cell detects a meaningful change.
+pub fn sig_changed(a: &FrameSig, b: &FrameSig) -> bool {
+    changed(a.hash, b.hash)
+        || a.cells.len() != b.cells.len()
+        || a.cells.iter().zip(&b.cells).any(|(x, y)| x.abs_diff(*y) > 72)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPatch {
+    pub rect: Rect,
+    pub w: u32,
+    pub h: u32,
+    pub luma: Vec<u8>,
+}
+
+/// Captures a clipped square around a desktop point, sampled every two pixels.
+pub fn capture_patch(center_x: i32, center_y: i32, radius: u32) -> Option<LocalPatch> {
+    let monitor = monitors().into_iter().find(|m| m.rect().contains(center_x, center_y))?;
+    let radius = radius.clamp(16, 96) as i32;
+    let requested = Rect::new(center_x - radius, center_y - radius, (radius * 2) as u32, (radius * 2) as u32);
+    let rect = requested.intersect(&monitor.rect())?;
+    with_grab(rect, |px, width, height| {
+        let w = width.div_ceil(2);
+        let h = height.div_ceil(2);
+        let mut luma_px = Vec::with_capacity(w as usize * h as usize);
+        for y in (0..height).step_by(2) {
+            for x in (0..width).step_by(2) {
+                let i = ((y * width + x) * 4) as usize;
+                luma_px.push(luma(&px[i..i + 4]) as u8);
+            }
+        }
+        LocalPatch { rect, w, h, luma: luma_px }
+    })
+    .ok()
+}
+
+/// Compares matching sampled patches while ignoring sparse caret-sized changes.
+pub fn patch_changed(a: &LocalPatch, b: &LocalPatch) -> bool {
+    if a.rect != b.rect || a.w != b.w || a.h != b.h || a.luma.len() != b.luma.len() {
+        return false;
+    }
+    a.luma.iter().zip(&b.luma).filter(|(x, y)| x.abs_diff(**y) > 18).count() >= 24
+}
+
 /// True when two frame hashes differ by more than a blinking caret could explain.
 pub fn changed(a: u64, b: u64) -> bool {
     (a ^ b).count_ones() >= 2
@@ -274,8 +335,132 @@ pub(crate) fn resize_bgra(bgra: &[u8], width: u32, height: u32, out_w: u32, out_
     Ok(out)
 }
 
+const DIGIT_FONT: [[u8; 7]; 10] = [
+    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+    [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+    [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+    [0b11111, 0b10000, 0b10000, 0b11110, 0b00001, 0b00001, 0b11110],
+    [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b11100],
+];
+
+fn text_width(text: &str) -> u32 {
+    let count = text.bytes().filter(|b| b.is_ascii_digit()).count() as u32;
+    count.saturating_mul(5).saturating_add(count.saturating_sub(1))
+}
+
+fn put_pixel(bgra: &mut [u8], width: u32, height: u32, x: i32, y: i32, color: [u8; 3]) {
+    if x < 0 || y < 0 || x as u32 >= width || y as u32 >= height {
+        return;
+    }
+    let i = (y as usize * width as usize + x as usize) * 4;
+    if i + 3 <= bgra.len() {
+        bgra[i..i + 3].copy_from_slice(&color);
+    }
+}
+
+fn draw_rect_filled(bgra: &mut [u8], width: u32, height: u32, x: i32, y: i32, w: u32, h: u32, color: [u8; 3]) {
+    if w == 0 || h == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let left = (x as i64).max(0).min(width as i64);
+    let top = (y as i64).max(0).min(height as i64);
+    let right = (x as i64 + w as i64).max(0).min(width as i64);
+    let bottom = (y as i64 + h as i64).max(0).min(height as i64);
+    for py in top..bottom {
+        for px in left..right {
+            let i = (py as usize * width as usize + px as usize) * 4;
+            if i + 3 <= bgra.len() {
+                bgra[i..i + 3].copy_from_slice(&color);
+            }
+        }
+    }
+}
+
+fn draw_rect_outline(bgra: &mut [u8], width: u32, height: u32, x: i32, y: i32, w: u32, h: u32, color: [u8; 3]) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    draw_rect_filled(bgra, width, height, x, y, w, 1, color);
+    if h > 1 {
+        draw_rect_filled(bgra, width, height, x, y.saturating_add(h as i32 - 1), w, 1, color);
+    }
+    if h > 2 {
+        draw_rect_filled(bgra, width, height, x, y.saturating_add(1), 1, h - 2, color);
+        if w > 1 {
+            draw_rect_filled(bgra, width, height, x.saturating_add(w as i32 - 1), y.saturating_add(1), 1, h - 2, color);
+        }
+    }
+}
+
+fn draw_text(bgra: &mut [u8], width: u32, height: u32, x: i32, y: i32, text: &str, color: [u8; 3]) {
+    let mut pen_x = x;
+    for byte in text.bytes() {
+        if !byte.is_ascii_digit() {
+            continue;
+        }
+        let glyph = &DIGIT_FONT[(byte - b'0') as usize];
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..5 {
+                if *bits & (1u8 << (4u32 - col as u32)) != 0 {
+                    put_pixel(bgra, width, height, pen_x.saturating_add(col), y.saturating_add(row as i32), color);
+                }
+            }
+        }
+        pen_x = pen_x.saturating_add(6);
+    }
+}
+
+fn badge_dimensions(text: &str) -> (u32, u32) {
+    (text_width(text) + 6, 11)
+}
+
+/// Draws an orange numbered badge and returns its requested (unclipped) rectangle.
+fn draw_badge(bgra: &mut [u8], width: u32, height: u32, x: i32, y: i32, text: &str) -> Rect {
+    let (badge_w, badge_h) = badge_dimensions(text);
+    draw_rect_filled(bgra, width, height, x, y, badge_w, badge_h, [12, 16, 22]);
+    if badge_w > 2 && badge_h > 2 {
+        draw_rect_filled(
+            bgra,
+            width,
+            height,
+            x.saturating_add(1),
+            y.saturating_add(1),
+            badge_w - 2,
+            badge_h - 2,
+            [20, 91, 255],
+        );
+    }
+    draw_text(bgra, width, height, x.saturating_add(3), y.saturating_add(2), text, [255, 255, 255]);
+    Rect::new(x, y, badge_w, badge_h)
+}
+
+fn draw_grid_label(bgra: &mut [u8], width: u32, height: u32, x: i32, y: i32, text: &str) {
+    let label_w = text_width(text) + 6;
+    let label_h = 11;
+    if label_w == 0 || label_h == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let x = (x as i64).clamp(0, (width as i64 - label_w as i64).max(0)) as i32;
+    let y = (y as i64).clamp(0, (height as i64 - label_h as i64).max(0)) as i32;
+    // Narrower first and last rows give the dark chip softly rounded ends.
+    draw_rect_filled(bgra, width, height, x + 2, y, label_w.saturating_sub(4), 1, [12, 13, 15]);
+    draw_rect_filled(bgra, width, height, x + 1, y + 1, label_w.saturating_sub(2), 1, [12, 13, 15]);
+    draw_rect_filled(bgra, width, height, x, y + 2, label_w, label_h - 4, [12, 13, 15]);
+    draw_rect_filled(bgra, width, height, x + 1, y + label_h as i32 - 2, label_w.saturating_sub(2), 1, [12, 13, 15]);
+    draw_rect_filled(bgra, width, height, x + 2, y + label_h as i32 - 1, label_w.saturating_sub(4), 1, [12, 13, 15]);
+    draw_text(bgra, width, height, x + 3, y + 2, text, [255, 255, 255]);
+}
+
 /// Subtle translucent 0..1000 coordinate grid (every 100 units) mapped from full-monitor space.
 fn draw_grid(bgra: &mut [u8], out_w: u32, out_h: u32, rect: Rect, monitor: Rect) {
+    if rect.width == 0 || rect.height == 0 || out_w == 0 || out_h == 0 {
+        return;
+    }
     let blend = |bgra: &mut [u8], x: u32, y: u32, color: [u8; 3], alpha: u32| {
         if x < out_w && y < out_h {
             let i = (y as usize * out_w as usize + x as usize) * 4;
@@ -304,12 +489,112 @@ fn draw_grid(bgra: &mut [u8], out_w: u32, out_h: u32, rect: Rect, monitor: Rect)
                 blend(bgra, sx, sy, color, alpha);
             }
         }
+        let label = g.to_string();
+        if px >= rect.x && px < rect.right() {
+            let sx = ((px - rect.x) as f64 * out_w as f64 / rect.width as f64).round() as i32;
+            draw_grid_label(bgra, out_w, out_h, sx - (text_width(&label) as i32 + 6) / 2, 1, &label);
+        }
+        if py >= rect.y && py < rect.bottom() {
+            let sy = ((py - rect.y) as f64 * out_h as f64 / rect.height as f64).round() as i32;
+            draw_grid_label(bgra, out_w, out_h, 1, sy - 5, &label);
+        }
         g += step;
     }
 }
 
-fn encode(bgra: &[u8], rect: Rect, monitor: Rect, max_width: u32, quality: u8, grid: bool) -> Result<(Vec<u8>, u32, u32, u64)> {
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    (a.x as i64) < b.right() as i64
+        && (b.x as i64) < a.right() as i64
+        && (a.y as i64) < b.bottom() as i64
+        && (b.y as i64) < a.bottom() as i64
+}
+
+fn draw_som_items(bgra: &mut [u8], out_w: u32, out_h: u32, rect: Rect, items: &[crate::ScreenItem]) {
+    if rect.width == 0 || rect.height == 0 || out_w == 0 || out_h == 0 {
+        return;
+    }
+    let mut placed: Vec<Rect> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(clipped) = item.rect.intersect(&rect) else { continue };
+        let sx0 = (((clipped.x - rect.x) as f64 * out_w as f64 / rect.width as f64).floor() as i64)
+            .clamp(0, out_w as i64) as i32;
+        let sy0 = (((clipped.y - rect.y) as f64 * out_h as f64 / rect.height as f64).floor() as i64)
+            .clamp(0, out_h as i64) as i32;
+        let sx1 = (((clipped.right() - rect.x) as f64 * out_w as f64 / rect.width as f64).ceil() as i64)
+            .clamp(0, out_w as i64) as i32;
+        let sy1 = (((clipped.bottom() - rect.y) as f64 * out_h as f64 / rect.height as f64).ceil() as i64)
+            .clamp(0, out_h as i64) as i32;
+        let item_w = (sx1 - sx0).max(1) as u32;
+        let item_h = (sy1 - sy0).max(1) as u32;
+        draw_rect_outline(bgra, out_w, out_h, sx0, sy0, item_w, item_h, [20, 91, 255]);
+
+        let label = (index + 1).to_string();
+        let (badge_w, badge_h) = badge_dimensions(&label);
+        let max_x = (out_w as i64 - badge_w as i64).max(0) as i32;
+        let max_y = (out_h as i64 - badge_h as i64).max(0) as i32;
+        let top = sy0 + 2;
+        let left = sx0 + 2;
+        let bottom = sy1 - badge_h as i32 - 2;
+        let right = sx1 - badge_w as i32 - 2;
+        let raw_positions = [
+            (left, top),
+            (right, top),
+            (left, bottom),
+            (right, bottom),
+            (sx0 + 2, sy0 - badge_h as i32 - 2),
+            (sx0 - badge_w as i32 - 2, sy0 + 2),
+        ];
+        let positions: Vec<(i32, i32)> = raw_positions
+            .iter()
+            .map(|(x, y)| ((*x).clamp(0, max_x), (*y).clamp(0, max_y)))
+            .collect();
+        let mut chosen = positions[0];
+        let mut found = false;
+        for position in positions {
+            let candidate = Rect::new(position.0, position.1, badge_w, badge_h);
+            if !placed.iter().any(|prior| rects_overlap(candidate, *prior)) {
+                chosen = position;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            'search: for y in (0..=max_y).step_by(badge_h.max(1) as usize) {
+                for x in (0..=max_x).step_by(badge_w.max(1) as usize) {
+                    let candidate = Rect::new(x, y, badge_w, badge_h);
+                    if !placed.iter().any(|prior| rects_overlap(candidate, *prior)) {
+                        chosen = (x, y);
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let badge_rect = draw_badge(bgra, out_w, out_h, chosen.0, chosen.1, &label);
+        placed.push(badge_rect);
+    }
+}
+
+fn frame_sig_from(bgra: &[u8], width: u32, height: u32, hash: u64) -> FrameSig {
+    let step = (width as usize / 640).max(1);
+    FrameSig {
+        cols: SIG_COLS,
+        rows: SIG_ROWS,
+        cells: luma_grid(bgra, width, height, SIG_COLS, SIG_ROWS, step),
+        hash,
+    }
+}
+
+fn encode_with_items(
+    bgra: &[u8],
+    rect: Rect,
+    monitor: Rect,
+    max_width: u32,
+    quality: u8,
+    grid: bool,
+    items: &[crate::ScreenItem],
+) -> Result<(Vec<u8>, u32, u32, u64, FrameSig)> {
     let hash = luma_hash(bgra, rect.width, rect.height);
+    let sig = frame_sig_from(bgra, rect.width, rect.height, hash);
     let max_width = max_width.clamp(64, 16384);
     let (out_w, out_h) = if rect.width > max_width {
         let h = (rect.height as f64 * max_width as f64 / rect.width as f64).round().max(1.0) as u32;
@@ -325,6 +610,7 @@ fn encode(bgra: &[u8], rect: Rect, monitor: Rect, max_width: u32, quality: u8, g
     if grid {
         draw_grid(&mut small, out_w, out_h, rect, monitor);
     }
+    draw_som_items(&mut small, out_w, out_h, rect, items);
     if let Some((px, py)) = cursor_position()
         && rect.contains(px, py)
     {
@@ -337,7 +623,7 @@ fn encode(bgra: &[u8], rect: Rect, monitor: Rect, max_width: u32, quality: u8, g
     encoder
         .encode(&small, out_w as u16, out_h as u16, jpeg_encoder::ColorType::Bgra)
         .map_err(|e| EyesError::Encode(e.to_string()))?;
-    Ok((jpeg, out_w, out_h, hash))
+    Ok((jpeg, out_w, out_h, hash, sig))
 }
 
 /// Captures a whole monitor, downscales it to at most `max_width` and draws the pointer.
@@ -348,8 +634,18 @@ pub fn capture(monitor: &Monitor, max_width: u32, quality: u8) -> Result<Frame> 
 /// Captures a whole monitor, optionally drawing a 0..1000 coordinate grid.
 pub fn capture_opts(monitor: &Monitor, max_width: u32, quality: u8, grid: bool) -> Result<Frame> {
     let rect = monitor.rect();
-    let (jpeg, width, height, hash) = with_grab(rect, |px, _, _| encode(px, rect, rect, max_width, quality, grid))??;
-    Ok(Frame { jpeg, width, height, monitor: monitor.clone(), hash })
+    let (jpeg, width, height, hash, sig) =
+        with_grab(rect, |px, _, _| encode_with_items(px, rect, rect, max_width, quality, grid, &[]))??;
+    Ok(Frame { jpeg, width, height, monitor: monitor.clone(), hash, sig: Some(sig) })
+}
+
+/// Captures a monitor and draws numbered badges over the supplied screen items.
+pub fn capture_som(monitor: &Monitor, max_width: u32, quality: u8, grid: bool, items: &[crate::ScreenItem]) -> Result<Frame> {
+    let rect = monitor.rect();
+    let (jpeg, width, height, hash, sig) = with_grab(rect, |px, _, _| {
+        encode_with_items(px, rect, rect, max_width, quality, grid, items)
+    })??;
+    Ok(Frame { jpeg, width, height, monitor: monitor.clone(), hash, sig: Some(sig) })
 }
 
 /// Captures a desktop rectangle (zoom). The rectangle is clipped to its monitor.
@@ -360,10 +656,36 @@ pub fn capture_rect(rect: Rect, max_width: u32, quality: u8) -> Result<Frame> {
 /// Captures a desktop rectangle (zoom), optionally drawing a 0..1000 coordinate grid.
 pub fn capture_rect_opts(rect: Rect, max_width: u32, quality: u8, grid: bool) -> Result<Frame> {
     let monitor = monitor_for(&rect);
+    capture_rect_som_on(&monitor, rect, max_width, quality, grid, &[])
+}
+
+/// Captures a desktop rectangle and draws numbered badges over the supplied screen items.
+pub fn capture_rect_som(
+    rect: Rect,
+    max_width: u32,
+    quality: u8,
+    grid: bool,
+    items: &[crate::ScreenItem],
+) -> Result<Frame> {
+    let monitor = monitor_for(&rect);
+    capture_rect_som_on(&monitor, rect, max_width, quality, grid, items)
+}
+
+/// Captures a desktop rectangle strictly clipped to `monitor`, keeping badge IDs on that monitor.
+pub fn capture_rect_som_on(
+    monitor: &Monitor,
+    rect: Rect,
+    max_width: u32,
+    quality: u8,
+    grid: bool,
+    items: &[crate::ScreenItem],
+) -> Result<Frame> {
     let mrect = monitor.rect();
     let rect = rect.intersect(&mrect).ok_or(EyesError::InvalidRect)?;
-    let (jpeg, width, height, hash) = with_grab(rect, |px, _, _| encode(px, rect, mrect, max_width, quality, grid))??;
-    Ok(Frame { jpeg, width, height, monitor, hash })
+    let (jpeg, width, height, hash, sig) = with_grab(rect, |px, _, _| {
+        encode_with_items(px, rect, mrect, max_width, quality, grid, items)
+    })??;
+    Ok(Frame { jpeg, width, height, monitor: monitor.clone(), hash, sig: Some(sig) })
 }
 
 const GRID_COLS: usize = 48;
@@ -446,6 +768,15 @@ mod tests {
         }
     }
 
+    fn test_sig(px: &[u8], w: u32, h: u32) -> FrameSig {
+        FrameSig {
+            cols: 32,
+            rows: 18,
+            cells: luma_grid(px, w, h, 32, 18, (w as usize / 640).max(1)),
+            hash: luma_hash(px, w, h),
+        }
+    }
+
     #[test]
     fn hash_ignores_caret_and_sees_real_changes() {
         let (w, h) = (1280, 540);
@@ -482,6 +813,62 @@ mod tests {
         draw_pointer(&mut img, 64, 32, 63, 31);
         draw_pointer(&mut img, 64, 32, 500, 500);
         assert_eq!(&img[0..3], &[90, 40, 255]);
+    }
+
+    #[test]
+    fn sig_ignores_caret_and_detects_small_toggle() {
+        let (w, h) = (1920, 1080);
+        let base = canvas(w, h, 40);
+        let a = test_sig(&base, w, h);
+
+        let mut caret = base.clone();
+        fill(&mut caret, w, (300, 300, 2, 18), 255);
+        assert!(!sig_changed(&a, &test_sig(&caret, w, h)));
+
+        let mut checkbox = base.clone();
+        fill(&mut checkbox, w, (600, 300, 24, 24), 120);
+        assert!(sig_changed(&a, &test_sig(&checkbox, w, h)));
+
+        let mut square = base;
+        fill(&mut square, w, (900, 600, 24, 24), 125);
+        assert!(sig_changed(&a, &test_sig(&square, w, h)));
+    }
+
+    #[test]
+    fn patch_ignores_caret_and_detects_focus_ring() {
+        let rect = Rect::new(0, 0, 128, 128);
+        let base = LocalPatch { rect, w: 64, h: 64, luma: vec![40; 64 * 64] };
+
+        let mut caret = base.clone();
+        for y in 10..19 {
+            caret.luma[y * 64 + 10] = 255;
+        }
+        assert!(!patch_changed(&base, &caret));
+
+        let mut focus = base.clone();
+        for y in 20..30 {
+            for x in 20..30 {
+                focus.luma[y * 64 + x] = 255;
+            }
+        }
+        assert!(patch_changed(&base, &focus));
+
+        let mut mismatched = focus;
+        mismatched.rect.x = 1;
+        assert!(!patch_changed(&base, &mismatched));
+    }
+
+    #[test]
+    fn grid_and_badge_stay_in_bounds() {
+        let (w, h) = (64, 32);
+        let rect = Rect::new(0, 0, w, h);
+        let mut img = canvas(w, h, 40);
+        draw_grid(&mut img, w, h, rect, rect);
+        draw_badge(&mut img, w, h, 0, 0, "1");
+        draw_badge(&mut img, w, h, w as i32 - 1, h as i32 - 1, "27");
+        draw_badge(&mut img, w, h, -20, -20, "3");
+        draw_badge(&mut img, w, h, w as i32 + 10, h as i32 + 10, "4");
+        assert!(img.chunks_exact(4).any(|px| px[..3] == [20, 91, 255]));
     }
 
     #[test]

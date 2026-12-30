@@ -3,7 +3,7 @@ import type { Action, Language, Spot, ToolSpec } from "../shared/types.ts";
 
 const target = {
   type: "string",
-  description: "Visible text of the element, copied exactly from the screen, or a short name when it has no text.",
+  description: "Exact visible text of a labeled element, copied from the screen. Omit for unlabeled visual targets when using x, y.",
 };
 const x = { type: "number", description: "Horizontal centre on the latest screen image, 0 (left) to 1000 (right)." };
 const y = { type: "number", description: "Vertical centre on the latest screen image, 0 (top) to 1000 (bottom)." };
@@ -29,7 +29,7 @@ export const TOOLS: ToolSpec[] = [
   },
   {
     name: "click",
-    description: "Move the mouse to an element and click it. Give target and its x, y whenever you can see it.",
+    description: "Move the mouse and click. For labeled controls, pass the exact visible target and x, y. For unlabeled icons, canvases, SVG widgets, sliders, or game board squares, omit target and pass only x, y to avoid target_not_found.",
     parameters: object(
       {
         target,
@@ -38,7 +38,7 @@ export const TOOLS: ToolSpec[] = [
         button: { type: "string", enum: ["left", "right", "middle"] },
         double: { type: "boolean", description: "Double click, e.g. to open a desktop icon or a file." },
       },
-      ["target"],
+      [],
     ),
   },
   {
@@ -144,7 +144,8 @@ export const TOOLS: ToolSpec[] = [
       y: { type: "number", description: "Top edge of the zoom area, 0 to 1000." },
       width: { type: "number" },
       height: { type: "number" },
-      grid: { type: "boolean", description: "Set grid=true when targeting small or unlabeled areas like chessboards, canvases, or icon grids to overlay a 0..1000 coordinate grid." },
+      grid: { type: "boolean", description: "Draw numbered 0..1000 coordinate lines on the image for precise positioning." },
+      som: { type: "boolean", description: "Overlay numbered orange Set-of-Mark badges on interactive elements and return matching id numbers. Use on dense web UIs, menus, and forms." },
     }),
   },
   {
@@ -159,10 +160,8 @@ export const TOOLS: ToolSpec[] = [
   },
   {
     name: "point_at",
-    description: "Show the user where something is, without clicking: highlights it with a short note. Use when they ask where or how.",
-    parameters: object({ target, x, y, note: { type: "string", description: "At most 12 words, in the user's language." } }, [
-      "target",
-    ]),
+    description: "Show the user where something is, without clicking: highlights it with a short note. Use the exact visible target and x, y for labeled controls; omit target and pass only x, y for unlabeled visual targets.",
+    parameters: object({ target, x, y, note: { type: "string", description: "At most 12 words, in the user's language." } }),
   },
   {
     name: "show_guide",

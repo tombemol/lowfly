@@ -20,6 +20,17 @@ const TABS = [
 ] as const satisfies { id: string; name: string; icon: IconName; view: () => React.ReactNode; aliases: string[] }[];
 type TabId = (typeof TABS)[number]["id"];
 
+function LowFlyMark() {
+  return (
+    <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      <rect x="0.5" y="0.5" width="23" height="23" rx="6" fill="#0e131b" stroke="rgba(255,255,255,0.12)" />
+      <path d="M3.8 14.4c.2 1.5 1.2 2.6 2.8 3.1M5.8 12.8c.4 2.4 2 4.1 4.4 4.8" fill="none" stroke="#ff7a3d" strokeWidth="1.5" strokeLinecap="round" />
+      <path d="M5.2 10.8 19 5.3l-5.6 13.5-2.7-5.9-5.5-2.1Z" fill="#ff5b14" />
+      <path d="m10.7 12.9 8.3-7.6-5.6 13.5-2.7-5.9Z" fill="#d94306" />
+    </svg>
+  );
+}
+
 function findTab(name: string | null | undefined): TabId | null {
   const wanted = name?.trim().toLowerCase();
   return TABS.find((tab) => tab.id === wanted || (tab.aliases as readonly string[]).includes(wanted ?? ""))?.id ?? null;
@@ -64,7 +75,7 @@ export function App() {
   return (
     <div className="shell">
       <aside className="sidebar">
-        <p className="brand">LowFly</p>
+        <div className="brand"><LowFlyMark /><span>LowFly</span></div>
         <nav aria-label="Configurações">
           <p className="nav-group">Configurações</p>
           {TABS.filter((t) => t.id !== "memoria" && t.id !== "relatorios").map((t) => (

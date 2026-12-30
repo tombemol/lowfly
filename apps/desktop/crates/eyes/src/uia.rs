@@ -123,15 +123,24 @@ impl Ctx {
         }
     }
 
-    fn elem(&self, el: &IUIAutomationElement, with_value: bool) -> Option<Elem> {
+    fn elem(&self, el: &IUIAutomationElement, with_value: bool, strict: bool) -> Option<Elem> {
         unsafe {
             if el.CachedProcessId().ok()? as u32 == std::process::id() {
                 return None;
             }
             let rect = win::rect_from(el.CachedBoundingRectangle().ok()?)?;
-            let role = role_name(el.CachedControlType().map(|c| c.0).unwrap_or(0));
-            let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
-            let name = clip(name.split_whitespace().collect::<Vec<_>>().join(" "), 160);
+            let control_type = if strict {
+                el.CachedControlType().ok()?.0
+            } else {
+                el.CachedControlType().map(|c| c.0).unwrap_or(0)
+            };
+            let role = role_name(control_type);
+            let raw_name = if strict {
+                el.CachedName().ok()?.to_string()
+            } else {
+                el.CachedName().map(|b| b.to_string()).unwrap_or_default()
+            };
+            let name = clip(raw_name.split_whitespace().collect::<Vec<_>>().join(" "), 160);
             let password = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
             let editable = matches!(role, "edit" | "combobox");
             let value = (with_value && editable && !password)
@@ -157,26 +166,48 @@ impl Ctx {
         }
     }
 
-    /// The element under the point followed by up to four ancestors.
-    pub(crate) fn at_point(&self, x: i32, y: i32) -> Vec<Elem> {
+    /// The element under the point and its ancestors up to the window/desktop root.
+    /// The boolean is true only when traversal reached the root cleanly without UIA errors or truncation.
+    pub(crate) fn at_point(&self, x: i32, y: i32) -> (Vec<Elem>, bool) {
         let mut chain = Vec::new();
+        let mut complete = false;
         unsafe {
+            let root = self.auto.GetRootElement().ok();
             let Ok(mut el) = self.auto.ElementFromPointBuildCache(POINT { x, y }, &self.cache) else {
-                return chain;
+                return (chain, false);
             };
-            for depth in 0..5 {
-                match self.elem(&el, false) {
-                    Some(e) => chain.push(e),
-                    None if depth == 0 => return chain,
-                    None => {}
+            for depth in 0..32 {
+                let Some(e) = self.elem(&el, false, true) else {
+                    return (chain, false);
+                };
+                let role = e.role;
+                chain.push(e);
+                if role == "window" {
+                    complete = true;
+                    break;
+                }
+                if let Some(root) = root.as_ref()
+                    && self.auto.CompareElements(&el, root).is_ok_and(|b| b.as_bool())
+                {
+                    complete = true;
+                    break;
                 }
                 match self.walker.GetParentElementBuildCache(&el, &self.cache) {
-                    Ok(parent) => el = parent,
-                    Err(_) => break,
+                    Ok(parent) => {
+                        if self.auto.CompareElements(&el, &parent).is_ok_and(|b| b.as_bool()) {
+                            complete = true;
+                            break;
+                        }
+                        el = parent;
+                    }
+                    Err(err) => {
+                        complete = depth > 0 && err.code().0 == 0;
+                        break;
+                    }
                 }
             }
         }
-        chain
+        (chain, complete)
     }
 
     fn collect(&self, hwnd: isize, condition: &IUIAutomationCondition, with_value: bool) -> Vec<Elem> {
@@ -193,7 +224,7 @@ impl Ctx {
             out.reserve(count as usize);
             for i in 0..count {
                 if let Ok(el) = found.GetElement(i)
-                    && let Some(e) = self.elem(&el, with_value)
+                    && let Some(e) = self.elem(&el, with_value, false)
                 {
                     out.push(e);
                 }
@@ -225,6 +256,19 @@ impl Ctx {
 
     pub(crate) fn focused(&self) -> Option<Elem> {
         let el = unsafe { self.auto.GetFocusedElementBuildCache(&self.cache_value) }.ok()?;
-        self.elem(&el, true)
+        self.elem(&el, true, false)
+    }
+
+    /// Strict focus lookup for safety guards: fails (`Err(())`) on UIA errors or missing control-type/name metadata.
+    pub(crate) fn focused_strict(&self) -> Result<Option<Elem>, ()> {
+        let el = match unsafe { self.auto.GetFocusedElementBuildCache(&self.cache_value) } {
+            Ok(el) => el,
+            Err(err) => return if err.code().0 == 0 { Ok(None) } else { Err(()) },
+        };
+        let pid = unsafe { el.CachedProcessId().map_err(|_| ())? as u32 };
+        if pid == std::process::id() {
+            return Ok(None);
+        }
+        self.elem(&el, true, true).map(Some).ok_or(())
     }
 }

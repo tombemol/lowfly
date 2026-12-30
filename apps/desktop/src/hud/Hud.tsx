@@ -713,22 +713,26 @@ export function Hud({ engine }: { engine: Engine }) {
                 </IconButton>
               )}
             </div>
+            {phase === "acting" ? <span className="runway" aria-hidden="true" /> : null}
+          </div>
+        )}
+
+        {(running && !typing) || snap.guideActive ? (
+          <div className="hud-chips">
             {running && !typing ? (
               <button type="button" className="model-chip" onClick={() => inTauri && void shell.openSettings("modelo").catch(() => {})} title="Trocar modelo" aria-label={`Modelo ativo: ${modelName}. Abrir configurações de modelo`}>
                 <span className="meta-dot" aria-hidden="true" />
                 <span>{modelName}</span>
               </button>
             ) : null}
-            {phase === "acting" ? <span className="runway" aria-hidden="true" /> : null}
-          </div>
-        )}
-
-        {snap.guideActive ? (
-          <div className="guide-chip" role="status" aria-label="Guia persistente ativo">
-            <span className="guide-chip-label">Mostrando na tela</span>
-            <button type="button" className="guide-dismiss" onClick={() => engine.dismissGuide?.()} aria-label="Dispensar guia" title="Dispensar guia">
-              X
-            </button>
+            {snap.guideActive ? (
+              <div className="guide-chip" role="status" aria-label="Guia persistente ativo">
+                <span className="guide-chip-label">Mostrando na tela</span>
+                <button type="button" className="guide-dismiss" onClick={() => engine.dismissGuide?.()} aria-label="Dispensar guia" title="Dispensar guia">
+                  X
+                </button>
+              </div>
+            ) : null}
           </div>
         ) : null}
 

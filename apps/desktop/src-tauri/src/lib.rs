@@ -95,6 +95,7 @@ fn engine_state(app: AppHandle, phase: String, label: String) {
     let active = !matches!(phase.as_str(), "off" | "error");
     let was = app.state::<Shell>().active.swap(active, Ordering::SeqCst);
     if was != active {
+        app.state::<Shell>().eyes.bump_generation();
         arm(&app, active);
         windows::sync_overlay(&app);
         log::info(if active { "session started" } else { "session ended" });

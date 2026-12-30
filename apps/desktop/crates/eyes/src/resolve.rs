@@ -15,7 +15,7 @@ static UIA_POOL: Pool = Pool::new("lowfly-uia");
 static OCR_POOL: Pool = Pool::new("lowfly-ocr");
 
 enum Msg {
-    AtPoint(Vec<Elem>),
+    AtPoint(Vec<Elem>, bool),
     Found(Vec<Elem>),
     UiaNamed,
     UiaDone,
@@ -154,6 +154,17 @@ fn pick(scene: &Scene, elems: &[Elem]) -> Option<(Hit, f32)> {
     best.map(|(hit, text, _)| (hit, text))
 }
 
+/// Names of clickable non-editable UIA ancestors containing the point, so nested images/labels cannot mask risky buttons
+/// without letting editable inputs trigger false confirmation prompts.
+fn ancestor_names(chain: &[Elem], point: Option<(i32, i32)>) -> Vec<String> {
+    let Some((px, py)) = point else { return Vec::new() };
+    chain
+        .iter()
+        .filter(|e| clickable(e.role) && !e.editable && !e.name.trim().is_empty() && e.rect.contains(px, py))
+        .map(|e| e.name.clone())
+        .collect()
+}
+
 /// The element under the point when it is something one would click.
 fn under_point(scene: &Scene, chain: &[Elem]) -> Option<Hit> {
     let (px, py) = scene.point?;
@@ -211,7 +222,8 @@ fn uia_job(query: Query, deadline: Instant, cancel: Arc<AtomicBool>, tx: Sender<
     let done = uia::with(|ctx| {
         ctx.set_timeouts(remaining(deadline).as_millis() as u32);
         if let Some((x, y)) = query.point {
-            let _ = tx.send(Msg::AtPoint(ctx.at_point(x, y)));
+            let (chain, complete) = ctx.at_point(x, y);
+            let _ = tx.send(Msg::AtPoint(chain, complete));
         }
         let Some(raw) = query.label.as_deref().filter(|l| !l.trim().is_empty()) else { return };
         let windows = win::search_windows(query.point);
@@ -275,6 +287,33 @@ fn ocr_job(point: Option<(i32, i32)>, monitor: Monitor, deadline: Instant, cance
     let _ = tx.send(Msg::OcrDone);
 }
 
+fn verify_resolved_point(
+    hit: &Hit,
+    current_chain: &[Elem],
+    current_checked: bool,
+    current_point: Option<(i32, i32)>,
+    deadline: Instant,
+) -> (Vec<String>, bool) {
+    if current_point == Some((hit.x, hit.y)) && current_checked {
+        return (ancestor_names(current_chain, current_point), true);
+    }
+    let (x, y) = (hit.x, hit.y);
+    let wait = remaining(deadline).max(Duration::from_millis(250));
+    let (tx, rx) = channel();
+    UIA_POOL.submit(move || {
+        let result = uia::with(|ctx| {
+            ctx.set_timeouts(wait.as_millis() as u32);
+            ctx.at_point(x, y)
+        })
+        .unwrap_or_else(|| (Vec::new(), false));
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(wait) {
+        Ok((chain, complete)) => (ancestor_names(&chain, Some((x, y))), complete),
+        Err(_) => (Vec::new(), false),
+    }
+}
+
 /// Finds the pixel for a label and/or a rough point. Never takes longer than `budget`.
 pub fn resolve(query: &Query, budget: Duration) -> Resolution {
     // Keep room for the final scoring pass, so the call itself stays inside the budget.
@@ -305,12 +344,13 @@ pub fn resolve(query: &Query, budget: Duration) -> Resolution {
 
     let mut chain: Vec<Elem> = Vec::new();
     let mut elems: Vec<Elem> = Vec::new();
-    let (mut uia_named, mut uia_done) = (false, false);
+    let (mut uia_named, mut uia_done, mut at_point_checked) = (false, false, false);
     let mut early: Option<Hit> = None;
     while !(uia_done && ocr_done) {
         let Ok(msg) = rx.recv_timeout(remaining(deadline)) else { break };
         match msg {
-            Msg::AtPoint(found) => {
+            Msg::AtPoint(found, complete) => {
+                at_point_checked = complete;
                 chain = found;
                 if label.is_none() {
                     break;
@@ -354,16 +394,24 @@ pub fn resolve(query: &Query, budget: Duration) -> Resolution {
     }
     cancel.store(true, Ordering::Relaxed);
     if let Some(hit) = early {
-        return Resolution { hit: Some(hit), candidates: Vec::new() };
+        let (ancestors, checked) = verify_resolved_point(&hit, &chain, at_point_checked, scene.point, deadline);
+        return Resolution { hit: Some(hit), candidates: Vec::new(), at_point_checked: checked, ancestor_names: ancestors };
     }
     elems.extend(chain.iter().cloned());
     if let Some((hit, _)) = pick(&scene, &elems) {
-        return Resolution { hit: Some(hit), candidates: Vec::new() };
+        let (ancestors, checked) = verify_resolved_point(&hit, &chain, at_point_checked, scene.point, deadline);
+        return Resolution { hit: Some(hit), candidates: Vec::new(), at_point_checked: checked, ancestor_names: ancestors };
     }
+    let ancestors = ancestor_names(&chain, scene.point);
     if has_label {
-        return Resolution { hit: None, candidates: closest_names(&scene, &elems) };
+        return Resolution { hit: None, candidates: closest_names(&scene, &elems), at_point_checked, ancestor_names: ancestors };
     }
-    Resolution { hit: under_point(&scene, &chain).or(query.point.map(raw_point)), candidates: Vec::new() }
+    Resolution {
+        hit: under_point(&scene, &chain).or(query.point.map(raw_point)),
+        candidates: Vec::new(),
+        at_point_checked,
+        ancestor_names: ancestors,
+    }
 }
 
 fn to_item(elem: &Elem, monitor: &Monitor) -> ScreenItem {
@@ -385,7 +433,13 @@ pub(crate) fn compose_screen(uia: &[Elem], ocr: &[Elem], monitor: &Monitor, max_
     let screen = monitor.rect();
     let mut kept: Vec<(&Elem, String, u8)> = Vec::new();
     for e in uia {
-        if !(clickable(e.role) || e.editable) || e.rect.intersect(&screen).is_none() || e.rect.width < 4 || e.rect.height < 4 {
+        let Some(visible) = e.rect.intersect(&screen) else { continue };
+        if !(clickable(e.role) || e.editable)
+            || e.rect.width < 4
+            || e.rect.height < 4
+            || visible.width < 4
+            || visible.height < 4
+        {
             continue;
         }
         let norm = normalize(&e.name);
@@ -402,7 +456,13 @@ pub(crate) fn compose_screen(uia: &[Elem], ocr: &[Elem], monitor: &Monitor, max_
     let named: Vec<(Rect, String)> = uia.iter().map(|e| (e.rect, normalize(&e.name))).filter(|(_, n)| !n.is_empty()).collect();
     for line in ocr {
         let norm = normalize(&line.name);
-        if norm.len() < 2 || line.rect.intersect(&screen).is_none() {
+        let Some(visible) = line.rect.intersect(&screen) else { continue };
+        if norm.len() < 2
+            || line.rect.width < 4
+            || line.rect.height < 4
+            || visible.width < 4
+            || visible.height < 4
+        {
             continue;
         }
         let (cx, cy) = line.rect.center();
@@ -420,7 +480,10 @@ pub(crate) fn compose_screen(uia: &[Elem], ocr: &[Elem], monitor: &Monitor, max_
     kept.sort_by_key(|(e, _, _)| ((e.rect.center().1 - screen.y) / 24, e.rect.x));
     kept.into_iter()
         .map(|(e, _, _)| {
+            let visible = e.rect.intersect(&screen).expect("kept screen item intersects monitor");
             let mut item = to_item(e, monitor);
+            item.rect = visible;
+            (item.x, item.y) = monitor.to_normalized(visible.center().0, visible.center().1);
             if item.name.trim().is_empty() {
                 item.name = e.role.to_string();
             }
@@ -471,6 +534,24 @@ pub fn read_screen(max_items: usize, budget: Duration) -> Vec<ScreenItem> {
     }
     cancel.store(true, Ordering::Relaxed);
     compose_screen(&uia_elems, &ocr_lines, &monitor, max_items)
+}
+
+/// Strict focused-element lookup: returns `Err(())` if UIA times out or omits name/control-type metadata.
+pub fn focused_checked() -> Result<Option<ScreenItem>, ()> {
+    let (tx, rx) = channel();
+    UIA_POOL.submit(move || {
+        let found = uia::with(|ctx| {
+            ctx.set_timeouts(400);
+            ctx.focused_strict()
+        })
+        .unwrap_or(Err(()));
+        let _ = tx.send(found);
+    });
+    let maybe_elem = rx.recv_timeout(Duration::from_millis(450)).map_err(|_| ())??;
+    Ok(maybe_elem.map(|elem| {
+        let monitor = monitor_for(&elem.rect);
+        to_item(&elem, &monitor)
+    }))
 }
 
 /// The element with keyboard focus. `value` is never returned for password fields.
@@ -655,6 +736,8 @@ mod tests {
         let chain = [el("", "text", 110, 100, 20, 10), el("Entrar", "button", 90, 92, 80, 34), el("", "pane", 0, 0, 2560, 1080)];
         let hit = under_point(&scene, &chain).unwrap();
         assert_eq!((hit.source, hit.x, hit.y), (Source::Uia, 130, 109));
+        let names = ancestor_names(&chain, scene.point);
+        assert!(names.contains(&"Entrar".to_string()));
         assert!(under_point(&scene, &chain[2..]).is_none());
         let names: Vec<Elem> = (0..20).map(|i| el(&format!("Item {i}"), "button", i * 50, 0, 40, 20)).collect();
         let listed = closest_names(&scene, &names);

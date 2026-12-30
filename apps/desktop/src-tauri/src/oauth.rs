@@ -51,10 +51,12 @@ pub struct ChatGptAuthStatus {
 #[serde(rename_all = "snake_case")]
 pub enum ChatGptAuthState {
     Disconnected,
+    #[allow(dead_code)]
     Checking,
     Connected,
     Expired,
     ReconnectRequired,
+    #[allow(dead_code)]
     TemporaryFailure,
 }
 

@@ -160,6 +160,43 @@ pub(crate) fn parse(chord: &str) -> Result<Chord> {
     Ok(out)
 }
 
+/// Number of non-modifier keys parsed by the real chord parser (used to refuse multi-key sequences like "tab enter").
+pub fn non_modifier_count(text: &str) -> Result<usize> {
+    Ok(parse(text)?.keys.len())
+}
+
+/// Risk class derived from the actual parsed virtual keys (never substring guessing like "back space").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChordClass {
+    DeleteForGood,
+    Activate,
+    Other,
+}
+
+pub fn classify_chord(text: &str) -> Result<ChordClass> {
+    let parsed = parse(text)?;
+    let has_shift = parsed
+        .modifiers
+        .iter()
+        .any(|vk| matches!(*vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT));
+    let has_other_mod = parsed.modifiers.iter().any(|vk| {
+        matches!(
+            *vk,
+            VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN
+        )
+    });
+    if has_shift && parsed.keys.contains(&Key::Vk(VK_DELETE)) {
+        return Ok(ChordClass::DeleteForGood);
+    }
+    if parsed.keys.contains(&Key::Vk(VK_RETURN)) && (!has_shift || has_other_mod || parsed.keys.len() > 1) {
+        return Ok(ChordClass::Activate);
+    }
+    if parsed.keys.contains(&Key::Vk(VK_SPACE)) && !has_other_mod {
+        return Ok(ChordClass::Activate);
+    }
+    Ok(ChordClass::Other)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

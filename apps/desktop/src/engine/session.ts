@@ -62,6 +62,7 @@ const PRE_READY_MAX = 25;
 
 const plain = (text: string) =>
   text
+    .replace(/[\u2018\u2019\u201B\u02BC]/g, "'")
     .normalize("NFD")
     .replace(/\p{M}/gu, "")
     .toLowerCase()
@@ -70,11 +71,12 @@ const plain = (text: string) =>
     .trim();
 
 const NO =
-  /\b(nao|cancela|cancelar|cancele|espera|perai|desiste|stop|cancel|do not|don't|dont|wait)\b|^no$|\bno (don't|stop|wait)\b|\bdeixa (pra la|para la|quieto|isso|assim)\b|^deixa$|^(para|pare|parar)( (tudo|isso|ai|agora|com isso|por favor))?$|\bpara (tudo|isso|ai|agora|com isso)\b/;
+  /\b(nao|cancela|cancelar|cancele|espera|perai|desiste|nunca|jamais|recuso|stop|cancel|do not|don't|dont|did not|didn't|didnt|haven't|havent|hasn't|hasnt|hadn't|hadnt|won't|wont|wouldn't|wouldnt|shouldn't|shouldnt|couldn't|couldnt|isn't|isnt|aren't|arent|not|cannot|can't|cant|never|nope|refuse|deny|decline|wait)\b|^no$|(?:\b(?:actually|wait|please|oh|ok|okay|yeah|yes|hmm|uh|um|but|and|sorry|hey)\s+no\b)|\bno (?:don't|dont|stop|wait|cancel|i|never|not|thanks|thank you|way|please)\b|\bdeixa (pra la|para la|quieto|isso|assim)\b|^deixa$|^(para|pare|parar)( (tudo|isso|ai|agora|com isso|por favor))?$|\bpara (tudo|isso|ai|agora|com isso)\b/;
 const YES =
   /\b(sim|pode|confirmo|confirma|confirmar|manda|mandar|envia|enviar|vai|isso|claro|ok|okay|beleza|bora|faz|faca|yes|yeah|yep|sure|go ahead|do it|si|dale)\b/;
-/** Money needs an explicit affirmative, never a question or bare mention of paying. */
-const YES_PAY = /\b(sim|confirmo|confirma|confirmar|pode pagar|yes|confirm|approve|go ahead)\b/;
+/** Money requires a standalone anchored affirmative phrase (never negated clauses containing "yes"/"approve"). */
+const YES_PAY =
+  /^(?:sim|confirmo|confirma|confirmar|pode pagar|yes|yes please|confirm|approve|go ahead|sim pode pagar|sim confirmo)(?: (?:por favor|please|agora|now|pode pagar|confirmo|confirm))?$/;
 
 /** Words that correct the command instead of stopping it. */
 const FIX = /\b(errado|errei|na verdade|quer dizer|melhor nao|volta|corrige|outra coisa|wrong|actually|i mean)\b/;
@@ -85,12 +87,17 @@ export function wantsStop(text: string): boolean {
   return said !== "" && (NO.test(said) || FIX.test(said));
 }
 
+const saidCancelOnly = (text: string): boolean => {
+  const said = plain(text);
+  return said !== "" && NO.test(said);
+};
+
 /** Spoken answer to a confirmation. null = the user is talking about something else. */
 export function spokenAnswer(text: string, kind: ConfirmRequest["kind"] = "other"): boolean | null {
   const said = plain(text);
   if (!said) return null;
   if (NO.test(said)) return false;
-  if (kind === "pay" && text.trim().endsWith("?")) return null;
+  if (kind === "pay" && text.includes("?")) return null;
   return (kind === "pay" ? YES_PAY : YES).test(said) ? true : null;
 }
 
@@ -211,6 +218,9 @@ export function createEngineWith(deps: Deps): Engine {
   let voice = false;
   let framing = false;
   let lastFrameAt = 0;
+  let turnInFlight = false;
+  let turnConfirmId: string | null = null;
+  const utteranceConfirm = new Map<string, string | null>();
 
   const set = (patch: Partial<EngineSnapshot>) => {
     let changed = false;
@@ -264,21 +274,22 @@ export function createEngineWith(deps: Deps): Engine {
     const mine = epoch;
     try {
       const frame = await shell.observe({ ...frameOptions(), ifChanged: !force });
+      if (mine !== epoch || !brain) return;
       if (frame.changed) {
         loop.resetLastAction();
-        if (mine === epoch && brain && frame.jpeg) {
+        if (frame.jpeg) {
           frameCounter += 1;
           currentFrameTag = `f${frameCounter}`;
         }
       }
-      if (mine === epoch && brain && frame.jpeg) {
+      if (frame.jpeg) {
         lastFrameAt = Date.now();
         brain.sendFrame(frame.jpeg);
       }
     } catch (error) {
       log("warn", `observe: ${String(error)}`);
     } finally {
-      framing = false;
+      if (mine === epoch) framing = false;
     }
   }
 
@@ -310,6 +321,8 @@ export function createEngineWith(deps: Deps): Engine {
     }
     if (!voice && loudChunks >= 3) {
       voice = true;
+      turnInFlight = true;
+      turnConfirmId = pending?.request.id ?? null;
       lastActivity = Date.now();
       // The user started talking: make sure the model sees what they see. Hold a running countdown.
       if (ready && !working) void showScreen();
@@ -423,6 +436,7 @@ export function createEngineWith(deps: Deps): Engine {
           confirmRejected = false;
           if (classifyTool(call.name) === "mutate") ranMutation = true;
           const result = await perform(call);
+          if (mine !== epoch || !brain) return;
           // Set by tests/live/app.ts only.
           (globalThis as { lowflyTrace?: unknown[] }).lowflyTrace?.push({ name: call.name, args: call.args, output: result.output });
           results.push(result);
@@ -461,12 +475,16 @@ export function createEngineWith(deps: Deps): Engine {
         if (!last.image && !memoryOnly) {
           try {
             const frame = await shell.observe(frameOptions());
+            if (mine !== epoch || !brain) return;
             if (frame.changed) {
               loop.resetLastAction();
               frameCounter += 1;
               currentFrameTag = `f${frameCounter}`;
             }
-            if (frame.jpeg) last.image = frame.jpeg;
+            if (frame.jpeg) {
+              last.image = frame.jpeg;
+              last.fullFrame = true;
+            }
             lastFrameAt = Date.now();
           } catch (error) {
             log("warn", `observe: ${String(error)}`);
@@ -499,12 +517,12 @@ export function createEngineWith(deps: Deps): Engine {
     const stopped = stopAsked;
     try {
       const frame = await shell.observe(frameOptions());
+      if (mine !== epoch || !brain) return;
       if (frame.changed) {
         loop.resetLastAction();
         frameCounter += 1;
         currentFrameTag = `f${frameCounter}`;
       }
-      if (mine !== epoch || !brain) return;
       if (frame.jpeg) {
         lastFrameAt = Date.now();
         brain.sendFrame(frame.jpeg);
@@ -522,8 +540,10 @@ export function createEngineWith(deps: Deps): Engine {
   }
 
   async function perform(call: ToolCall): Promise<ToolResult> {
-    const answer = (output: Record<string, unknown>, image?: string): ToolResult =>
-      image ? { id: call.id, name: call.name, output, image } : { id: call.id, name: call.name, output };
+    const answer = (output: Record<string, unknown>, image?: string, fullFrame?: boolean): ToolResult =>
+      image
+        ? { id: call.id, name: call.name, output, image, ...(fullFrame ? { fullFrame: true } : {}) }
+        : { id: call.id, name: call.name, output };
     steps += 1;
     lastActivity = Date.now();
     if (steps > MAX_STEPS)
@@ -631,7 +651,13 @@ export function createEngineWith(deps: Deps): Engine {
       let result = await shell.act(config.confirm === "never" ? { ...action, approved: true } : action);
       // The session ended while the hands were busy: never ask or act for a session that is gone.
       if (mine !== epoch) return answer({ ok: false, detail: "The session ended." });
-      if (result.risk) {
+      let attempts = 0;
+      while (result.risk) {
+        if (attempts >= 3) {
+          historyAction.status = "cancelled";
+          return answer({ ok: false, detail: "The target kept changing risk while confirming. Nothing was done." });
+        }
+        attempts += 1;
         totals.confirmations += 1;
         record("confirmation_requested");
         // The call was withdrawn before the question came up: nobody is waiting for it, so nothing risky starts.
@@ -639,7 +665,9 @@ export function createEngineWith(deps: Deps): Engine {
           historyAction.status = "cancelled";
           return answer({ ok: false, detail: "Not done: it needs the user's approval and you were interrupted first. Ask again if they still want it." });
         }
-        const yes = await confirm(call, result.risk, action);
+        const risk = result.risk;
+        const yes = await confirm(call, risk, action);
+        if (mine !== epoch) return answer({ ok: false, detail: "The session ended." });
         if (!yes) {
           totals.confirmationRejections += 1;
           record("confirmation_rejected");
@@ -647,9 +675,22 @@ export function createEngineWith(deps: Deps): Engine {
           historyAction.status = "cancelled";
           return answer({ ok: false, detail: "The user cancelled this action. Do not retry it. Wait for what they want next." });
         }
-        result = await shell.act({ ...action, approved: true });
-        record("confirmation_approved");
-        if (result.ok) justDone = { key, at: Date.now(), output: report(result) };
+        result = await shell.act({
+          ...action,
+          ...(action.kind === "key" && result.completedRepeats ? { skipRepeats: result.completedRepeats } : {}),
+          approved: true,
+          approvedRisk: {
+            kind: risk.kind,
+            label: risk.label,
+            ...(risk.targetId ? { targetId: risk.targetId } : {}),
+            ...(result.hit ? { x: result.hit.x, y: result.hit.y } : {}),
+          },
+        });
+        if (mine !== epoch) return answer({ ok: false, detail: "The session ended." });
+        if (!result.risk) {
+          record("confirmation_approved");
+          if (result.ok) justDone = { key, at: Date.now(), output: report(result) };
+        }
       }
       if (action.kind === "system" && action.action === "lock" && result.ok) {
         later(() => mine === epoch && stop(), 1200);
@@ -669,6 +710,7 @@ export function createEngineWith(deps: Deps): Engine {
       if (action.kind !== "highlight" && action.kind !== "wait" && call.name !== "recall_memory" && call.name !== "save_memory" && call.name !== "show_guide") {
         try {
           const frame = await shell.observe(frameOptions());
+          if (mine !== epoch || !brain) return answer({ ok: false, detail: "The session ended." });
           if (frame.changed) {
             loop.resetLastAction();
             frameCounter += 1;
@@ -701,8 +743,9 @@ export function createEngineWith(deps: Deps): Engine {
 
   async function look(
     call: ToolCall,
-    answer: (output: Record<string, unknown>, image?: string) => ToolResult,
+    answer: (output: Record<string, unknown>, image?: string, fullFrame?: boolean) => ToolResult,
   ): Promise<ToolResult> {
+    const mine = epoch;
     set({ action: describe("look", config.language) });
     refresh();
     const read = (name: string) => {
@@ -724,10 +767,31 @@ export function createEngineWith(deps: Deps): Engine {
     }
     const zoom = x !== null && y !== null && width && height && (width < 900 || height < 900);
     try {
-      const [items, frame] = await Promise.all([
-        shell.readScreen(70),
-        shell.observe({ ...(zoom ? { region: { x: x!, y: y!, width: width!, height: height! }, maxWidth: 1280, quality: 82 } : frameOptions()), grid: Boolean(call.args.grid) }),
-      ]);
+      const som = Boolean(call.args.som);
+      const options: ObserveOptions = {
+        ...(zoom ? { region: { x: x!, y: y!, width: width!, height: height! }, maxWidth: 1280, quality: 82 } : frameOptions()),
+        grid: Boolean(call.args.grid),
+        som,
+      };
+      let frame: Awaited<ReturnType<typeof shell.observe>>;
+      let items: string[];
+      if (som) {
+        frame = await shell.observe(options);
+        if (mine !== epoch) return answer({ ok: false, detail: "The session ended." });
+        items = (frame.items ?? []).map((item) =>
+          item.id
+            ? `[${item.id}] ${item.role} "${item.name}" (${Math.round(item.x)},${Math.round(item.y)})`
+            : `${item.role} "${item.name}" (${Math.round(item.x)},${Math.round(item.y)})`,
+        );
+      } else {
+        const [screenItems, observedFrame] = await Promise.all([
+          shell.readScreen(70),
+          shell.observe(options),
+        ]);
+        if (mine !== epoch) return answer({ ok: false, detail: "The session ended." });
+        frame = observedFrame;
+        items = screenItems.map((item) => `${item.role} "${item.name}" (${Math.round(item.x)},${Math.round(item.y)})`);
+      }
       if (frame.changed) {
         loop.resetLastAction();
         frameCounter += 1;
@@ -739,9 +803,10 @@ export function createEngineWith(deps: Deps): Engine {
           detail: zoom
             ? "Zoomed image attached. x and y in later calls still refer to the full screen."
             : "Fresh screen attached.",
-          items: items.map((item) => `${item.role} "${item.name}" (${Math.round(item.x)},${Math.round(item.y)})`),
+          items,
         },
         frame.jpeg ?? undefined,
+        !zoom,
       );
     } catch (error) {
       return answer({ ok: false, detail: String(error) });
@@ -780,6 +845,10 @@ export function createEngineWith(deps: Deps): Engine {
     userActive = false;
     answeredAt = 0;
     voice = false;
+    framing = false;
+    turnInFlight = false;
+    turnConfirmId = null;
+    utteranceConfirm.clear();
     micLevel = 0;
     lingerUntil = 0;
     awaitingUntil = 0;
@@ -869,6 +938,11 @@ export function createEngineWith(deps: Deps): Engine {
       sttHints,
       playedMs: (itemId) => player?.playedMs?.(itemId) ?? null,
       onVoiceMetric: (kind, durationMs, code) => record(kind, code, { durationMs: Math.round(durationMs) }),
+      onDisconnect: (reason) => {
+        if (mine !== epoch) return;
+        totals.disconnects += 1;
+        record("socket_closed", reason);
+      },
       events: {
         ready() {
           if (mine !== epoch) return;
@@ -883,15 +957,26 @@ export function createEngineWith(deps: Deps): Engine {
           if (first) {
             player?.chime("on");
             void showScreen(true).then(() => {
-              for (const text of waitingTexts.splice(0)) brain?.sendText(text);
+              if (mine !== epoch || !brain) return;
+              for (const text of waitingTexts.splice(0)) brain.sendText(text);
             });
           }
           refresh();
         },
-        userSpeaking(speaking) {
+        userSpeaking(speaking, utteranceId) {
           if (mine !== epoch) return;
           lastActivity = Date.now();
           if (speaking) {
+            if (utteranceId) {
+              if (utteranceConfirm.size >= 32) {
+                const oldest = utteranceConfirm.keys().next().value;
+                if (oldest !== undefined) utteranceConfirm.delete(oldest);
+              }
+              utteranceConfirm.set(utteranceId, pending?.request.id ?? null);
+            } else if (!turnInFlight) {
+              turnInFlight = true;
+              turnConfirmId = pending?.request.id ?? null;
+            }
             record("user_speech_detected");
             if (tts?.busy || player?.playing) {
               if (tts) tts.clear();
@@ -901,7 +986,7 @@ export function createEngineWith(deps: Deps): Engine {
           if (!speaking) awaitingUntil = Date.now() + 6000;
           refresh();
         },
-        userText(text, final) {
+        userText(text, final, utteranceId) {
           if (mine !== epoch) return;
           lastActivity = Date.now();
           if (final) {
@@ -922,17 +1007,42 @@ export function createEngineWith(deps: Deps): Engine {
               void shell.actCancel().catch(() => {});
             }
           }
-          if (pending) {
-            const item = pending;
-            const said = spokenAnswer(text, item.request.kind);
-            if (said === false || (said === true && final)) item.settle(said);
-            else if (said === true && item.request.kind !== "pay") {
-              // "pode..." may still become "pode cancelar"; payments always wait for a final explicit yes.
-              if (item.timer) clearTimeout(item.timer);
-              item.timer = setTimeout(() => item.settle(true), 900);
+          const expectsUtteranceId = Boolean(brain?.usesUtteranceIds);
+          let boundConfirmId: string | null;
+          if (utteranceId) {
+            if (!utteranceConfirm.has(utteranceId)) {
+              if (utteranceConfirm.size >= 32) {
+                const oldest = utteranceConfirm.keys().next().value;
+                if (oldest !== undefined) utteranceConfirm.delete(oldest);
+              }
+              // When the provider supports speech_started IDs, an unseen delta/final cannot bind retroactively to a new prompt.
+              utteranceConfirm.set(utteranceId, expectsUtteranceId || final ? null : (pending?.request.id ?? null));
             }
-            // Something else was asked: the old action is off the table.
+            boundConfirmId = utteranceConfirm.get(utteranceId) ?? null;
+            if (final) utteranceConfirm.delete(utteranceId);
+          } else if (expectsUtteranceId) {
+            boundConfirmId = null;
+          } else {
+            if (!final && !turnInFlight) {
+              turnInFlight = true;
+              turnConfirmId = pending?.request.id ?? null;
+            }
+            boundConfirmId = turnInFlight ? turnConfirmId : (pending?.request.id ?? null);
+          }
+          if (final) {
+            turnInFlight = false;
+            turnConfirmId = null;
+          }
+          const bareNoPartial = !final && plain(text) === "no";
+          if (pending && boundConfirmId === pending.request.id) {
+            const item = pending;
+            const said = bareNoPartial ? null : spokenAnswer(text, item.request.kind);
+            // Spoken cancellations fire immediately; spoken approvals always require a final transcript
+            // bound to the confirmation that was already active when this utterance began.
+            if (said === false || (said === true && final)) item.settle(said);
             else if (final && item.withdrawn) item.settle(false);
+          } else if (pending && !bareNoPartial && saidCancelOnly(text)) {
+            pending.settle(false);
           }
           if (final) steps = 0;
         },
@@ -963,6 +1073,8 @@ export function createEngineWith(deps: Deps): Engine {
         },
         interrupted() {
           if (mine !== epoch) return;
+          turnInFlight = false;
+          turnConfirmId = null;
           if (tts) tts.clear();
           else player?.clear();
           refresh();
@@ -1068,6 +1180,10 @@ export function createEngineWith(deps: Deps): Engine {
     if (!brain) return;
     finalizeReport("reconfigured");
     shutdown();
+    const mine = epoch;
+    // Drop through "off" so native Eyes bumps generation and rejects delayed captures from the old session.
+    await shell.engineState("off", "").catch(() => {});
+    if (mine !== epoch) return;
     await start();
   }
 
@@ -1200,7 +1316,10 @@ export function createEngineWith(deps: Deps): Engine {
       else player?.clear();
       awaitingUntil = Date.now() + 6000;
       refresh();
-      void showScreen().then(() => brain?.sendText(text));
+      const mine = epoch;
+      void showScreen().then(() => {
+        if (mine === epoch && brain) brain.sendText(text);
+      });
     },
     dismissGuide() {
       set({ guideActive: false, overlayMode: "act" });

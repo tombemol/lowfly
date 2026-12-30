@@ -246,6 +246,23 @@ pub fn list() -> Vec<WindowInfo> {
     handles().into_iter().map(|hwnd| info(hwnd, front)).collect()
 }
 
+/// Root top-level window actually sitting under physical desktop pixel `(x, y)`,
+/// including owned dialogs and tool windows excluded from Alt+Tab `list()`.
+pub fn root_hwnd_at(x: i32, y: i32) -> Option<isize> {
+    unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.is_invalid() {
+            return None;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let hwnd = if root.is_invalid() { hit } else { root };
+        if hwnd.is_invalid() || pid_of(hwnd) == std::process::id() {
+            return None;
+        }
+        Some(hwnd.0 as isize)
+    }
+}
+
 /// The window that receives the keyboard. `None` for the desktop, the taskbar and our own windows.
 pub fn foreground() -> Option<WindowInfo> {
     let front = unsafe { GetForegroundWindow() };

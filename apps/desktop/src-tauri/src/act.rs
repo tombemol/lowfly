@@ -29,6 +29,17 @@ pub struct Spot {
     pub y: Option<f64>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+pub struct ApprovedRisk {
+    pub kind: String,
+    pub label: String,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub target_id: Option<String>,
+}
+
 /// Every kind of `Action` in one struct; `kind` says which fields matter.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -57,6 +68,8 @@ pub struct Action {
     pub persist: bool,
     pub ms: Option<f64>,
     pub approved: bool,
+    pub approved_risk: Option<ApprovedRisk>,
+    pub skip_repeats: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -69,12 +82,20 @@ pub struct HitInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Risk {
     pub kind: &'static str,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ActResult {
     pub ok: bool,
     pub detail: String,
@@ -87,6 +108,8 @@ pub struct ActResult {
     pub yielded: bool,
     pub changed: bool,
     pub risk: Option<Risk>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub completed_repeats: u32,
     pub ms: u64,
 }
 
@@ -204,18 +227,40 @@ pub enum KeyRisk {
     DeleteForGood,
 }
 
-/// Enter in any form except Shift+Enter (a new line), and Shift+Delete.
+/// Enter (except Shift+Enter), plain Space (activates focused buttons), and Shift+Delete.
+/// Uses the real chord parser under `native` so aliases like "back space" never trigger Enter/Space risk.
 #[cfg_attr(not(feature = "native"), allow(dead_code))]
 pub fn key_risk(chord: &str) -> Option<KeyRisk> {
-    // Any separator and spelling the hands accept: "ctrl enter", "shift-del", "entrar".
-    let chord = words(chord);
-    let keys: Vec<&str> = chord.split_whitespace().collect();
-    let shift = keys.contains(&"shift");
-    if shift && keys.iter().any(|k| matches!(*k, "delete" | "del" | "deletar")) {
-        return Some(KeyRisk::DeleteForGood);
+    #[cfg(feature = "native")]
+    {
+        return match lowfly_hands::classify_chord(chord).ok()? {
+            lowfly_hands::ChordClass::DeleteForGood => Some(KeyRisk::DeleteForGood),
+            lowfly_hands::ChordClass::Activate => Some(KeyRisk::Enter),
+            lowfly_hands::ChordClass::Other => None,
+        };
     }
-    let enter = keys.iter().any(|k| matches!(*k, "enter" | "return" | "entrar"));
-    (enter && (!shift || keys.len() > 2)).then_some(KeyRisk::Enter)
+    #[cfg(not(feature = "native"))]
+    {
+        let chord = words(chord);
+        let keys: Vec<&str> = chord.split_whitespace().collect();
+        let shift = keys.contains(&"shift");
+        if shift && keys.iter().any(|k| matches!(*k, "delete" | "del" | "deletar")) {
+            return Some(KeyRisk::DeleteForGood);
+        }
+        let enter = keys.iter().any(|k| matches!(*k, "enter" | "return" | "entrar"));
+        if enter && (!shift || keys.len() > 2) {
+            return Some(KeyRisk::Enter);
+        }
+        let space = keys.iter().any(|k| matches!(*k, "space" | "espaco" | "spacebar"));
+        let ctrl_alt_win = keys.iter().any(|k| {
+            matches!(
+                *k,
+                "ctrl" | "control" | "ctl" | "controle" | "alt" | "option" | "altgr" | "win" | "windows" | "super"
+                    | "cmd" | "command" | "meta"
+            )
+        });
+        (space && !ctrl_alt_win).then_some(KeyRisk::Enter)
+    }
 }
 
 // ---------------------------------------------------------------- queue
