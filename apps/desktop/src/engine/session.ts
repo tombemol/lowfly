@@ -156,8 +156,9 @@ export function createEngineWith(deps: Deps): Engine {
   let events: DiagnosticEvent[] = [];
 
   function emptyTotals(): SessionReportTotals {
-    return { turns: 0, actions: 0, actionFailures: 0, actionCancellations: 0, pointFallbacks: 0, unchangedActions: 0, confirmations: 0, confirmationRejections: 0, takeovers: 0, disconnects: 0, memoryRecalls: 0, memorySaves: 0, inputTokens: 0, outputTokens: 0, estimatedUsd: null, droppedEvents: 0 };
+    return { turns: 0, actions: 0, actionFailures: 0, actionCancellations: 0, pointFallbacks: 0, coordinateClicks: 0, unchangedActions: 0, confirmations: 0, confirmationRejections: 0, takeovers: 0, disconnects: 0, memoryRecalls: 0, memorySaves: 0, inputTokens: 0, outputTokens: 0, estimatedUsd: null, droppedEvents: 0 };
   }
+  const speakEnabled = (c: AppConfig) => c.responseMode !== "text" && c.voiceReplies !== "off";
   function record(
     kind: DiagnosticEvent["kind"],
     code?: string,
@@ -180,6 +181,7 @@ export function createEngineWith(deps: Deps): Engine {
   const withdrawn = new Set<string>();
   let working = false;
   let runningId: string | null = null;
+  let runningKind: string | null = null;
   let pending: Pending | null = null;
   let steps = 0;
   let userActive = false;
@@ -200,6 +202,8 @@ export function createEngineWith(deps: Deps): Engine {
   let saidOver = "";
   /** The running action was cut by a stop word or a correction. */
   let stopAsked = false;
+  /** An active wait was cancelled by the provider without implying the user asked to stop the task. */
+  let waitCancelled = false;
   /** One-shot timers of this session. shutdown() clears them all. */
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const later = (run: () => void, ms: number) => {
@@ -431,8 +435,10 @@ export function createEngineWith(deps: Deps): Engine {
             continue;
           }
           runningId = call.id;
+          runningKind = null;
           saidOver = "";
           stopAsked = false;
+          waitCancelled = false;
           confirmRejected = false;
           if (classifyTool(call.name) === "mutate") ranMutation = true;
           const result = await perform(call);
@@ -441,6 +447,7 @@ export function createEngineWith(deps: Deps): Engine {
           (globalThis as { lowflyTrace?: unknown[] }).lowflyTrace?.push({ name: call.name, args: call.args, output: result.output });
           results.push(result);
           runningId = null;
+          runningKind = null;
           if (confirmRejected) {
             batchAborted = true;
             runnable.push(...queue.splice(0));
@@ -501,6 +508,7 @@ export function createEngineWith(deps: Deps): Engine {
       if (mine === epoch) {
         working = false;
         runningId = null;
+        runningKind = null;
         lingerUntil = Date.now() + LINGER_MS;
         refresh();
         if (queue.length) void pump();
@@ -647,6 +655,11 @@ export function createEngineWith(deps: Deps): Engine {
     };
     if (currentTurn) currentTurn.actions.push(historyAction);
     const beforeFrameId = currentFrameTag;
+    const hadTarget =
+      action.kind === "drag"
+        ? Boolean(action.from.target?.trim())
+        : "target" in action && typeof action.target === "string" && action.target.trim().length > 0;
+    runningKind = action.kind;
     try {
       let result = await shell.act(config.confirm === "never" ? { ...action, approved: true } : action);
       // The session ended while the hands were busy: never ask or act for a session that is gone.
@@ -696,17 +709,23 @@ export function createEngineWith(deps: Deps): Engine {
         later(() => mine === epoch && stop(), 1200);
       }
       log("info", `${call.name} ok=${result.ok} source=${result.hit?.source ?? "-"} ms=${result.ms}`);
-      if (result.hit?.source === "point") totals.pointFallbacks += 1;
+      if (result.hit?.source === "point") {
+        if (hadTarget) totals.pointFallbacks += 1;
+        else if (action.kind === "click" || action.kind === "type") {
+          totals.coordinateClicks = (totals.coordinateClicks ?? 0) + 1;
+        }
+      }
       record(result.ok ? "action_succeeded" : "action_failed", toolCode, {
         source: result.hit?.source ?? "-",
         durationMs: Math.round(result.ms),
         changed: result.changed,
       });
       if (!result.ok) totals.actionFailures += 1;
-      if (result.ok && !result.changed) totals.unchangedActions += 1;
+      const expectsChange = action.kind !== "highlight" && action.kind !== "wait";
+      if (result.ok && !result.changed && expectsChange) totals.unchangedActions += 1;
       if (call.name === "show_guide" && result.ok) set({ guideActive: true, overlayMode: "show" });
-      if (currentTurn) historyAction.status = !result.ok ? "failed" : result.changed ? "ok" : "unchanged";
-      if (result.ok && !result.changed && action.kind !== "highlight" && action.kind !== "wait") record("action_unverified", toolCode);
+      if (currentTurn) historyAction.status = !result.ok ? "failed" : !expectsChange || result.changed ? "ok" : "unchanged";
+      if (result.ok && !result.changed && expectsChange) record("action_unverified", toolCode);
       if (action.kind !== "highlight" && action.kind !== "wait" && call.name !== "recall_memory" && call.name !== "save_memory" && call.name !== "show_guide") {
         try {
           const frame = await shell.observe(frameOptions());
@@ -726,6 +745,8 @@ export function createEngineWith(deps: Deps): Engine {
       record("action_failed", toolCode);
       if (currentTurn) historyAction.status = "failed";
       return answer({ ok: false, detail: String(error) });
+    } finally {
+      if (mine === epoch && runningId === call.id) runningKind = null;
     }
   }
 
@@ -842,6 +863,7 @@ export function createEngineWith(deps: Deps): Engine {
     preReady = [];
     working = false;
     runningId = null;
+    runningKind = null;
     userActive = false;
     answeredAt = 0;
     voice = false;
@@ -857,6 +879,7 @@ export function createEngineWith(deps: Deps): Engine {
     confirmRejected = false;
     saidOver = "";
     stopAsked = false;
+    waitCancelled = false;
     for (const timer of timers) clearTimeout(timer);
     timers.clear();
     if (phaseTimer) clearTimeout(phaseTimer);
@@ -1057,7 +1080,7 @@ export function createEngineWith(deps: Deps): Engine {
           if (mine !== epoch) return;
           awaitingUntil = 0;
           lastActivity = Date.now();
-          if (config.voiceReplies === "off") return;
+          if (!speakEnabled(config)) return;
           player?.enqueue(pcm);
           refresh();
         },
@@ -1065,7 +1088,7 @@ export function createEngineWith(deps: Deps): Engine {
           if (mine !== epoch) return;
           awaitingUntil = 0;
           lastActivity = Date.now();
-          if (config.voiceReplies !== "off") {
+          if (speakEnabled(config)) {
             if (tts) tts.speak(text);
             else player?.speak(text, config.language);
           }
@@ -1090,10 +1113,16 @@ export function createEngineWith(deps: Deps): Engine {
         },
         toolCancelled(ids) {
           if (mine !== epoch) return;
-          for (const id of ids) withdrawn.add(id);
-          totals.actionCancellations += ids.length;
-          if (ids.length) record("action_cancelled");
-          if (pending && ids.includes(pending.callId)) {
+          const freshIds = [...new Set(ids)].filter((id) => !withdrawn.has(id));
+          for (const id of freshIds) withdrawn.add(id);
+          const activeCancelled = freshIds.filter(
+            (id) => id === runningId || id === pending?.callId || queue.some((c) => c.id === id),
+          );
+          if (activeCancelled.length > 0) {
+            totals.actionCancellations += activeCancelled.length;
+            record("action_cancelled");
+          }
+          if (pending && freshIds.includes(pending.callId)) {
             // The user spoke over the question. Give the transcript a moment to say yes or no.
             const item = pending;
             item.withdrawn = true;
@@ -1104,10 +1133,15 @@ export function createEngineWith(deps: Deps): Engine {
             return;
           }
           // Room noise also interrupts the model. A harmless action that already began runs to the end;
-          // only a stop word or a correction cuts it. The model hears the outcome as context (tellCut).
-          if (runningId && ids.includes(runningId) && !stopAsked && wantsStop(saidOver)) {
-            stopAsked = true;
-            void shell.actCancel().catch(() => {});
+          // only a stop word or a correction cuts it. A cancelled wait stops immediately without flagging stopAsked.
+          if (runningId && ids.includes(runningId)) {
+            if (!stopAsked && wantsStop(saidOver)) {
+              stopAsked = true;
+              void shell.actCancel().catch(() => {});
+            } else if (runningKind === "wait" && !waitCancelled && !stopAsked) {
+              waitCancelled = true;
+              void shell.actCancel().catch(() => {});
+            }
           }
         },
         turnEnd() {
@@ -1217,6 +1251,16 @@ export function createEngineWith(deps: Deps): Engine {
       }
       return;
     }
+    brain.setResponseMode?.(next.responseMode ?? "both");
+    if (!speakEnabled(next)) {
+      tts?.clear();
+      player?.clear();
+      refresh();
+    }
+    const openAiRealtimeText = (c: AppConfig) =>
+      c.provider === "openai" && c.openaiAuth !== "chatgpt" && activeModel(c).mode === "realtime"
+        ? c.responseMode === "text"
+        : false;
     const identity = (c: AppConfig) =>
       JSON.stringify([
         c.provider,
@@ -1225,6 +1269,7 @@ export function createEngineWith(deps: Deps): Engine {
         c.endpoints[c.provider] ?? "",
         c.language,
         c.voiceReplies,
+        openAiRealtimeText(c),
         c.ttsVoice,
         c.micDeviceId,
         c.stt,

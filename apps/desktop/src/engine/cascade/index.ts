@@ -1,6 +1,6 @@
 // The brain for every model without a realtime speech socket:
 // local VAD -> speech to text -> chat model with tools and screenshots -> sentences for the Windows voices.
-import type { Brain, BrainOptions, ProviderId, ToolCall, ToolResult } from "../../shared/types.ts";
+import type { Brain, BrainOptions, ProviderId, ResponseMode, ToolCall, ToolResult } from "../../shared/types.ts";
 import { CATALOG, estimateUsd } from "../../providers/catalog.ts";
 import { Cancelled, createLlm, LlmError, trimHistory, type Msg } from "./llm.ts";
 import { createStt, SttError } from "./stt.ts";
@@ -110,6 +110,7 @@ const SAY_AGAIN: Record<string, string> = {
 
 export function createCascadeBrain(options: CascadeOptions): Brain {
   const { events, provider, config } = options;
+  let responseMode: ResponseMode = config.responseMode ?? "both";
   const endpoint = (options.endpoint?.trim() || config.endpoints[provider]?.trim() || CATALOG[provider].endpoint).replace(/\/+$/, "");
   const llm = createLlm({ provider, model: options.model, endpoint, systemPrompt: options.systemPrompt, tools: options.tools, net: options.net, sleep: options.sleep, chatgptAuth: provider === "openai" && config.openaiAuth === "chatgpt" });
   const stt = createStt({ net: options.net, config, provider, language: options.language, ...(options.sttHints?.length ? { hints: options.sttHints } : {}) });
@@ -148,7 +149,7 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
   const show = (effect: () => void) => (held ? void held.push(effect) : effect());
 
   const sentences = createSentences((sentence) => {
-    if (config.voiceReplies === "off") return;
+    if (config.voiceReplies === "off" || responseMode === "text") return;
     if (!ttsMetricReported && llmStartedAt) {
       ttsMetricReported = true;
       options.onVoiceMetric?.("voice_tts_first_audio", performance.now() - llmStartedAt);
@@ -432,6 +433,14 @@ export function createCascadeBrain(options: CascadeOptions): Brain {
     interrupt(): void {
       forgetEarly();
       halt("Interrompido pelo usuário.");
+    },
+    setResponseMode(mode: ResponseMode): void {
+      responseMode = mode;
+      if (mode === "text") {
+        hush();
+        spoken = "";
+        spokenUntil = 0;
+      }
     },
     close(): void {
       forgetEarly();

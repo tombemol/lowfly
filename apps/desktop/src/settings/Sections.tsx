@@ -1,10 +1,34 @@
 import { useEffect, useId, useRef, useState } from "react";
-import type { ConfirmPolicy, HudPosition, Language, Personality, Speed, VoiceReplies } from "../shared/types.ts";
+import type { AppConfig, ConfirmPolicy, HudPosition, Language, Personality, ResponseMode, Speed, VoiceReplies } from "../shared/types.ts";
 import { HotkeyRecorder } from "./HotkeyRecorder.tsx";
 import { MicTest } from "./MicTest.tsx";
 import { VoicePicker } from "./ModelSection.tsx";
 import { update, useStore } from "./store.ts";
 import { Choices, Keys, Row, Segmented, Select, Toggle } from "./ui.tsx";
+
+const RESPONSE_MODES: { value: ResponseMode; label: string; note: string }[] = [
+  { value: "both", label: "Voz + texto", note: "Fala em voz alta e mostra a resposta na barra." },
+  { value: "voice", label: "Só voz", note: "Responde só falando, sem texto na tela (como no Skydive)." },
+  { value: "text", label: "Só texto", note: "Sem voz: responde só escrevendo na tela." },
+];
+
+function responseModePatch(voiceReplies: VoiceReplies, next: ResponseMode): Partial<AppConfig> {
+  if (next === "both") {
+    return {
+      responseMode: "both",
+      captions: true,
+      ...(voiceReplies === "off" ? { voiceReplies: "short" as const } : {}),
+    };
+  }
+  if (next === "voice") {
+    return {
+      responseMode: "voice",
+      captions: false,
+      ...(voiceReplies === "off" ? { voiceReplies: "short" as const } : {}),
+    };
+  }
+  return { responseMode: "text", captions: true };
+}
 
 const REPLIES: { value: VoiceReplies; label: string; note: string }[] = [
   { value: "normal", label: "Normal", note: "Conversa e conta o que está fazendo." },
@@ -21,6 +45,7 @@ const PERSONALITIES: { value: Personality; label: string; note: string }[] = [
 export function VoiceSection() {
   const { config } = useStore();
   const id = useId();
+  const responseMode: ResponseMode = config!.voiceReplies === "off" ? "text" : (config!.responseMode ?? "both");
   return (
     <>
       <section className="block"><MicTest /></section>
@@ -38,8 +63,29 @@ export function VoiceSection() {
           />
         </Row>
         <VoicePicker />
+        <Row label="Modo de resposta" hint={RESPONSE_MODES.find((m) => m.value === responseMode)?.note}>
+          <Segmented
+            label="Modo de resposta"
+            value={responseMode}
+            options={RESPONSE_MODES}
+            onChange={(next) => void update(responseModePatch(config!.voiceReplies, next))}
+          />
+        </Row>
         <Row label="Respostas" hint={REPLIES.find((r) => r.value === config!.voiceReplies)?.note}>
-          <Segmented label="Respostas" value={config!.voiceReplies} options={REPLIES} onChange={(voiceReplies) => void update({ voiceReplies })} />
+          <Segmented
+            label="Respostas"
+            value={config!.voiceReplies}
+            options={REPLIES}
+            onChange={(voiceReplies) =>
+              void update(
+                voiceReplies === "off"
+                  ? { voiceReplies, responseMode: "text", captions: true }
+                  : responseMode === "text"
+                    ? { voiceReplies, responseMode: "both", captions: true }
+                    : { voiceReplies },
+              )
+            }
+          />
         </Row>
         <Row label="Personalidade" hint={PERSONALITIES.find((p) => p.value === config!.personality)?.note}>
           <Segmented label="Personalidade" value={config!.personality} options={PERSONALITIES} onChange={(personality) => void update({ personality })} />
@@ -163,6 +209,8 @@ const POSITIONS: { value: HudPosition; label: string }[] = [
 
 export function AppearanceSection() {
   const { config } = useStore();
+  const responseMode: ResponseMode = config!.voiceReplies === "off" ? "text" : (config!.responseMode ?? "both");
+  const textOnly = responseMode === "text";
   return (
     <section className="block">
       <Row label="Posição da barra" hint="No alto da tela. Mude se ela ficar em cima de outra coisa.">
@@ -170,9 +218,16 @@ export function AppearanceSection() {
       </Row>
       <Toggle
         label="Legendas"
-        hint="Mostra na barra o que você falou e o que ele respondeu."
-        checked={config!.captions}
-        onChange={(captions) => void update({ captions })}
+        hint={textOnly ? "Sempre visíveis enquanto o modo de resposta for Só texto." : "Mostra na barra o que você falou e o que ele respondeu."}
+        checked={textOnly ? true : config!.captions}
+        onChange={(captions) => {
+          if (textOnly) return;
+          void update({
+            captions,
+            responseMode: captions ? "both" : "voice",
+            ...(config!.voiceReplies === "off" ? { voiceReplies: "short" as const } : {}),
+          });
+        }}
       />
       <Toggle
         label="Brilho na borda da tela"

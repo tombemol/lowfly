@@ -310,6 +310,44 @@ kbd {
   cursor: pointer;
 }
 .model-chip .meta-dot { flex: none; }
+.mode-chip {
+  flex: none;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border-radius: var(--lf-radius-pill);
+  background: var(--lf-surface-glass);
+  box-shadow: var(--lf-bevel), inset 0 0 0 1px var(--lf-line-strong), 0 0 0 1px var(--lf-line-outer), var(--lf-shadow-float);
+  color: var(--lf-text-dim);
+  font-size: var(--lf-size-xs);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: transform var(--lf-dur-fast) var(--lf-ease-out);
+}
+.mode-chip svg {
+  flex: none;
+  opacity: 0.9;
+}
+.mode-chip[data-mode="voice"],
+.mode-chip[data-mode="text"] {
+  color: var(--lf-text);
+  box-shadow: var(--lf-bevel), inset 0 0 0 1px color-mix(in srgb, var(--lf-signal) 36%, var(--lf-line-strong)), 0 0 0 1px var(--lf-line-outer), var(--lf-shadow-float);
+}
+.mode-chip[data-mode="voice"] svg,
+.mode-chip[data-mode="text"] svg {
+  color: var(--lf-signal);
+  opacity: 1;
+}
+.mode-chip:active:not(:disabled) {
+  transform: scale(0.95);
+}
+.mode-chip:focus-visible {
+  outline: none;
+  box-shadow: var(--lf-focus-ring);
+}
 
 .icon-button {
   flex: none;
@@ -341,6 +379,7 @@ kbd {
   .pill-start:hover { color: var(--lf-text); }
   .pill-start:hover .glyph { background: var(--lf-signal); color: var(--lf-signal-ink); }
   .model-chip:hover { color: var(--lf-text); }
+  .mode-chip:hover { color: var(--lf-text); }
   .icon-button:hover { color: var(--lf-text); background: var(--lf-ink-3); }
   .icon-button.is-stop:hover { color: #fff; background: var(--lf-danger); }
 }
@@ -713,6 +752,26 @@ kbd {
 }
 .is-model .caption-text {
   color: var(--lf-text);
+}
+.captions.is-text-mode {
+  max-height: 140px;
+  overflow-y: auto;
+  user-select: text;
+  gap: 5px;
+  padding: 9px 12px;
+}
+.captions.is-text-mode .caption-clip {
+  display: block;
+  white-space: normal;
+  overflow: visible;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+.captions.is-text-mode .caption-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+  margin-right: 0;
 }
 
 .card {

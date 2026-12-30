@@ -21,6 +21,7 @@ export type Speed = "calm" | "balanced" | "fast";
 export type ConfirmPolicy = "never" | "countdown" | "ask";
 export type HudPosition = "left" | "center" | "right";
 export type VoiceReplies = "normal" | "short" | "off";
+export type ResponseMode = "both" | "voice" | "text";
 export type Personality = "parceiro" | "direto" | "zoeiro";
 
 export interface AppConfig {
@@ -43,6 +44,8 @@ export interface AppConfig {
   speed: Speed;
   confirm: ConfirmPolicy;
   voiceReplies: VoiceReplies;
+  /** Output mode: "both" (voz + texto), "voice" (só voz, sem texto na tela), "text" (só texto na tela, sem voz). */
+  responseMode: ResponseMode;
   personality: Personality;
   micDeviceId: string | null;
   hotkey: string;
@@ -79,6 +82,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   speed: "balanced",
   confirm: "countdown",
   voiceReplies: "short",
+  responseMode: "both",
   personality: "parceiro",
   micDeviceId: null,
   hotkey: "Ctrl+Space",
@@ -226,6 +230,7 @@ export interface SessionReportTotals {
   actionFailures: number;
   actionCancellations: number;
   pointFallbacks: number;
+  coordinateClicks?: number;
   unchangedActions: number;
   confirmations: number;
   confirmationRejections: number;
@@ -650,6 +655,8 @@ export interface Brain {
   sendToolResults(results: ToolResult[]): void;
   /** Stop the current answer. */
   interrupt(): void;
+  /** Live update for response output mode without dropping session history. */
+  setResponseMode?(mode: ResponseMode): void;
   close(): void;
 }
 

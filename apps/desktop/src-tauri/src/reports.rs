@@ -70,6 +70,8 @@ pub struct SessionReportTotals {
     pub action_failures: u32,
     pub action_cancellations: u32,
     pub point_fallbacks: u32,
+    #[serde(default)]
+    pub coordinate_clicks: u32,
     pub unchanged_actions: u32,
     pub confirmations: u32,
     pub confirmation_rejections: u32,
@@ -217,10 +219,10 @@ pub fn diagnose(input: &SessionReportInput) -> Vec<SessionDiagnostic> {
         && actions > 0
         && (input.totals.point_fallbacks as f64 / actions as f64) >= 0.40
     {
-        out.push(diagnostic("point_fallback_rate", "warning", input.totals.point_fallbacks, "Muitas ações precisaram usar coordenadas da tela. Descreva o alvo com mais precisão ou mantenha-o visível."));
+        out.push(diagnostic("point_fallback_rate", "warning", input.totals.point_fallbacks, "Muitas ações com rótulo caíram em coordenadas da tela. Descreva o alvo com mais precisão ou use look com SoM."));
     }
     if input.totals.unchanged_actions >= 2 {
-        out.push(diagnostic("unchanged_actions", "warning", input.totals.unchanged_actions, "Várias ações não produziram uma mudança visível. Confira se o alvo e o estado da janela estão corretos."));
+        out.push(diagnostic("unchanged_actions", "warning", input.totals.unchanged_actions, "Várias ações não produziram uma mudança visível. Confira se o alvo e o estado da janela estão corretos (ou use look com zoom/SoM)."));
     }
     if actions >= 3 && (input.totals.action_failures as f64 / actions as f64) >= 0.25 {
         out.push(diagnostic(
@@ -309,7 +311,7 @@ pub fn render_markdown(
         .map(|v| format!("${v:.4}"))
         .unwrap_or_else(|| "Não disponível".into());
     let mut md = format!(
-        "---\ntags: [lowfly, relatorio]\ntitle: Relatório de sessão {id}\nstartedAt: {start}\nendedAt: {finish}\nendReason: {end}\n---\n\n# Relatório de sessão\n\n> Resumo local da sessão. A linha do tempo contém apenas eventos técnicos; nenhum texto falado ou digitado é incluído.\n\n## Resumo\n\n| Métrica | Valor |\n|---|---:|\n| Início | {start} |\n| Fim | {finish} |\n| Duração | {duration:.1} s |\n| Encerramento | `{end}` |\n| Provedor / modelo | {provider} / {model} |\n| Versão / sistema | {version} / {os} |\n| Turnos | {turns} |\n| Ações (falhas / canceladas) | {actions} ({fails} / {cancelled}) |\n| Alternativas por ponto | {points} |\n| Ações sem mudança | {unchanged} |\n| Confirmações (recusadas) | {confirms} ({rejects}) |\n| Retomadas de controle | {takeovers} |\n| Desconexões | {disconnects} |\n| Memórias (consultas / salvas) | {memory_recalls} / {memory_saves} |\n| Tokens (entrada / saída) | {itokens} / {otokens} |\n| Custo estimado | {cost} |\n| Eventos descartados | {dropped} |\n",
+        "---\ntags: [lowfly, relatorio]\ntitle: Relatório de sessão {id}\nstartedAt: {start}\nendedAt: {finish}\nendReason: {end}\n---\n\n# Relatório de sessão\n\n> Resumo local da sessão. A linha do tempo contém apenas eventos técnicos; nenhum texto falado ou digitado é incluído.\n\n## Resumo\n\n| Métrica | Valor |\n|---|---:|\n| Início | {start} |\n| Fim | {finish} |\n| Duração | {duration:.1} s |\n| Encerramento | `{end}` |\n| Provedor / modelo | {provider} / {model} |\n| Versão / sistema | {version} / {os} |\n| Turnos | {turns} |\n| Ações (falhas / canceladas) | {actions} ({fails} / {cancelled}) |\n| Alternativas por ponto | {points} |\n| Cliques por coordenada | {coord_clicks} |\n| Ações sem mudança | {unchanged} |\n| Confirmações (recusadas) | {confirms} ({rejects}) |\n| Retomadas de controle | {takeovers} |\n| Desconexões | {disconnects} |\n| Memórias (consultas / salvas) | {memory_recalls} / {memory_saves} |\n| Tokens (entrada / saída) | {itokens} / {otokens} |\n| Custo estimado | {cost} |\n| Eventos descartados | {dropped} |\n",
         id = summary.id,
         start = started_at,
         finish = ended_at,
@@ -323,6 +325,7 @@ pub fn render_markdown(
         fails = input.totals.action_failures,
         cancelled = input.totals.action_cancellations,
         points = input.totals.point_fallbacks,
+        coord_clicks = input.totals.coordinate_clicks,
         unchanged = input.totals.unchanged_actions,
         confirms = input.totals.confirmations,
         rejects = input.totals.confirmation_rejections,
@@ -640,6 +643,7 @@ mod tests {
                 action_failures: 1,
                 action_cancellations: 2,
                 point_fallbacks: 2,
+                coordinate_clicks: 1,
                 unchanged_actions: 2,
                 confirmations: 2,
                 confirmation_rejections: 2,
@@ -729,8 +733,33 @@ mod tests {
         };
         let md = render_markdown(&input, &summary, &d, &safe);
         assert!(md.contains("tags: [lowfly, relatorio]"));
+        assert!(md.contains("| Cliques por coordenada | 1 |"));
         assert!(md.contains("Pontos de melhoria detectados"));
         assert!(!md.contains("transcript"));
+    }
+    #[test]
+    fn deserializes_legacy_totals_without_coordinate_clicks() {
+        let legacy = r#"{
+            "turns": 1,
+            "actions": 2,
+            "actionFailures": 0,
+            "actionCancellations": 0,
+            "pointFallbacks": 1,
+            "unchangedActions": 0,
+            "confirmations": 0,
+            "confirmationRejections": 0,
+            "takeovers": 0,
+            "disconnects": 0,
+            "memoryRecalls": 0,
+            "memorySaves": 0,
+            "inputTokens": 10,
+            "outputTokens": 20,
+            "estimatedUsd": null,
+            "droppedEvents": 0
+        }"#;
+        let totals: SessionReportTotals = serde_json::from_str(legacy).unwrap();
+        assert_eq!(totals.coordinate_clicks, 0);
+        assert_eq!(totals.point_fallbacks, 1);
     }
     #[test]
     fn save_list_read_roundtrip_temp_dir() {

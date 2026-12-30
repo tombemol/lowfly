@@ -118,7 +118,23 @@ pub fn run(app: &AppHandle, action: &Action, cancel: &Cancel) -> ActResult {
     }
     windows::hud_aside(app, false);
     if acted && !matches!(action.kind.as_str(), "highlight" | "wait") {
-        eyes::wait_settled(&run.monitor, SETTLE_MIN, run.settle, &|| cancel.is_cancelled());
+        let wait_change = if matches!(action.kind.as_str(), "open_app" | "open_url") {
+            Duration::from_millis(1400)
+        } else {
+            Duration::from_millis(match speed {
+                config::Speed::Calm => 320,
+                config::Speed::Balanced => 220,
+                config::Speed::Fast => 140,
+            })
+        };
+        eyes::wait_settled_after(
+            &run.monitor,
+            run.before_sig.as_ref(),
+            SETTLE_MIN,
+            wait_change,
+            run.settle,
+            &|| cancel.is_cancelled(),
+        );
     }
     let window = wins::foreground();
     let mut screen_changed = false;

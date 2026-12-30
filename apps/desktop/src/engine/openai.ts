@@ -11,12 +11,13 @@ const count = (value: unknown): number => (typeof value === "number" && Number.i
 const MAX_RECONNECTS = 3;
 
 export function openAiSession(options: BrainOptions): Json {
+  const textOnly = options.config.responseMode === "text";
   return {
     type: "session.update",
     session: {
       type: "realtime",
       instructions: options.systemPrompt,
-      output_modalities: ["audio"],
+      output_modalities: textOnly ? ["text"] : ["audio"],
       audio: {
         input: {
           format: { type: "audio/pcm", rate: 24000 },
@@ -24,10 +25,14 @@ export function openAiSession(options: BrainOptions): Json {
           transcription: { model: "gpt-transcribe", languages: [options.language.slice(0, 2)] },
           noise_reduction: { type: "near_field" },
         },
-        output: {
-          format: { type: "audio/pcm", rate: 24000 },
-          ...(options.voice ? { voice: options.voice } : {}),
-        },
+        ...(textOnly
+          ? {}
+          : {
+              output: {
+                format: { type: "audio/pcm", rate: 24000 },
+                ...(options.voice ? { voice: options.voice } : {}),
+              },
+            }),
       },
       tools: options.tools.map((tool) => ({ type: "function", ...tool })),
       tool_choice: "auto",

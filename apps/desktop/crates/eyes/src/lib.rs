@@ -17,8 +17,8 @@ mod worker;
 
 pub use capture::{
     active_monitor, capture, capture_opts, capture_patch, capture_rect, capture_rect_opts, capture_rect_som,
-    capture_rect_som_on, capture_som, changed, frame_sig, monitors, patch_changed, sig_changed, wait_settled, FrameSig,
-    LocalPatch,
+    capture_rect_som_on, capture_som, changed, frame_sig, monitors, patch_changed, sig_changed, wait_settled,
+    wait_settled_after, FrameSig, LocalPatch,
 };
 pub use resolve::{focused, focused_checked, read_screen, resolve};
 

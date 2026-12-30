@@ -40,6 +40,7 @@ choices!(Speed { Calm = "calm", Balanced = "balanced", Fast = "fast" });
 choices!(ConfirmPolicy { Never = "never", Countdown = "countdown", Ask = "ask" });
 choices!(HudPosition { Left = "left", Center = "center", Right = "right" });
 choices!(VoiceReplies { Normal = "normal", Short = "short", Off = "off" });
+choices!(ResponseMode { Both = "both", Voice = "voice", Text = "text" });
 choices!(Personality { Parceiro = "parceiro", Direto = "direto", Zoeiro = "zoeiro" });
 choices!(OpenAiAuth { Key = "key", Chatgpt = "chatgpt" });
 
@@ -59,6 +60,7 @@ pub struct AppConfig {
     pub speed: Speed,
     pub confirm: ConfirmPolicy,
     pub voice_replies: VoiceReplies,
+    pub response_mode: ResponseMode,
     pub personality: Personality,
     pub mic_device_id: Option<String>,
     pub hotkey: String,
@@ -90,6 +92,7 @@ impl Default for AppConfig {
             speed: Speed::Balanced,
             confirm: ConfirmPolicy::Countdown,
             voice_replies: VoiceReplies::Short,
+            response_mode: ResponseMode::Both,
             personality: Personality::Parceiro,
             mic_device_id: None,
             hotkey: "Ctrl+Space".into(),
@@ -135,9 +138,15 @@ pub fn load(path: &Path) -> AppConfig {
         return config;
     };
     // Field by field, so one bad value does not throw the rest away.
-    fields.into_iter().fold(AppConfig::default(), |config, (key, value)| {
+    let has_response_mode = fields.contains_key("responseMode");
+    let mut config = fields.into_iter().fold(AppConfig::default(), |config, (key, value)| {
         config.merged(&Map::from_iter([(key, value)])).unwrap_or(config)
-    })
+    });
+    if !has_response_mode && config.voice_replies == VoiceReplies::Off {
+        config.response_mode = ResponseMode::Text;
+        config.captions = true;
+    }
+    config
 }
 
 pub fn save(path: &Path, config: &AppConfig) -> Result<(), String> {
@@ -200,7 +209,7 @@ mod tests {
                 "version": 1, "onboarded": false, "provider": "gemini", "models": {}, "voices": {},
                 "endpoints": {}, "stt": "auto", "sttEndpoint": "http://127.0.0.1:8080/v1", "ttsVoice": "auto",
                 "language": "pt-BR", "speed": "balanced", "confirm": "countdown", "voiceReplies": "short",
-                "personality": "parceiro", "micDeviceId": null, "hotkey": "Ctrl+Space", "autostart": false, "startOnLaunch": false,
+                "responseMode": "both", "personality": "parceiro", "micDeviceId": null, "hotkey": "Ctrl+Space", "autostart": false, "startOnLaunch": false,
                 "instructions": "", "captions": true, "glow": true, "hudPosition": "center",
                 "idleMinutes": 10, "vaultPath": null, "memoryEnabled": true, "openaiAuth": "key"
             })
@@ -227,7 +236,12 @@ mod tests {
         fs::write(&file, r#"{"speed":"warp","captions":false,"unknown":1}"#).unwrap();
         let config = load(&file);
         assert_eq!(config.speed, Speed::Balanced);
+        assert_eq!(config.response_mode, ResponseMode::Both);
         assert!(!config.captions);
+        fs::write(&file, r#"{"voiceReplies":"off","captions":false}"#).unwrap();
+        let legacy = load(&file);
+        assert_eq!(legacy.response_mode, ResponseMode::Text);
+        assert!(legacy.captions);
         fs::write(&file, "{oops").unwrap();
         assert_eq!(load(&file), AppConfig::default());
         assert!(dir.join("config.json.broken").exists());

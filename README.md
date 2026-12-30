@@ -1,13 +1,13 @@
 <div align="center">
 
-# LowFly 1.2
+# LowFly 1.3
 
 ### Controle o Windows pela voz — estilo Skydive, open-source e sem limite semanal
 
 Converse naturalmente em português brasileiro, escolha seu modelo favorito (ou entre com sua conta ChatGPT), dê memória persistente ao agente numa Vault do Obsidian e acompanhe relatórios automáticos após cada chamada.
 
-[![Baixar LowFly 1.2.0 (Windows x64)](https://img.shields.io/badge/Baixar%20Instalador-LowFly%20v1.2.0%20(.exe)-FF5B14?style=for-the-badge&logo=windows)](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.2.0_x64-setup.exe)
-[![Ver Releases](https://img.shields.io/badge/GitHub%20Releases-v1.2.0-181717?style=for-the-badge&logo=github)](https://github.com/tombemol/lowfly/releases/latest)
+[![Baixar LowFly 1.3.0 (Windows x64)](https://img.shields.io/badge/Baixar%20Instalador-LowFly%20v1.3.0%20(.exe)-FF5B14?style=for-the-badge&logo=windows)](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.3.0_x64-setup.exe)
+[![Ver Releases](https://img.shields.io/badge/GitHub%20Releases-v1.3.0-181717?style=for-the-badge&logo=github)](https://github.com/tombemol/lowfly/releases/latest)
 
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?logo=windows)](https://github.com/tombemol/lowfly/releases/latest)
 [![Rust + Tauri + React](https://img.shields.io/badge/Rust%20%2B%20Tauri%20%2B%20TypeScript-3178C6)](apps/desktop/)
@@ -22,10 +22,10 @@ Converse naturalmente em português brasileiro, escolha seu modelo favorito (ou 
 
 | Arquivo | Tipo | Tamanho | Link direto |
 | --- | --- | ---: | --- |
-| **`LowFly_1.2.0_x64-setup.exe`** | **Instalador Windows (NSIS — recomendado)** | ~4,0 MiB | **[Baixar instalador](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.2.0_x64-setup.exe)** |
+| **`LowFly_1.3.0_x64-setup.exe`** | **Instalador Windows (NSIS — recomendado)** | ~4,0 MiB | **[Baixar instalador](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.3.0_x64-setup.exe)** |
 | **`lowfly-desktop.exe`** | Executável portátil (sem instalar) | ~16,9 MiB | **[Baixar executável](https://github.com/tombemol/lowfly/releases/latest/download/lowfly-desktop.exe)** |
 
-> **Aviso do Windows SmartScreen:** por ser um aplicativo open-source sem certificado pago de assinatura de código, o Windows pode exibir *"O Windows protegeu o computador"* na primeira execução. Clique em **Mais informações → Executar assim mesmo**. Você também pode conferir os hashes SHA-256 na página da [Release v1.2.0](https://github.com/tombemol/lowfly/releases/tag/v1.2.0) ou compilar direto do código-fonte.
+> **Aviso do Windows SmartScreen:** por ser um aplicativo open-source sem certificado pago de assinatura de código, o Windows pode exibir *"O Windows protegeu o computador"* na primeira execução. Clique em **Mais informações → Executar assim mesmo**. Você também pode conferir os hashes SHA-256 na página da [Release v1.3.0](https://github.com/tombemol/lowfly/releases/tag/v1.3.0) ou compilar direto do código-fonte.
 
 ---
 
@@ -39,6 +39,9 @@ Converse naturalmente em português brasileiro, escolha seu modelo favorito (ou 
 - **Personalidade configurável em pt-BR:** escolha entre **Parceiro** (descontraído e natural), **Bem-humorado** (espirituoso) ou **Direto** (tático e objetivo) em **Configurações → Voz e microfone**.
 - **Memória persistente em Vault do Obsidian:** o LowFly cria `Documentos\LowFly Vault` automaticamente (ou usa uma Vault do Obsidian que você já tem), consulta suas preferências com `recall_memory` e salva notas em Markdown com `save_memory` (bloqueando senhas, cartões e chaves de API).
 - **Relatórios automáticos pós-sessão:** ao encerrar uma chamada, gera relatório em Markdown + JSON com duração, ações, latência, custo estimado, reconexões reais e diagnóstico de atritos (sem falsos alertas de lentidão por `wait`) — salvo localmente, espelhado em `Relatorios/` na Vault e pronto para copiar com 1 clique.
+- **Modos de resposta estilo Skydive (v1.3):** alterne entre **Voz + texto**, **Só voz** e **Só texto** em Configurações ou ao vivo direto pelo chip da HUD — em **Só texto**, nenhum áudio é reproduzido e o modelo responde apenas por escrito.
+- **Pós-ação mais inteligente e detecção mais fina (v1.3):** espera automática por estabilização (`wait_settled_after`) em `open_url`, `open_app` e cliques, com `LocalPatch` mais sensível a pequenas mudanças na tela.
+- **Telemetria honesta e cancelamento imediato de espera (v1.3):** `coordinateClicks` separado de `pointFallbacks`, `wait` e `highlight` excluídos de `unchangedActions`, `wait` cancelado para imediatamente e IDs de cancelamento obsoletos são ignorados.
 - **Fim do loop de reconexão e custo do Gemini Live (v1.2):** `contextWindowCompression` (`48k` → `24k`), frames padrão em `MEDIA_RESOLUTION_MEDIUM` e renovação limpa apenas no teto de segurança (`56k`), eliminando o ciclo infinito de `closed: 1000` e reduzindo drasticamente o consumo de tokens.
 - **Set-of-Mark (SoM), grade numerada e cliques por coordenadas (v1.2):** `look({ som: true })` desenha badges laranja numerados (`1..N`) em sincronia com `Frame.items`; `grid: true` exibe coordenadas `0..1000` rotuladas; `click`/`point_at` aceitam `(x, y)` sem inventar rótulos em ícones, canvas ou tabuleiros — mantendo bloqueio contra cliques cegos e inspeção UIA de segurança.
 - **Detecção precisa de mudança na tela (v1.2):** assinatura `FrameSig` (`32×18`) no mesmo grab do JPEG + comparação local `LocalPatch` (`128×128`) em torno do clique, detectando checkboxes, foco e seleções pequenas sem confundir com cursor piscando.
@@ -94,7 +97,7 @@ flowchart LR
 ## Tutoriais passo a passo
 
 ### 1. Instalar e rodar pela primeira vez (2 minutos)
-1. Baixe e execute **[`LowFly_1.2.0_x64-setup.exe`](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.2.0_x64-setup.exe)**.
+1. Baixe e execute **[`LowFly_1.3.0_x64-setup.exe`](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_1.3.0_x64-setup.exe)**.
 2. Abra o **LowFly** pelo Menu Iniciar (o ícone fica na bandeja do sistema, perto do relógio).
 3. Na tela inicial de boas-vindas:
    - Escolha seu provedor (veja os tutoriais 2 e 3 abaixo);
@@ -146,7 +149,7 @@ Requisitos: **Windows 10/11 x64**, **Node.js 24+**, **Rust 1.92+** e **Visual St
 git clone https://github.com/tombemol/lowfly.git
 cd lowfly\apps\desktop
 npm install
-npm test            # 96 testes TypeScript (motor, v1.2, action-loop, deadlines, fuzzer)
+npm test            # 104 testes TypeScript (motor, v1.3, v1.2, action-loop, deadlines, fuzzer)
 npm run test:rust   # testes Rust (shell, mãos, olhos, OAuth, Vault, relatórios, Edge TTS)
 npm run app         # executa em modo desenvolvimento
 npm run app:build   # gera o executável e o instalador NSIS

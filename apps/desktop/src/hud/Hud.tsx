@@ -9,7 +9,7 @@ import {
 } from "react";
 import { inTauri, on, shell } from "../shared/bridge.ts";
 import { CATALOG } from "../providers/catalog.ts";
-import { DEFAULT_CONFIG, type AppConfig, type ConfirmRequest, type Engine, type EngineError, type Phase } from "../shared/types.ts";
+import { DEFAULT_CONFIG, type AppConfig, type ConfirmRequest, type Engine, type EngineError, type Phase, type ResponseMode } from "../shared/types.ts";
 
 // ---------------------------------------------------------------- helpers
 
@@ -36,19 +36,104 @@ function useLast<T>(value: T | null): T | null {
   return value ?? ref.current;
 }
 
-function useConfig(): AppConfig {
-  const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
+const RESPONSE_MODE_ORDER: readonly ResponseMode[] = ["both", "voice", "text"];
+const RESPONSE_MODE_LABEL: Record<ResponseMode, string> = {
+  both: "Voz + texto",
+  voice: "Só voz",
+  text: "Só texto",
+};
+
+function nextResponseMode(mode: ResponseMode): ResponseMode {
+  const index = RESPONSE_MODE_ORDER.indexOf(mode);
+  return RESPONSE_MODE_ORDER[(index + 1) % RESPONSE_MODE_ORDER.length] ?? "both";
+}
+
+function isResponseMode(value: string | null): value is ResponseMode {
+  return value === "both" || value === "voice" || value === "text";
+}
+
+function responseModePatch(config: AppConfig, next: ResponseMode): Partial<AppConfig> {
+  if (next === "both") {
+    return {
+      responseMode: "both",
+      captions: true,
+      ...(config.voiceReplies === "off" ? { voiceReplies: "short" as const } : {}),
+    };
+  }
+  if (next === "voice") {
+    return {
+      responseMode: "voice",
+      captions: false,
+      ...(config.voiceReplies === "off" ? { voiceReplies: "short" as const } : {}),
+    };
+  }
+  return { responseMode: "text", captions: true };
+}
+
+function useConfig(): [AppConfig, (next: ResponseMode) => void] {
+  const [config, setConfig] = useState<AppConfig>(() => {
+    if (!inTauri) {
+      const param = new URLSearchParams(globalThis.location?.search ?? "").get("mode");
+      if (isResponseMode(param)) {
+        return { ...DEFAULT_CONFIG, ...responseModePatch(DEFAULT_CONFIG, param) };
+      }
+    }
+    return DEFAULT_CONFIG;
+  });
+  const configRef = useRef(config);
+  configRef.current = config;
+  const pendingRef = useRef(0);
+  const queueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const aliveRef = useRef(true);
+  const sawEventRef = useRef(false);
   useEffect(() => {
     if (!inTauri) return;
-    let alive = true;
-    shell.configGet().then((value) => alive && setConfig(value), () => {});
-    const off = on("config-changed", setConfig);
+    aliveRef.current = true;
+    const apply = (value: AppConfig) => {
+      if (!aliveRef.current || pendingRef.current > 0) return;
+      sawEventRef.current = true;
+      configRef.current = value;
+      setConfig(value);
+    };
+    shell.configGet().then((value) => {
+      if (!aliveRef.current || sawEventRef.current || pendingRef.current > 0) return;
+      configRef.current = value;
+      setConfig(value);
+    }, () => {});
+    const off = on("config-changed", apply);
     return () => {
-      alive = false;
+      aliveRef.current = false;
       void off.then((stop) => stop());
     };
   }, []);
-  return config;
+  const setResponseMode = useCallback((next: ResponseMode) => {
+    const patch = responseModePatch(configRef.current, next);
+    const merged = { ...configRef.current, ...patch };
+    configRef.current = merged;
+    setConfig(merged);
+    if (!inTauri) return;
+    pendingRef.current += 1;
+    queueRef.current = queueRef.current.then(async () => {
+      try {
+        const saved = await shell.configSet(patch);
+        pendingRef.current -= 1;
+        if (aliveRef.current && pendingRef.current === 0) {
+          configRef.current = saved;
+          setConfig(saved);
+        }
+      } catch {
+        pendingRef.current -= 1;
+        if (aliveRef.current && pendingRef.current === 0) {
+          const stored = await shell.configGet().catch(() => null);
+          if (stored && aliveRef.current && pendingRef.current === 0) {
+            configRef.current = stored;
+            setConfig(stored);
+          }
+        }
+      }
+    });
+  }, []);
+  return [config, setResponseMode];
 }
 
 const KEY_NAMES: Record<string, string> = {
@@ -173,6 +258,24 @@ const icons = {
   ask: (
     <Icon>
       <path d="M5.9 6a2.15 2.15 0 1 1 3.2 1.9c-.7.4-1.1.9-1.1 1.7M8 12.1h.01" />
+    </Icon>
+  ),
+  modeBoth: (
+    <Icon size={13}>
+      <path d="M2 6h2.2L7.2 3.5v9L4.2 10H2z" />
+      <path d="M10 5.5h4M10 8h4M10 10.5h2.5" />
+    </Icon>
+  ),
+  modeVoice: (
+    <Icon size={13}>
+      <path d="M2.25 6h2.25l3-2.5v9l-3-2.5H2.25z" />
+      <path d="M10.25 5.6a3.4 3.4 0 0 1 0 4.8M12.25 3.8a6 6 0 0 1 0 8.4" />
+    </Icon>
+  ),
+  modeText: (
+    <Icon size={13}>
+      <rect x="2" y="2.75" width="12" height="10.5" rx="2" />
+      <path d="M4.75 6.25h6.5M4.75 9.25h4.25" />
     </Icon>
   ),
 };
@@ -334,13 +437,13 @@ function Keys({ hotkey }: { hotkey: string }) {
   );
 }
 
-/** One caption line. When the text is too long the end stays visible. */
-function CaptionLine({ who, text, tone }: { who: string; text: string; tone: "user" | "model" }) {
+/** One caption line. When the text is too long the end stays visible, unless wrapping is on. */
+function CaptionLine({ who, text, tone, wrap }: { who: string; text: string; tone: "user" | "model"; wrap?: boolean }) {
   const clipRef = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
     const clip = clipRef.current;
-    if (clip) clip.dataset.long = String(clip.scrollWidth > clip.clientWidth + 1);
-  }, [text]);
+    if (clip) clip.dataset.long = wrap ? "false" : String(clip.scrollWidth > clip.clientWidth + 1);
+  }, [text, wrap]);
   return (
     <p className={`caption-line is-${tone}`}>
       <span className="caption-who">{who}</span>
@@ -454,7 +557,9 @@ function formatDuration(ms: number): string {
 export function Hud({ engine }: { engine: Engine }) {
   const subscribe = useCallback((listener: () => void) => engine.subscribe(listener), [engine]);
   const snap = useSyncExternalStore(subscribe, () => engine.getSnapshot());
-  const config = useConfig();
+  const [config, setResponseMode] = useConfig();
+  const responseMode: ResponseMode = config.voiceReplies === "off" ? "text" : (config.responseMode ?? "both");
+  const textOnly = responseMode === "text";
   const { phase } = snap;
   const running = phase !== "off" && phase !== "error";
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -532,17 +637,22 @@ export function Hud({ engine }: { engine: Engine }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [typing, confirm, engine, setTyping]);
 
-  // ---- captions: fade after the last change, longer for longer replies
+  // ---- captions: fade after the last change, longer for longer or text-only replies; pause on hover in text mode
   const [captionsOn, setCaptionsOn] = useState(false);
+  const [captionsHovered, setCaptionsHovered] = useState(false);
   useEffect(() => {
     if (!snap.userText && !snap.modelText) {
       setCaptionsOn(false);
       return;
     }
     setCaptionsOn(true);
-    const timer = setTimeout(() => setCaptionsOn(false), Math.max(CAPTION_MS, snap.modelText.length * 70));
+    if (textOnly && captionsHovered) return;
+    const duration = textOnly
+      ? Math.max(8000, snap.modelText.length * 90)
+      : Math.max(CAPTION_MS, snap.modelText.length * 70);
+    const timer = setTimeout(() => setCaptionsOn(false), duration);
     return () => clearTimeout(timer);
-  }, [snap.userText, snap.modelText]);
+  }, [snap.userText, snap.modelText, textOnly, captionsHovered]);
 
   // ---- provider, model and cost: on hover, on keyboard focus, and by itself when a session starts
   const [hover, setHover] = useState(false);
@@ -559,7 +669,15 @@ export function Hud({ engine }: { engine: Engine }) {
 
   const showConfirm = confirm !== null && running;
   const showError = phase === "error" && snap.error !== null;
-  const showCaptions = (config.captions || config.voiceReplies === "off") && captionsOn && running && !showConfirm && !typing;
+  const showCaptions =
+    captionsOn &&
+    running &&
+    !showConfirm &&
+    !typing &&
+    (responseMode === "text" || (responseMode === "both" && config.captions));
+  const lastTextOnlyRef = useRef(textOnly);
+  if (showCaptions) lastTextOnlyRef.current = textOnly;
+  const captionTextMode = showCaptions ? textOnly : lastTextOnlyRef.current;
   // By itself only while nothing else is under the pill. On hover it goes below the captions, and on idle too.
   const showMeta = (phase === "off" ? hover && !typing : running && (hover || (intro && !showCaptions))) && !showConfirm;
   // Once something else has taken the place, the introduction is over for this session.
@@ -720,10 +838,23 @@ export function Hud({ engine }: { engine: Engine }) {
         {(running && !typing) || snap.guideActive ? (
           <div className="hud-chips">
             {running && !typing ? (
-              <button type="button" className="model-chip" onClick={() => inTauri && void shell.openSettings("modelo").catch(() => {})} title="Trocar modelo" aria-label={`Modelo ativo: ${modelName}. Abrir configurações de modelo`}>
-                <span className="meta-dot" aria-hidden="true" />
-                <span>{modelName}</span>
-              </button>
+              <>
+                <button type="button" className="model-chip" onClick={() => inTauri && void shell.openSettings("modelo").catch(() => {})} title="Trocar modelo" aria-label={`Modelo ativo: ${modelName}. Abrir configurações de modelo`}>
+                  <span className="meta-dot" aria-hidden="true" />
+                  <span>{modelName}</span>
+                </button>
+                <button
+                  type="button"
+                  className="mode-chip"
+                  data-mode={responseMode}
+                  onClick={() => setResponseMode(nextResponseMode(responseMode))}
+                  title={`Modo de resposta: ${RESPONSE_MODE_LABEL[responseMode]}. Clique para alternar.`}
+                  aria-label={`Modo de resposta: ${RESPONSE_MODE_LABEL[responseMode]}. Clique para alternar.`}
+                >
+                  {responseMode === "both" ? icons.modeBoth : responseMode === "voice" ? icons.modeVoice : icons.modeText}
+                  <span>{RESPONSE_MODE_LABEL[responseMode]}</span>
+                </button>
+              </>
             ) : null}
             {snap.guideActive ? (
               <div className="guide-chip" role="status" aria-label="Guia persistente ativo">
@@ -783,9 +914,14 @@ export function Hud({ engine }: { engine: Engine }) {
         ) : null}
 
         {captions.mounted ? (
-          <div className={`captions${captions.leaving ? " is-leaving" : ""}`} aria-live="off">
-            {snap.userText ? <CaptionLine who="Você" text={snap.userText} tone="user" /> : null}
-            {snap.modelText ? <CaptionLine who="LowFly" text={snap.modelText} tone="model" /> : null}
+          <div
+            className={`captions${captionTextMode ? " is-text-mode" : ""}${captions.leaving ? " is-leaving" : ""}`}
+            aria-live="off"
+            onPointerEnter={() => setCaptionsHovered(true)}
+            onPointerLeave={() => setCaptionsHovered(false)}
+          >
+            {snap.userText ? <CaptionLine who="Você" text={snap.userText} tone="user" wrap={captionTextMode} /> : null}
+            {snap.modelText ? <CaptionLine who="LowFly" text={snap.modelText} tone="model" wrap={captionTextMode} /> : null}
           </div>
         ) : null}
 

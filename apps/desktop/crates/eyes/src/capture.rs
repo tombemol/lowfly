@@ -279,12 +279,24 @@ pub fn capture_patch(center_x: i32, center_y: i32, radius: u32) -> Option<LocalP
     .ok()
 }
 
-/// Compares matching sampled patches while ignoring sparse caret-sized changes.
+/// Compares matching sampled patches while ignoring thin vertical carets (including 200% DPI).
 pub fn patch_changed(a: &LocalPatch, b: &LocalPatch) -> bool {
-    if a.rect != b.rect || a.w != b.w || a.h != b.h || a.luma.len() != b.luma.len() {
+    if a.rect != b.rect || a.w != b.w || a.h != b.h || a.luma.len() != b.luma.len() || a.w == 0 {
         return false;
     }
-    a.luma.iter().zip(&b.luma).filter(|(x, y)| x.abs_diff(**y) > 18).count() >= 24
+    let w = a.w as usize;
+    let mut changed = 0usize;
+    let mut min_x = usize::MAX;
+    let mut max_x = 0usize;
+    for (idx, (x, y)) in a.luma.iter().zip(&b.luma).enumerate() {
+        if x.abs_diff(*y) > 18 {
+            changed += 1;
+            let col = idx % w;
+            min_x = min_x.min(col);
+            max_x = max_x.max(col);
+        }
+    }
+    changed >= 16 && max_x.saturating_sub(min_x) >= 2
 }
 
 /// True when two frame hashes differ by more than a blinking caret could explain.
@@ -718,13 +730,75 @@ fn nap(total: Duration, stop: &dyn Fn() -> bool) -> bool {
     }
 }
 
+/// Waits briefly for an initial visible change (relative to `before`), then waits until the
+/// screen settles: two samples ~60 ms apart with under 2 % of a coarse grid still moving.
+/// Returns true when settled, false at `max` or when `stop` fires.
+pub fn wait_settled_after(
+    monitor: &Monitor,
+    before: Option<&FrameSig>,
+    min: Duration,
+    wait_change: Duration,
+    max: Duration,
+    stop: &dyn Fn() -> bool,
+) -> bool {
+    const GAP: Duration = Duration::from_millis(60);
+    let poll_gap = if wait_change >= Duration::from_millis(500) { Duration::from_millis(120) } else { GAP };
+    let start = Instant::now();
+    if let Some(before) = before
+        && !wait_change.is_zero()
+    {
+        let deadline = start + wait_change.min(max);
+        let mut saw_change = false;
+        loop {
+            if stop() {
+                return false;
+            }
+            let poll_start = Instant::now();
+            if let Ok(sig) = frame_sig(monitor)
+                && sig_changed(before, &sig)
+            {
+                saw_change = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            let wait = poll_gap.saturating_sub(poll_start.elapsed()).max(Duration::from_millis(8));
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || !nap(wait.min(left), stop) {
+                return false;
+            }
+        }
+        if stop() {
+            return false;
+        }
+        if !saw_change {
+            return true;
+        }
+    }
+    wait_settled_from(monitor, start, min, max, stop)
+}
+
 /// Waits until the screen stops changing: two samples ~60 ms apart with under 2 % of a coarse
 /// grid still moving (so a video or spinner does not hold it). Returns true when settled,
 /// false at `max` or when `stop` fires.
 pub fn wait_settled(monitor: &Monitor, min: Duration, max: Duration, stop: &dyn Fn() -> bool) -> bool {
+    wait_settled_from(monitor, Instant::now(), min, max, stop)
+}
+
+fn wait_settled_from(
+    monitor: &Monitor,
+    start: Instant,
+    min: Duration,
+    max: Duration,
+    stop: &dyn Fn() -> bool,
+) -> bool {
     const GAP: Duration = Duration::from_millis(60);
-    let start = Instant::now();
-    if !nap(min.saturating_sub(GAP), stop) {
+    let initial_wait = min.saturating_sub(GAP).saturating_sub(start.elapsed());
+    if !initial_wait.is_zero() && !nap(initial_wait, stop) {
+        return false;
+    }
+    if max.saturating_sub(start.elapsed()).is_zero() {
         return false;
     }
     let mut taken = Instant::now();
@@ -844,6 +918,20 @@ mod tests {
             caret.luma[y * 64 + 10] = 255;
         }
         assert!(!patch_changed(&base, &caret));
+
+        // 200% DPI tall 2-column vertical caret: 40 sampled px, but narrow horizontal span.
+        let mut tall_caret = base.clone();
+        for y in 10..30 {
+            tall_caret.luma[y * 64 + 10] = 255;
+            tall_caret.luma[y * 64 + 11] = 255;
+        }
+        assert!(!patch_changed(&base, &tall_caret));
+
+        let mut checkmark = base.clone();
+        for x in 10..26 {
+            checkmark.luma[30 * 64 + x] = 255;
+        }
+        assert!(patch_changed(&base, &checkmark));
 
         let mut focus = base.clone();
         for y in 20..30 {
