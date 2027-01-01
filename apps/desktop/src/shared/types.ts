@@ -608,7 +608,7 @@ export interface EngineError {
 
 export interface SessionTurnAction {
   label: string;
-  status: "pending" | "ok" | "unchanged" | "failed" | "cancelled";
+  status: "pending" | "ok" | "unchanged" | "unverified" | "failed" | "cancelled";
   detail?: string;
   evidence?: string[];
 }

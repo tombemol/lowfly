@@ -856,6 +856,7 @@ kbd {
   background: var(--lf-danger-soft);
 }
 .history-action.is-unchanged .history-action-badge,
+.history-action.is-unverified .history-action-badge,
 .history-action.is-cancelled .history-action-badge {
   color: var(--lf-text-dim);
   background: var(--lf-ink-4);

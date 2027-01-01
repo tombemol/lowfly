@@ -197,6 +197,15 @@ test("action-loop: point_at is guide, canonical key ordering, 5-step ring, evide
 
   const noEvidence = loop.buildVerification({ ok: true, detail: "ok", yielded: false, changed: false, ms: 10 });
   assert.equal(noEvidence.postcondition, "not_met");
+
+  const openedDifferentWindow = loop.buildVerification(
+    { ok: true, detail: "opened link", yielded: false, changed: false, ms: 10, evidence: ["window_changed"] },
+    undefined,
+    undefined,
+    "open_url",
+  );
+  assert.equal(openedDifferentWindow.postcondition, "unknown");
+  assert.deepEqual(openedDifferentWindow.evidence, ["focus"]);
 });
 
 // ---------------------------------------------------------------- providers/catalog.ts

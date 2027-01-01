@@ -69,6 +69,15 @@ test("systemPrompt reflects each configured personality", () => {
   assert.match(promptFor("direto"), /ultra-crisp and tactical/);
 });
 
+test("systemPrompt targets the GitHub profile overview and verifies it after navigation", () => {
+  const prompt = systemPrompt({ config: DEFAULT_CONFIG, providerName: "Gemini", model: "flash", desktop: null });
+  assert.match(prompt, /https:\/\/github\.com\/<login>/i);
+  assert.match(prompt, /without \?tab=repositories or \/repositories/i);
+  assert.match(prompt, /read the login from the visible GitHub page/i);
+  assert.match(prompt, /ask once if the login is not visible or is ambiguous/i);
+  assert.match(prompt, /inspect the returned screen and confirm the profile overview/i);
+});
+
 test("session report keeps action metadata and ignores idle takeover events", async () => {
   const r = sessionRig({}, { ...ok, ms: 450, changed: false, hit: { name: "Save", role: "button", source: "point", x: 20, y: 30 } });
   await r.start();
@@ -86,6 +95,19 @@ test("session report keeps action metadata and ignores idle takeover events", as
   assert.deepEqual({ source: action?.source, durationMs: action?.durationMs, changed: action?.changed }, { source: "point", durationMs: 450, changed: false });
   assert.equal(totals.pointFallbacks, 1);
   assert.equal(events.some((event) => event.kind === "user_takeover"), false);
+});
+
+test("open_url stays unverified when the browser switches windows without proving the destination", async () => {
+  const r = sessionRig({}, { ...ok, changed: false, evidence: ["window_changed"] });
+  await r.start();
+  r.brains[0]!.events.userText("Abra meu perfil do GitHub", true);
+  r.brains[0]!.events.toolCalls([call("open-profile", "open_url", { url: "https://github.com/example" })]);
+  while (r.results.length < 1) await tick(2);
+  const verification = r.results[0]![0]!.output.verification as { postcondition: string; visibleEffect: string };
+  assert.equal(verification.visibleEffect, "changed");
+  assert.equal(verification.postcondition, "unknown");
+  assert.equal(r.engine.getSnapshot().history?.at(-1)?.actions[0]?.status, "unverified");
+  r.engine.stop();
 });
 
 test("vault summary is included as data only and memory tools bypass desktop actions", async () => {

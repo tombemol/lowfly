@@ -182,7 +182,7 @@ pub fn run(app: &AppHandle, action: &Action, cancel: &Cancel) -> ActResult {
     if acted && window.as_ref().map(|w| w.hwnd) != front {
         run.push_evidence("window_changed");
     }
-    if acted && mutating {
+    let after_focus = if acted && mutating {
         let after_focus = eyes::focused_snapshot();
         if let (Some(before), Some(after)) = (&run.before_focus, &after_focus) {
             let focus_changed =
@@ -205,11 +205,14 @@ pub fn run(app: &AppHandle, action: &Action, cancel: &Cancel) -> ActResult {
         } else if run.before_focus.is_some() != after_focus.is_some() {
             run.push_evidence("focus_changed");
         }
-    }
+        Some(after_focus)
+    } else {
+        None
+    };
     run.out.changed = screen_changed || (acted && mutating && !run.out.evidence.is_empty());
     run.out.window = window.map(|w| w.title);
     if acted {
-        run.describe_focus(action);
+        run.describe_focus(action, after_focus.as_ref());
         run.check_closed(action);
     }
     run.out.ms = start.elapsed().as_millis() as u64;
@@ -230,6 +233,28 @@ fn guard_unavailable_stop() -> Stop {
             "not done: input safety guard is unavailable (low-level mouse/keyboard hooks are not active).{suffix} Tell the user to restart LowFly or check security software blocking input hooks."
         ),
     )
+}
+
+/// Retries a read-only focus lookup when UIA is temporarily incomplete or still reports the old focus.
+fn retry_focus_read<T, E>(
+    attempts: usize,
+    mut read: impl FnMut() -> Result<T, E>,
+    mut is_ready: impl FnMut(&T) -> bool,
+    mut pause: impl FnMut() -> Step<()>,
+) -> Step<Result<T, E>> {
+    let attempts = attempts.max(1);
+    let mut last = None;
+    for attempt in 0..attempts {
+        let result = read();
+        if result.as_ref().is_ok_and(&mut is_ready) {
+            return Ok(result);
+        }
+        last = Some(result);
+        if attempt + 1 < attempts {
+            pause()?;
+        }
+    }
+    Ok(last.expect("focus read always makes at least one attempt"))
 }
 
 impl Run<'_> {
@@ -727,7 +752,7 @@ impl Run<'_> {
                 }
                 apps::open_url(url)?;
                 self.settle = SETTLE_OPEN;
-                Ok(format!("opened {url} in the default browser"))
+                Ok(format!("requested {url} in the default browser; inspect the screen to confirm the destination"))
             }
             "window" => self.window(action),
             "system" => self.system(action),
@@ -840,37 +865,33 @@ impl Run<'_> {
 
     fn ensure_focused_editable(&self, retry_once: bool) -> Step<Option<usize>> {
         let attempts = if retry_once { 2 } else { 1 };
-        for attempt in 0..attempts {
-            let focused = eyes::focused_checked().map_err(|_| {
-                Stop::Coded(
-                    "focus_unverified",
-                    "not done: could not verify the focused control before clearing or typing (accessibility timed out or was incomplete)."
-                        .into(),
-                )
-            })?;
-            match focused {
-                Some(item) if item.editable => return Ok(item.value.as_ref().map(|v| v.chars().count())),
-                Some(_) | None if attempt + 1 < attempts => {
-                    self.sleep(Duration::from_millis(40))?;
-                }
-                Some(item) => {
-                    return Err(Stop::Coded(
-                        "not_editable",
-                        format!(
-                            "not done: focused control ({} '{}') is not editable; refusing to clear or type.",
-                            item.role, item.name
-                        ),
-                    ));
-                }
-                None => {
-                    return Err(Stop::Coded(
-                        "not_editable",
-                        "not done: no editable control has keyboard focus; refusing to clear or type.".into(),
-                    ));
-                }
-            }
+        let focused = retry_focus_read(
+            attempts,
+            eyes::focused_checked,
+            |item| item.as_ref().is_some_and(|item| item.editable),
+            || self.sleep(Duration::from_millis(40)),
+        )?
+        .map_err(|_| {
+            Stop::Coded(
+                "focus_unverified",
+                "not done: could not verify the focused control before clearing or typing (accessibility timed out or was incomplete)."
+                    .into(),
+            )
+        })?;
+        match focused {
+            Some(item) if item.editable => Ok(item.value.as_ref().map(|v| v.chars().count())),
+            Some(item) => Err(Stop::Coded(
+                "not_editable",
+                format!(
+                    "not done: focused control ({} '{}') is not editable; refusing to clear or type.",
+                    item.role, item.name
+                ),
+            )),
+            None => Err(Stop::Coded(
+                "not_editable",
+                "not done: no editable control has keyboard focus; refusing to clear or type.".into(),
+            )),
         }
-        Err(Stop::Coded("not_editable", "not done: no editable control has keyboard focus.".into()))
     }
 
     fn type_text(&mut self, action: &Action) -> Step<String> {
@@ -1495,11 +1516,15 @@ impl Run<'_> {
         Ok(format!("pointed at {}", name_of(&hit)))
     }
 
-    fn describe_focus(&mut self, action: &Action) {
-        let Some(item) = eyes::focused() else { return };
-        self.out.focused = Some(format!("{} \"{}\"", item.role, item.name));
+    fn describe_focus(&mut self, action: &Action, after_focus: Option<&Option<eyes::FocusedSnapshot>>) {
+        let focus = if let Some(after_focus) = after_focus {
+            after_focus.as_ref().map(|item| (item.role.clone(), item.name.clone(), item.value_len))
+        } else {
+            eyes::focused().map(|item| (item.role, item.name, item.value.as_ref().map(|v| v.chars().count())))
+        };
+        let Some((role, name, after_len)) = focus else { return };
+        self.out.focused = Some(format!("{role} \"{name}\""));
         if action.kind == "type" && !action.submit {
-            let after_len = item.value.as_ref().map(|v| v.chars().count());
             match (self.before_value_len, after_len) {
                 (Some(before), Some(after)) => {
                     let delta = after as isize - before as isize;
@@ -1673,5 +1698,42 @@ mod tests {
         assert!(risk_unchanged(Some(&src), &src));
         assert!(risk_unchanged(Some(&dest), &dest));
         assert!(!risk_unchanged(Some(&src), &risk("send", "Outro", "hwnd:10|uia:source")));
+    }
+
+    #[test]
+    fn focus_lookup_retries_transient_errors_and_stale_focus_but_stays_bounded() {
+        use std::collections::VecDeque;
+
+        let mut reads = VecDeque::from([Err("timeout"), Ok("old focus"), Ok("editable")]);
+        let mut pauses = 0;
+        let result = retry_focus_read(
+            3,
+            || reads.pop_front().expect("scripted focus result"),
+            |value| *value == "editable",
+            || {
+                pauses += 1;
+                Ok(())
+            },
+        )
+        .ok()
+        .expect("scripted focus retry should not be cancelled");
+        assert_eq!(result, Ok("editable"));
+        assert_eq!(pauses, 2);
+
+        let mut reads = VecDeque::from([Err("timeout"), Err("timeout")]);
+        let mut pauses = 0;
+        let result = retry_focus_read(
+            2,
+            || reads.pop_front().expect("scripted focus result"),
+            |_: &&str| false,
+            || {
+                pauses += 1;
+                Ok(())
+            },
+        )
+        .ok()
+        .expect("scripted focus retry should not be cancelled");
+        assert_eq!(result, Err("timeout"));
+        assert_eq!(pauses, 1);
     }
 }

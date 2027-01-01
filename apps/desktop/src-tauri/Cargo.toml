@@ -1,6 +1,6 @@
 [package]
 name = "lowfly-desktop"
-version = "2.0.0"
+version = "2.1.0"
 description = "LowFly: voice-controlled computer use for Windows"
 authors = ["LowFly contributors"]
 edition = "2024"

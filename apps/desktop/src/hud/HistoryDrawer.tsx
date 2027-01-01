@@ -7,6 +7,7 @@ const ACTION_STATUS_LABEL: Record<SessionTurnAction["status"], string> = {
   pending: "Vou fazer",
   ok: "Fiz",
   unchanged: "Sem mudança",
+  unverified: "Não confirmado",
   failed: "Falhou",
   cancelled: "Cancelado",
 };

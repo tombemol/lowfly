@@ -766,7 +766,7 @@ export function createEngineWith(deps: Deps): Engine {
     refresh();
     totals.actions += 1;
     record("action_started", action.kind);
-    const historyAction: { label: string; status: "pending" | "ok" | "unchanged" | "failed" | "cancelled"; evidence?: string[] } = {
+    const historyAction: { label: string; status: "pending" | "ok" | "unchanged" | "unverified" | "failed" | "cancelled"; evidence?: string[] } = {
       label,
       status: "pending",
     };
@@ -826,7 +826,7 @@ export function createEngineWith(deps: Deps): Engine {
             break;
           }
           const stepLabel = describe(action, config.language);
-          const historyAction: { label: string; status: "pending" | "ok" | "unchanged" | "failed" | "cancelled"; evidence?: string[] } = {
+          const historyAction: { label: string; status: "pending" | "ok" | "unchanged" | "unverified" | "failed" | "cancelled"; evidence?: string[] } = {
             label: stepLabel,
             status: "pending",
           };
@@ -1220,7 +1220,7 @@ export function createEngineWith(deps: Deps): Engine {
       const label = describeToolName("read_clipboard", config.language);
       set({ action: label });
       refresh();
-      const historyAction: { label: string; status: "pending" | "ok" | "unchanged" | "failed" | "cancelled" } = {
+      const historyAction: { label: string; status: "pending" | "ok" | "unchanged" | "unverified" | "failed" | "cancelled" } = {
         label,
         status: "pending",
       };
@@ -1277,7 +1277,7 @@ export function createEngineWith(deps: Deps): Engine {
       const label = describeToolName("write_clipboard", config.language);
       set({ action: label });
       refresh();
-      const historyAction: { label: string; status: "pending" | "ok" | "unchanged" | "failed" | "cancelled" } = {
+      const historyAction: { label: string; status: "pending" | "ok" | "unchanged" | "unverified" | "failed" | "cancelled" } = {
         label,
         status: "pending",
       };
@@ -1348,7 +1348,7 @@ export function createEngineWith(deps: Deps): Engine {
     const toolCode = TOOLS.find((tool) => tool.name === call.name)?.name;
     totals.actions += 1;
     record("action_started", toolCode);
-    const historyAction: { label: string; status: "pending" | "ok" | "unchanged" | "failed" | "cancelled"; evidence?: string[] } = {
+    const historyAction: { label: string; status: "pending" | "ok" | "unchanged" | "unverified" | "failed" | "cancelled"; evidence?: string[] } = {
       label: describe(action, config.language),
       status: "pending",
     };
@@ -1439,7 +1439,15 @@ export function createEngineWith(deps: Deps): Engine {
       if (result.ok && !result.changed && expectsChange) totals.unchangedActions += 1;
       if (call.name === "show_guide" && result.ok) set({ guideActive: true, overlayMode: "show" });
       if (result.evidence?.length) historyAction.evidence = result.evidence;
-      if (currentTurn) historyAction.status = !result.ok ? "failed" : !expectsChange || result.changed ? "ok" : "unchanged";
+      if (currentTurn) {
+        historyAction.status = !result.ok
+          ? "failed"
+          : call.name === "open_url"
+            ? "unverified"
+            : !expectsChange || result.changed
+              ? "ok"
+              : "unchanged";
+      }
       if (result.ok && !result.changed && expectsChange) record("action_unverified", toolCode);
 
       let postImage: string | undefined;
@@ -1465,7 +1473,7 @@ export function createEngineWith(deps: Deps): Engine {
           log("warn", `observe: ${String(error)}`);
         }
       }
-      const output = report(result, beforeFrameId, currentFrameTag);
+      const output = report(result, beforeFrameId, currentFrameTag, call.name);
       if (approvedNow) {
         justDone = { key, at: Date.now(), turnId: activeUserTurnId, frameTag: currentFrameTag, output };
       }
@@ -1481,9 +1489,9 @@ export function createEngineWith(deps: Deps): Engine {
     }
   }
 
-  function report(result: ActResult, beforeFrameId?: string, afterFrameId: string = currentFrameTag): Record<string, unknown> {
+  function report(result: ActResult, beforeFrameId?: string, afterFrameId: string = currentFrameTag, actionName?: string): Record<string, unknown> {
     const output: Record<string, unknown> = { ok: result.ok, detail: result.detail };
-    output.verification = loop.buildVerification(result, beforeFrameId, afterFrameId);
+    output.verification = loop.buildVerification(result, beforeFrameId, afterFrameId, actionName);
     if (result.reasonCode) output.reason_code = result.reasonCode;
     if (result.window) output.active_window = result.window;
     if (result.focused) output.focused = result.focused;

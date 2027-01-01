@@ -67,7 +67,7 @@ export interface ActionLoop {
   actionKey(call: ToolCall, window: string | null, frameTag: string): string;
   checkBefore(call: ToolCall, window: string | null, frameTag: string): { allowed: true; key: string } | { allowed: false; reasonCode: "loop_blocked"; detail: string };
   resetLastAction(): void;
-  buildVerification(result: ActResult, beforeFrameId?: string, afterFrameId?: string): ActionVerification;
+  buildVerification(result: ActResult, beforeFrameId?: string, afterFrameId?: string, actionName?: string): ActionVerification;
   splitBatch(calls: ToolCall[]): { run: ToolCall[]; skipped: ToolCall[] };
 }
 
@@ -124,7 +124,7 @@ export function createActionLoop(): ActionLoop {
       return { allowed: true, key };
     },
     resetLastAction,
-    buildVerification(result, beforeFrameId, afterFrameId) {
+    buildVerification(result, beforeFrameId, afterFrameId, actionName) {
       const rawEvidence = result.evidence ?? [];
       const hasStrongEvidence = rawEvidence.some((tag) => STRONG_EVIDENCE.has(tag));
       const hasFrameDiff = result.changed || rawEvidence.includes("frame_diff");
@@ -136,6 +136,9 @@ export function createActionLoop(): ActionLoop {
       if (!result.ok) {
         visibleEffect = "unknown";
         postcondition = "not_met";
+      } else if (actionName === "open_url") {
+        visibleEffect = captureFailed ? "unknown" : hasStrongEvidence || hasFrameDiff ? "changed" : "unchanged";
+        postcondition = "unknown";
       } else if (hasStrongEvidence) {
         visibleEffect = "changed";
         postcondition = "met";
