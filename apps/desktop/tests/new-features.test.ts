@@ -5,7 +5,7 @@ import { systemPrompt } from "../src/engine/prompt.ts";
 import { createLlm, type Msg } from "../src/engine/cascade/llm.ts";
 import { buildSttPrompt, normalizePcm } from "../src/engine/cascade/stt.ts";
 import { cleanForSpeech, createNeuralTts, resolveNeuralVoice } from "../src/engine/cascade/tts.ts";
-import { activeModel, isModelCompatibleWithAuth } from "../src/providers/catalog.ts";
+import { activeModel, defaultChatGptModel, isModelCompatibleWithAuth } from "../src/providers/catalog.ts";
 import { checkProvider } from "../src/providers/check.ts";
 import { DEFAULT_CONFIG, type Action, type ActResult, type AppConfig, type Brain, type BrainOptions, type HttpRequest, type HttpResponse, type Net } from "../src/shared/types.ts";
 
@@ -159,8 +159,9 @@ test("ChatGPT model check uses OAuth and exposes only cascade models; active mod
   assert.equal(request?.url, "https://api.openai.com/v1/models");
   assert.equal(request?.headers?.authorization, "Bearer {{oauth:chatgpt}}");
   assert.deepEqual(checked.models.map((m) => [m.id, m.mode]), [["gpt-6.1-terra", "cascade"], ["gpt-custom", "cascade"]]);
-  assert.equal(activeModel({ ...config, models: { ...config.models, openai: "" } }).id, "gpt-6.1-terra");
-  assert.equal(activeModel({ ...config, models: { ...config.models, openai: "gpt-realtime-2.1" } }).id, "gpt-realtime-2.1");
+  assert.equal(activeModel({ ...config, models: { ...config.models, openai: "" } }).id, defaultChatGptModel());
+  assert.equal(activeModel({ ...config, models: { ...config.models, openai: "gpt-realtime-2.1" } }).id, defaultChatGptModel());
+  assert.equal(activeModel({ ...config, openaiChatgptModel: "gpt-6-luna" }).id, "gpt-6-luna");
   assert.equal(isModelCompatibleWithAuth("openai", "gpt-realtime-2.1", "chatgpt"), false);
 });
 
@@ -216,9 +217,11 @@ test("neural TTS cleans markdown, pipelines Edge audio, falls back, and cancels 
 
   tts.speak("**Primeira** frase.");
   tts.speak("Segunda frase.");
-  assert.equal(calls, 2, "second sentence starts synthesizing before first finishes");
+  await tick(5);
+  assert.equal(calls, 1, "bounded synthesis concurrency = 1 waits for first sentence before starting second");
   releaseFirst();
-  await tick(10);
+  await tick(15);
+  assert.equal(calls, 2);
   assert.deepEqual(played, ["mp3:Primeira frase.", "mp3:Segunda frase."]);
 
   // Barge-in clear cancels pending synthesis before playback.
@@ -239,6 +242,7 @@ test("neural TTS cleans markdown, pipelines Edge audio, falls back, and cancels 
     },
   });
   barge.speak("Texto cancelado.");
+  await tick(5);
   barge.clear();
   releasePending();
   await tick(10);
@@ -279,6 +283,7 @@ test("neural TTS cleans markdown, pipelines Edge audio, falls back, and cancels 
     },
   });
   unblocked.speak("Travada.");
+  await tick(5);
   unblocked.clear();
   unblocked.speak("Nova frase.");
   await tick(10);

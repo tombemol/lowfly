@@ -2,6 +2,36 @@
 <html lang="pt-BR">
   <head>
     <meta charset="UTF-8" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      (() => {
+        const meta = document.querySelector('meta[name="color-scheme"]');
+        const params = new URLSearchParams(location.search);
+        const paramTheme = params.get("theme");
+        let theme = paramTheme === "dark" || paramTheme === "light" || paramTheme === "system" ? paramTheme : null;
+        if (!theme) {
+          try {
+            const stored = localStorage.getItem("lowfly-theme");
+            if (stored === "dark" || stored === "light" || stored === "system") theme = stored;
+          } catch {}
+        }
+        if (meta) {
+          meta.content = theme === "dark" || theme === "light" ? theme : "light dark";
+        }
+        const root = document.documentElement;
+        const density = params.get("density");
+        if (density === "compact" || density === "comfortable") root.dataset.density = density;
+        const paramContrast = params.get("contrast");
+        if (paramContrast !== null) {
+          if (paramContrast === "high") root.dataset.contrast = "high";
+        } else {
+          try {
+            if (localStorage.getItem("lowfly-contrast") === "high") root.dataset.contrast = "high";
+          } catch {}
+        }
+      })();
+    </script>
+    <style>html,body{background:transparent}</style>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>LowFly</title>
   </head>

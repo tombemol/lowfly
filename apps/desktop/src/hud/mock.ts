@@ -1,6 +1,18 @@
-// Stand-in engine: used until src/engine/index.ts exists and when the page is opened in a
-// plain browser. `?phase=acting` picks a state, `?demo=1` walks through all of them.
-import type { ConfirmRequest, Engine, EngineSnapshot, Phase } from "../shared/types.ts";
+// Stand-in engine for plain-browser visual QA and dev preview.
+// Query params:
+//   ?state=off|connecting|listening|thinking|speaking|acting|yielding|confirming|error  (alias: ?phase=)
+//   ?dictating=1  ?draft=1  ?history=1  ?palette=1  ?typing=1  ?guide=1
+//   ?reconnecting=1  ?report=1  ?report=1&friction=1  ?report-error=1
+//   ?mode=both|voice|text  ?theme=dark|light  ?ptt=1  ?aec=0  ?guard-error=1
+//   ?muted=1  ?long=1  ?kind=send|delete|pay  ?confirm=ask  ?fix=settings|retry|microphone
+//   ?demo=1  ?silent=1
+import type {
+  ConfirmRequest,
+  Engine,
+  EngineSnapshot,
+  Phase,
+  SessionTurnEntry,
+} from "../shared/types.ts";
 
 const PHASES: Phase[] = [
   "off",
@@ -16,16 +28,21 @@ const PHASES: Phase[] = [
 
 const LONG = {
   user:
-    "abre a biblioteca da Steam, procura aquele jogo de corrida que eu baixei ontem à noite e me diz quanto falta para terminar de atualizar antes de eu sair de casa",
+    "Abre a biblioteca da Steam, procura aquele jogo de corrida que eu baixei ontem à noite e me diz quanto falta para terminar de atualizar antes de eu sair de casa",
   model:
     "Achei o jogo na sua biblioteca. A atualização está em sessenta e dois por cento e deve terminar em uns quinze minutos, então dá tempo de sobra.",
-  action: "Clicando em Configurações avançadas de compartilhamento da rede doméstica",
-  title: "Enviar mensagem para o grupo Família Oliveira e Amigos do Condomínio no WhatsApp",
+  action: "Clicando em Configurações avançadas de compartilhamento",
+  title: "Enviar mensagem para Família Oliveira no WhatsApp",
   detail:
-    "Para o grupo: “Pessoal, vou chegar uns quarenta minutos atrasado porque o trânsito na marginal está completamente parado. Podem ir pedindo a comida sem mim, eu como o que sobrar. Alguém consegue guardar um lugar perto da janela?”",
+    "Para o grupo: “Pessoal, vou chegar uns quarenta minutos atrasado porque o trânsito na marginal está completamente parado. Podem ir pedindo sem mim.”",
   error:
-    "A conexão com o Gemini caiu três vezes seguidas e eu não consegui voltar. Veja se a internet está funcionando e se a chave ainda tem crédito, depois tente de novo.",
+    "A conexão com o Gemini caiu três vezes seguidas e eu não consegui voltar. Veja se a internet está funcionando e se a chave ainda tem crédito.",
 };
+
+function flag(params: URLSearchParams, name: string): boolean {
+  const value = params.get(name);
+  return value === "1" || value === "true" || value === "";
+}
 
 function confirmFor(auto: boolean, kind: ConfirmRequest["kind"], long: boolean): ConfirmRequest {
   if (kind === "pay") {
@@ -38,8 +55,25 @@ function confirmFor(auto: boolean, kind: ConfirmRequest["kind"], long: boolean):
       totalMs: 0,
     };
   }
+  if (kind === "delete") {
+    return {
+      id: "mock-delete",
+      kind,
+      title: "Apagar pasta “Capturas antigas”",
+      detail: "42 arquivos serão enviados para a Lixeira.",
+      autoAt: auto ? Date.now() + 3000 : null,
+      totalMs: 3000,
+    };
+  }
   if (long) {
-    return { id: "mock-long", kind, title: LONG.title, detail: LONG.detail, autoAt: auto ? Date.now() + 3000 : null, totalMs: 3000 };
+    return {
+      id: "mock-long",
+      kind,
+      title: LONG.title,
+      detail: LONG.detail,
+      autoAt: auto ? Date.now() + 3000 : null,
+      totalMs: 3000,
+    };
   }
   return {
     id: "mock-1",
@@ -51,12 +85,68 @@ function confirmFor(auto: boolean, kind: ConfirmRequest["kind"], long: boolean):
   };
 }
 
+function createSampleHistory(): SessionTurnEntry[] {
+  return [
+    {
+      id: "turn-1",
+      atMs: 8_400,
+      userText: "Abre o Spotify e aumenta o volume",
+      actions: [
+        {
+          label: "Focar janela Spotify",
+          status: "ok",
+          detail: "Janela trazida para frente",
+          evidence: ["window_changed", "frame_diff"],
+        },
+        {
+          label: "Aumentar volume para 70%",
+          status: "ok",
+          detail: "Controle de mídia atualizado",
+          evidence: ["uia", "focus"],
+        },
+      ],
+      modelText: "Pronto, trouxe o Spotify para frente e subi o volume para 70%.",
+    },
+    {
+      id: "turn-2",
+      atMs: 26_100,
+      userText: "Mostra o botão de exportar relatório",
+      actions: [
+        {
+          label: "Destacar “Exportar Markdown”",
+          status: "unchanged",
+          detail: "Elemento destacado sem clicar",
+          evidence: ["uia"],
+        },
+      ],
+      modelText: "Destaquei o botão “Exportar Markdown” no canto superior direito.",
+    },
+    {
+      id: "turn-3",
+      atMs: 41_900,
+      userText: "Fecha a aba antiga do Grafana",
+      actions: [
+        {
+          label: "Fechar aba “Grafana — staging”",
+          status: "failed",
+          detail: "Janela mudou antes do clique",
+          evidence: ["focus"],
+        },
+      ],
+      modelText: "Não consegui fechar porque o Chrome trocou de aba antes do clique.",
+    },
+  ];
+}
+
 export function createMockEngine(search = globalThis.location?.search ?? ""): Engine {
   const params = new URLSearchParams(search);
-  const wanted = params.get("phase") as Phase | null;
-  const initial: Phase = wanted && PHASES.includes(wanted) ? wanted : "off";
-  const long = params.has("long");
-  const kind = (params.get("kind") as ConfirmRequest["kind"] | null) ?? "send";
+  const rawState = params.get("state") ?? params.get("phase");
+  const initial: Phase = rawState && PHASES.includes(rawState as Phase) ? (rawState as Phase) : "off";
+  const long = flag(params, "long");
+  const kindParam = params.get("kind");
+  const kind: ConfirmRequest["kind"] =
+    kindParam === "pay" || kindParam === "delete" || kindParam === "other" ? kindParam : "send";
+  const aecOff = params.get("aec") === "0" || flag(params, "aec-off");
   const listeners = new Set<() => void>();
 
   const base: EngineSnapshot = {
@@ -64,15 +154,18 @@ export function createMockEngine(search = globalThis.location?.search ?? ""): En
     provider: "gemini",
     providerName: "Gemini",
     model: "gemini-live-1",
-    muted: params.has("muted"),
-    typing: params.has("typing"),
+    muted: flag(params, "muted"),
+    typing: flag(params, "typing"),
     userText: "",
     modelText: "",
     action: null,
+    guideActive: flag(params, "guide"),
+    overlayMode: flag(params, "guide") ? "show" : "act",
+    history: flag(params, "history") ? createSampleHistory() : [],
     confirm: null,
     error: null,
     usage: { inputTokens: 0, outputTokens: 0, usd: null, startedAt: null },
-    lastReport: params.has("report")
+    lastReport: flag(params, "report")
       ? {
           id: "mock-report",
           startedAt: Date.now() - 125_000,
@@ -82,34 +175,75 @@ export function createMockEngine(search = globalThis.location?.search ?? ""): En
           model: "gemini-live-1",
           durationMs: 125_000,
           actions: 7,
-          frictionCount: params.has("friction") ? 2 : 0,
+          frictionCount: flag(params, "friction") ? 2 : 0,
           estimatedUsd: 0.03,
           mdPath: "mock-report.md",
         }
       : null,
-    reportError: params.has("report-error") ? "Falha simulada ao salvar" : null,
+    reportError: flag(params, "report-error")
+      ? "Não foi possível salvar o relatório"
+      : null,
+    dictating: flag(params, "dictating"),
+    pttActive: flag(params, "ptt"),
+    dictationDraft: flag(params, "draft")
+      ? "Oi Marina, já estou saindo de casa e chego em uns quinze minutos. Pode ir escolhendo a mesa!"
+      : null,
+    reconnecting: flag(params, "reconnecting"),
+    activeProfile: null,
+    lastActionMs: null,
+    guardError: flag(params, "guard-error")
+      ? "Gancho de teclado indisponível neste momento"
+      : null,
+    aecActive: aecOff ? false : true,
   };
 
   function forPhase(phase: Phase, previous: EngineSnapshot): EngineSnapshot {
     const running = phase !== "off" && phase !== "error";
     const talked = phase !== "off" && phase !== "connecting" && phase !== "error";
+    const fixParam = params.get("fix");
+    const fix =
+      fixParam === "retry" || fixParam === "microphone" || fixParam === "settings"
+        ? fixParam
+        : "settings";
+
     return {
       ...previous,
       phase,
-      userText: talked ? (long ? LONG.user : "abre a biblioteca da Steam e procura aquele jogo de corrida que eu baixei ontem") : "",
-      modelText: phase === "speaking" || phase === "acting" ? (long ? LONG.model : "Abrindo a biblioteca agora.") : "",
-      action: phase === "acting" ? (long ? LONG.action : "Clicando em Biblioteca") : null,
-      confirm: phase === "confirming" ? confirmFor(params.get("confirm") !== "ask", kind, long) : null,
+      userText: talked
+        ? long
+          ? LONG.user
+          : "Abre o Spotify e aumenta o volume"
+        : "",
+      modelText:
+        phase === "speaking" || phase === "acting"
+          ? long
+            ? LONG.model
+            : "Abrindo o Spotify e aumentando o volume para 70%."
+          : "",
+      action:
+        phase === "acting"
+          ? long
+            ? LONG.action
+            : "Aumentando volume do Spotify"
+          : null,
+      activeProfile: running || previous.dictating ? "Chrome" : null,
+      lastActionMs:
+        running && (phase === "acting" || phase === "listening" || phase === "speaking")
+          ? 38
+          : null,
+      confirm:
+        phase === "confirming"
+          ? confirmFor(params.get("confirm") !== "ask", kind, long)
+          : null,
       error:
         phase === "error"
           ? {
-              message:
-                long
-                  ? LONG.error
-                  : params.get("fix") === "microphone"
+              message: long
+                ? LONG.error
+                : fix === "microphone"
                   ? "Não consegui ouvir o microfone. Escolha outro e tente de novo."
                   : "A chave do Gemini foi recusada. Confira a chave nas configurações.",
-              fix: (params.get("fix") as "settings" | "retry" | "microphone" | null) ?? "settings",
+              fix,
             }
           : null,
       usage: running
@@ -127,7 +261,7 @@ export function createMockEngine(search = globalThis.location?.search ?? ""): En
   };
   const go = (phase: Phase) => set(forPhase(phase, snapshot));
 
-  if (params.has("demo")) {
+  if (flag(params, "demo")) {
     let index = 0;
     const walk = () => {
       go(PHASES[index % PHASES.length] ?? "off");
@@ -137,9 +271,7 @@ export function createMockEngine(search = globalThis.location?.search ?? ""): En
     timer = setTimeout(walk, 600);
   }
 
-  // Levels come from the clock, so nothing runs unless somebody reads them.
-  // `?silent=1`: a quiet room, to check that the meter stops drawing.
-  const silent = params.has("silent");
+  const silent = flag(params, "silent");
   const wobble = (speed: number) => {
     if (silent) return 0;
     const t = performance.now() / 1000;
@@ -156,7 +288,9 @@ export function createMockEngine(search = globalThis.location?.search ?? ""): En
     },
     levels: {
       get mic() {
-        return snapshot.phase === "listening" && !snapshot.muted ? wobble(7.3) : 0;
+        return (snapshot.phase === "listening" || snapshot.dictating) && !snapshot.muted
+          ? wobble(7.3)
+          : 0;
       },
       get out() {
         return snapshot.phase === "speaking" ? wobble(9.1) : 0;
@@ -165,11 +299,11 @@ export function createMockEngine(search = globalThis.location?.search ?? ""): En
     async start() {
       clearTimeout(timer);
       go("connecting");
-      timer = setTimeout(() => go("listening"), 900);
+      timer = setTimeout(() => go("listening"), 850);
     },
     stop() {
       clearTimeout(timer);
-      set({ ...forPhase("off", snapshot), typing: false });
+      set({ ...forPhase("off", snapshot), typing: false, dictating: false, reconnecting: false });
     },
     toggle() {
       if (snapshot.phase === "off" || snapshot.phase === "error") void this.start();
@@ -182,12 +316,75 @@ export function createMockEngine(search = globalThis.location?.search ?? ""): En
       set({ ...snapshot, typing: open });
     },
     sendText(text) {
-      set({ ...snapshot, userText: text, phase: "thinking" });
+      const nextEntry: SessionTurnEntry = {
+        id: `turn-${Date.now()}`,
+        atMs: Date.now() - (snapshot.usage.startedAt ?? Date.now()),
+        userText: text,
+        actions: [{ label: "Processando pedido", status: "pending" }],
+        modelText: "",
+      };
+      set({
+        ...snapshot,
+        userText: text,
+        phase: "thinking",
+        history: [...(snapshot.history ?? []), nextEntry],
+      });
       clearTimeout(timer);
-      timer = setTimeout(() => go("acting"), 900);
+      timer = setTimeout(() => {
+        const updated = (snapshot.history ?? []).map((entry) =>
+          entry.id === nextEntry.id
+            ? {
+                ...entry,
+                actions: [
+                  {
+                    label: "Executar comando na tela",
+                    status: "ok" as const,
+                    evidence: ["window_changed", "frame_diff"],
+                  },
+                ],
+                modelText: `Feito: “${text}”.`,
+              }
+            : entry,
+        );
+        set({
+          ...forPhase("acting", snapshot),
+          userText: text,
+          modelText: `Feito: “${text}”.`,
+          history: updated,
+        });
+      }, 900);
     },
     answerConfirm(_id, ok) {
       go(ok ? "acting" : "listening");
+    },
+    dismissGuide() {
+      set({ ...snapshot, guideActive: false, overlayMode: "act" });
+    },
+    clearHistory() {
+      set({ ...snapshot, history: [] });
+    },
+    startDictation() {
+      set({ ...snapshot, dictating: true, activeProfile: snapshot.activeProfile ?? "Chrome" });
+    },
+    stopDictation() {
+      set({ ...snapshot, dictating: false });
+    },
+    runRoutine(id) {
+      const label = `Rotina “${id}”`;
+      set({
+        ...forPhase("acting", snapshot),
+        action: `Executando ${label}`,
+        lastActionMs: 38,
+      });
+    },
+    dismissDictationDraft() {
+      set({ ...snapshot, dictationDraft: null });
+    },
+    async retryDictationDraft() {
+      set({ ...snapshot, dictationDraft: null, lastActionMs: 24 });
+    },
+    async triggerSomPreview(_on) {
+      // Visual overlay preview is driven by the desktop shell when inside Tauri.
     },
   };
 }

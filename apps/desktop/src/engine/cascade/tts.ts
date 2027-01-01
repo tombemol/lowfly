@@ -73,9 +73,27 @@ export function base64ToPcm16(b64: string): Int16Array {
   return pcm;
 }
 
+export interface TtsStreamEvent {
+  type: "chunk" | "done" | "error";
+  seq?: number;
+  audioBase64?: string;
+  mime?: string;
+  message?: string;
+}
+
+export function formatTtsRate(rate: number | undefined): string {
+  const numeric = typeof rate === "number" && Number.isFinite(rate) ? Math.round(rate) : 6;
+  const clamped = Math.max(-99, Math.min(99, numeric));
+  return `${clamped >= 0 ? "+" : ""}${clamped}%`;
+}
+
 export interface NeuralTtsPlayer {
   enqueue(pcm: Int16Array): void;
   enqueueEncoded?: (bytes: Uint8Array) => Promise<void>;
+  beginStream?: (mime?: string) => string | null;
+  pushStreamChunk?: (streamId: string, bytes: Uint8Array) => void;
+  endStream?: (streamId: string) => Promise<void>;
+  cancelStream?: (streamId?: string) => void;
   speak(text: string, language: string, localOnly?: boolean, onError?: (reason: string) => void): boolean | void;
   clear(): void;
   readonly playing?: boolean;
@@ -86,6 +104,15 @@ export interface NeuralTtsOptions {
   net: Net;
   player: NeuralTtsPlayer;
   ttsEdgeSpeak?: (text: string, voice: string, language: string, rate?: string) => Promise<TtsAudio>;
+  ttsEdgeStream?: (
+    streamId: string,
+    text: string,
+    voice: string,
+    language: string,
+    rate: string | undefined,
+    onEvent: (event: TtsStreamEvent) => void,
+  ) => Promise<void>;
+  ttsEdgeCancel?: (streamId: string) => Promise<void> | void;
   onLog?: (message: string) => void;
   onFirstAudio?: (ttfbMs: number) => void;
 }
@@ -97,6 +124,7 @@ export interface NeuralTts {
 }
 
 type Synthesis =
+  | { kind: "streamed" }
   | { kind: "encoded"; bytes: Uint8Array }
   | { kind: "pcm"; pcm: Int16Array }
   | { kind: "local" }
@@ -113,8 +141,11 @@ function isLoopbackUrl(raw: string | undefined): boolean {
   }
 }
 
+type ConfigExt = AppConfig & { localOnly?: boolean; ttsRate?: number };
+
 /** Local-only setups stay offline by default unless the user explicitly selects a cloud neural voice. */
 export function prefersLocalTts(config: AppConfig): boolean {
+  if ((config as ConfigExt).localOnly) return true;
   if (config.ttsVoice === "windows") return true;
   if (config.ttsVoice && config.ttsVoice !== "auto") return false;
   return config.provider === "ollama" || config.stt === "local" || (config.provider === "custom" && isLoopbackUrl(config.endpoints.custom));
@@ -122,9 +153,12 @@ export function prefersLocalTts(config: AppConfig): boolean {
 
 export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
   const { config, net, player } = options;
+  const configExt = config as ConfigExt;
   let gen = 0;
   let pending = 0;
   let chain: Promise<void> = Promise.resolve();
+  let streamSerial = 0;
+  let activeStreamId: string | null = null;
   let firstAudioReported = false;
   let turnStartedAt = 0;
   const cooldownUntil = new Map<string, number>();
@@ -132,6 +166,19 @@ export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
 
   function failed(provider: string, duration = 60_000): void {
     cooldownUntil.set(provider, Date.now() + duration);
+  }
+
+  function reportFirstAudio(): void {
+    if (firstAudioReported) return;
+    firstAudioReported = true;
+    options.onFirstAudio?.(performance.now() - turnStartedAt);
+  }
+
+  function speakLocal(clean: string): void {
+    const ok = player.speak(clean, config.language, true, (reason) => {
+      options.onLog?.(`Local Windows TTS error: ${reason}`);
+    });
+    if (ok === false) options.onLog?.("Nenhuma voz local offline disponível neste Windows.");
   }
 
   async function synthesize(clean: string, myGen: number): Promise<Synthesis> {
@@ -142,20 +189,112 @@ export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
       try {
         return await Promise.race([
           promise,
-          new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error("TTS deadline exceeded")), timeoutMs); }),
+          new Promise<T>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("TTS deadline exceeded")), timeoutMs);
+          }),
         ]);
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
     };
     const canTry = (provider: string) => (cooldownUntil.get(provider) ?? 0) <= Date.now();
+    const rate = formatTtsRate(configExt.ttsRate);
+    const voiceId = resolveNeuralVoice(config.ttsVoice, config.language);
     if (myGen !== gen) return { kind: "cancelled" };
 
-    if (options.ttsEdgeSpeak && player.enqueueEncoded && canTry("edge")) {
+    let edgeTimedOut = false;
+    if (
+      options.ttsEdgeStream &&
+      player.beginStream &&
+      player.pushStreamChunk &&
+      player.endStream &&
+      canTry("edge")
+    ) {
+      const ms = remaining();
+      if (ms > 0) {
+        const streamId = `tts-${myGen}-${++streamSerial}-${Date.now().toString(36)}`;
+        const playerStreamId = player.beginStream("audio/mpeg");
+        if (playerStreamId) {
+          activeStreamId = streamId;
+          let gotBytes = false;
+          let streamError: string | null = null;
+          let ttfbTimer: ReturnType<typeof setTimeout> | undefined;
+          const ttfbGate = new Promise<never>((_, reject) => {
+            ttfbTimer = setTimeout(() => {
+              edgeTimedOut = true;
+              reject(new Error("Edge TTS stream TTFB deadline exceeded"));
+            }, ms);
+          });
+          const clearTtfb = () => {
+            if (ttfbTimer !== undefined) {
+              clearTimeout(ttfbTimer);
+              ttfbTimer = undefined;
+            }
+          };
+          try {
+            const runStream = options.ttsEdgeStream(streamId, clean, voiceId, config.language, rate, (event) => {
+              if (myGen !== gen || event.type === "done") return;
+              if (event.type === "error") {
+                streamError = event.message || "Edge TTS stream error";
+                clearTtfb();
+                return;
+              }
+              if (event.type === "chunk" && event.audioBase64) {
+                try {
+                  const bytes = base64ToBytes(event.audioBase64);
+                  if (!bytes.length) return;
+                  if (!gotBytes) {
+                    gotBytes = true;
+                    clearTtfb();
+                    reportFirstAudio();
+                  }
+                  player.pushStreamChunk!(playerStreamId, bytes);
+                } catch (error) {
+                  streamError = String(error);
+                  options.onLog?.(`Edge TTS stream chunk decode error: ${streamError}`);
+                }
+              }
+            });
+            await Promise.race([runStream, ttfbGate]);
+            clearTtfb();
+            if (activeStreamId === streamId) activeStreamId = null;
+            if (myGen !== gen) {
+              player.cancelStream?.(playerStreamId);
+              return { kind: "cancelled" };
+            }
+            if (streamError || !gotBytes) {
+              throw new Error(streamError ?? "Edge TTS stream returned no audio");
+            }
+            try {
+              await player.endStream(playerStreamId);
+            } catch (error) {
+              options.onLog?.(`TTS stream decode/playback error: ${String(error)}`);
+              return { kind: "local" };
+            }
+            return { kind: "streamed" };
+          } catch (error) {
+            clearTtfb();
+            if (activeStreamId === streamId) activeStreamId = null;
+            player.cancelStream?.(playerStreamId);
+            if (edgeTimedOut) {
+              void Promise.resolve(options.ttsEdgeCancel?.(streamId)).catch((err) => {
+                options.onLog?.(`Edge TTS cancel failed: ${String(err)}`);
+              });
+            }
+            if (myGen !== gen) return { kind: "cancelled" };
+            if (edgeTimedOut) failed("edge");
+            options.onLog?.(`Edge Neural TTS stream failed: ${String(error)}`);
+          }
+        }
+      }
+    }
+
+    if (myGen !== gen) return { kind: "cancelled" };
+    if (!edgeTimedOut && options.ttsEdgeSpeak && player.enqueueEncoded && canTry("edge")) {
       try {
         const ms = remaining();
         if (ms <= 0) return { kind: "local" };
-        const audio = await raced(options.ttsEdgeSpeak(clean, resolveNeuralVoice(config.ttsVoice, config.language), config.language, "+6%"), ms);
+        const audio = await raced(options.ttsEdgeSpeak(clean, voiceId, config.language, rate), ms);
         if (myGen !== gen) return { kind: "cancelled" };
         if (audio.audioBase64) return { kind: "encoded", bytes: base64ToBytes(audio.audioBase64) };
         throw new Error("Edge TTS returned no audio");
@@ -167,8 +306,7 @@ export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
     }
 
     if (myGen !== gen) return { kind: "cancelled" };
-    if (net?.request && canTry("gemini")) {
-      const voiceId = resolveNeuralVoice(config.ttsVoice, config.language);
+    if (!prefersLocalTts(config) && !configExt.localOnly && net?.request && canTry("gemini")) {
       const voice = NEURAL_VOICES.find((item) => item.id === voiceId);
       const geminiVoice = voice?.gender === "male" ? "Puck" : "Aoede";
       const endpoint = base("gemini");
@@ -196,7 +334,7 @@ export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
             failed("gemini", 10 * 60_000);
             break;
           }
-          if (response.status >= 400) throw new Error(`Gemini TTS HTTP ${response.status}: ${response.body}`);
+          if (response.status < 200 || response.status >= 300) throw new Error(`Gemini TTS HTTP ${response.status}: ${response.body}`);
           const json = JSON.parse(response.body) as {
             candidates?: { content?: { parts?: { inlineData?: { data?: string } }[] } }[];
           };
@@ -222,8 +360,8 @@ export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
     speak(rawText) {
       const clean = cleanForSpeech(rawText);
       if (!clean) return;
-      if (prefersLocalTts(config)) {
-        if (player.speak(clean, config.language, true) === false) options.onLog?.("Nenhuma voz local offline disponível neste Windows.");
+      if (prefersLocalTts(config) || configExt.localOnly) {
+        speakLocal(clean);
         return;
       }
       const myGen = gen;
@@ -233,31 +371,43 @@ export function createNeuralTts(options: NeuralTtsOptions): NeuralTts {
       }
       if (!turnStartedAt) turnStartedAt = performance.now();
       pending += 1;
-      const audioPromise = synthesize(clean, myGen);
+      // Bounded synthesis concurrency = 1: wait for prior sentence before opening the next socket/request.
       chain = chain
         .then(async () => {
           if (myGen !== gen) return;
-          const result = await audioPromise;
-          if (myGen !== gen || result.kind === "cancelled") return;
-          if ((result.kind === "encoded" || result.kind === "pcm") && !firstAudioReported) {
-            firstAudioReported = true;
-            options.onFirstAudio?.(performance.now() - turnStartedAt);
-          }
-          if (result.kind === "encoded" && player.enqueueEncoded) {
-            await player.enqueueEncoded(result.bytes);
-          } else if (result.kind === "pcm") {
+          const result = await synthesize(clean, myGen);
+          if (myGen !== gen || result.kind === "cancelled" || result.kind === "streamed") return;
+          if (result.kind === "encoded" && result.bytes.length > 0 && player.enqueueEncoded) {
+            reportFirstAudio();
+            try {
+              await player.enqueueEncoded(result.bytes);
+            } catch (error) {
+              options.onLog?.(`TTS audio decode error: ${String(error)}`);
+              if (myGen === gen) speakLocal(clean);
+            }
+          } else if (result.kind === "pcm" && result.pcm.length > 0) {
+            reportFirstAudio();
             player.enqueue(result.pcm);
           } else {
-            if (player.speak(clean, config.language, false) === false) options.onLog?.("Nenhuma voz local offline disponível neste Windows.");
+            speakLocal(clean);
           }
         })
-        .catch(() => {})
+        .catch((error) => {
+          options.onLog?.(`TTS playback error: ${String(error)}`);
+        })
         .finally(() => {
           if (myGen === gen) pending = Math.max(0, pending - 1);
         });
     },
     clear() {
       gen += 1;
+      if (activeStreamId) {
+        const id = activeStreamId;
+        activeStreamId = null;
+        void Promise.resolve(options.ttsEdgeCancel?.(id)).catch((error) => {
+          options.onLog?.(`Edge TTS cancel failed: ${String(error)}`);
+        });
+      }
       firstAudioReported = false;
       turnStartedAt = 0;
       pending = 0;

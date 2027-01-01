@@ -1,13 +1,26 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tauri::ipc::Channel;
+use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, http::HeaderValue};
 
 const TRUSTED_CLIENT_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
 const CHROMIUM_VERSION: &str = "159.0.4402.78";
 const EDGE_ORIGIN: &str = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold";
 const MAX_AUDIO_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STREAM_AUDIO_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TTS_CHUNK_CHARS: usize = 750;
+const MAX_TTS_TEXT_CHARS: usize = 4000;
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,6 +28,92 @@ pub struct TtsAudio {
     pub audio_base64: String,
     pub mime: String,
     pub sample_rate: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum TtsStreamEvent {
+    Chunk {
+        seq: u32,
+        #[serde(rename = "audioBase64")]
+        audio_base64: String,
+        mime: String,
+    },
+    Done,
+    Error {
+        message: String,
+    },
+}
+
+struct StreamCancel {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl StreamCancel {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn wait_cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+fn active_streams() -> &'static Mutex<HashMap<String, Arc<StreamCancel>>> {
+    static STREAMS: OnceLock<Mutex<HashMap<String, Arc<StreamCancel>>>> = OnceLock::new();
+    STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct StreamGuard {
+    id: String,
+    flag: Arc<StreamCancel>,
+}
+
+impl StreamGuard {
+    fn register(id: String) -> Result<Self, String> {
+        if id.trim().is_empty() || id.len() > 128 {
+            return Err("Identificador de transmissão TTS inválido.".to_owned());
+        }
+        let flag = Arc::new(StreamCancel::new());
+        let mut map = active_streams().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = map.insert(id.clone(), flag.clone()) {
+            previous.cancel();
+        }
+        Ok(Self { id, flag })
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        let mut map = active_streams().lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.flag))
+        {
+            map.remove(&self.id);
+        }
+    }
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
@@ -67,10 +166,10 @@ fn sha256(input: &[u8]) -> [u8; 32] {
         msg.push(0)
     }
     msg.extend_from_slice(&bits.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, b) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(b.try_into().unwrap())
+        for (i, b) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*b)
         }
         for i in 16..64 {
             let a = w[i - 15];
@@ -166,14 +265,13 @@ fn clean_speech_text(input: &str) -> String {
     let mut out = String::new();
     let mut rest = input;
     while !rest.is_empty() {
-        if rest.starts_with('[') {
-            if let Some(label_end) = rest.find("](") {
-                if let Some(url_end) = rest[label_end + 2..].find(')') {
-                    out.push_str(&rest[1..label_end]);
-                    rest = &rest[label_end + 3 + url_end..];
-                    continue;
-                }
-            }
+        if rest.starts_with('[')
+            && let Some(label_end) = rest.find("](")
+            && let Some(url_end) = rest[label_end + 2..].find(')')
+        {
+            out.push_str(&rest[1..label_end]);
+            rest = &rest[label_end + 3 + url_end..];
+            continue;
         }
         let ch = rest.chars().next().unwrap();
         let n = ch.len_utf8();
@@ -188,13 +286,114 @@ fn clean_speech_text(input: &str) -> String {
         out.push(ch);
         rest = &rest[n..];
     }
-    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed
-        .chars()
-        .take(800)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_oversized(segment: &str, max_chars: usize, out: &mut Vec<String>) {
+    let mut current = String::new();
+    let mut current_len = 0usize;
+    for word in segment.split_whitespace() {
+        let word_len = word.chars().count();
+        if word_len > max_chars {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+                current_len = 0;
+            }
+            let mut slice = String::new();
+            let mut slice_len = 0usize;
+            for ch in word.chars() {
+                slice.push(ch);
+                slice_len += 1;
+                if slice_len == max_chars {
+                    out.push(std::mem::take(&mut slice));
+                    slice_len = 0;
+                }
+            }
+            if !slice.is_empty() {
+                current = slice;
+                current_len = slice_len;
+            }
+            continue;
+        }
+        let needed = if current.is_empty() { word_len } else { current_len + 1 + word_len };
+        if needed <= max_chars {
+            if !current.is_empty() {
+                current.push(' ');
+                current_len += 1;
+            }
+            current.push_str(word);
+            current_len += word_len;
+        } else {
+            out.push(std::mem::take(&mut current));
+            current.push_str(word);
+            current_len = word_len;
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+}
+
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        current.push(ch);
+        if matches!(ch, '.' | '!' | '?' | ';' | '…')
+            && chars.peek().is_none_or(|next| next.is_whitespace())
+        {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                sentences.push(trimmed.to_owned());
+            }
+            current.clear();
+        }
+    }
+    let tail = current.trim();
+    if !tail.is_empty() {
+        sentences.push(tail.to_owned());
+    }
+    sentences
+}
+
+fn split_speech_chunks(input: &str, max_chars: usize) -> Vec<String> {
+    let cleaned = clean_speech_text(input);
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    let sentences = split_sentences(&cleaned);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+    for sentence in sentences {
+        let len = sentence.chars().count();
+        if len > max_chars {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+                current_len = 0;
+            }
+            split_oversized(&sentence, max_chars, &mut chunks);
+            continue;
+        }
+        let needed = if current.is_empty() { len } else { current_len + 1 + len };
+        if needed <= max_chars {
+            if !current.is_empty() {
+                current.push(' ');
+                current_len += 1;
+            }
+            current.push_str(&sentence);
+            current_len += len;
+        } else {
+            chunks.push(std::mem::take(&mut current));
+            current.push_str(&sentence);
+            current_len = len;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 fn escape_ssml(text: &str) -> String {
@@ -241,20 +440,7 @@ fn rfc_timestamp() -> String {
     )
 }
 
-#[tauri::command]
-pub async fn tts_edge_speak(
-    text: String,
-    voice: String,
-    language: String,
-    rate: Option<String>,
-) -> Result<TtsAudio, String> {
-    let cleaned = clean_speech_text(&text);
-    if cleaned.is_empty() {
-        return Err("Texto vazio.".to_owned());
-    }
-    let language = sanitize_language(&language);
-    let voice = sanitize_voice(&voice, language)?;
-    let rate = sanitize_rate(rate.as_deref());
+fn build_edge_request() -> Result<(tokio_tungstenite::tungstenite::http::Request<()>, String), String> {
     let unix_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -289,7 +475,22 @@ pub async fn tts_edge_speak(
         "Cookie",
         HeaderValue::from_str(&format!("muid={muid};")).map_err(|e| e.to_string())?,
     );
-    let audio = tokio::time::timeout(Duration::from_secs(10), async move {
+    Ok((request, req_id))
+}
+
+async fn synthesize_chunk(
+    chunk: &str,
+    voice: &str,
+    language: &str,
+    rate: &str,
+    cancel: Option<&StreamCancel>,
+    mut on_audio: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<bool, String> {
+    if cancel.is_some_and(StreamCancel::is_cancelled) {
+        return Ok(false);
+    }
+    let (request, req_id) = build_edge_request()?;
+    let run = async {
         let (mut socket, _) = tokio_tungstenite::connect_async(request)
             .await
             .map_err(|e| format!("Falha ao conectar ao Edge TTS: {e}"))?;
@@ -303,16 +504,25 @@ pub async fn tts_edge_speak(
             .map_err(|e| format!("Falha ao enviar configuração Edge TTS: {e}"))?;
         let ssml = format!(
             "X-RequestId:{req_id}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{timestamp}Z\r\nPath:ssml\r\n\r\n<speak version=\"1.0\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xml:lang=\"{language}\"><voice name=\"{voice}\"><prosody pitch=\"+0Hz\" rate=\"{rate}\" volume=\"+0%\">{}</prosody></voice></speak>",
-            escape_ssml(&cleaned)
+            escape_ssml(chunk)
         );
         socket
             .send(Message::Text(ssml.into()))
             .await
             .map_err(|e| format!("Falha ao enviar texto ao Edge TTS: {e}"))?;
-        let mut audio = Vec::new();
+
+        let mut saw_turn_end = false;
+        let mut chunk_bytes = 0usize;
         while let Some(message) = socket.next().await {
+            if cancel.is_some_and(StreamCancel::is_cancelled) {
+                let _ = socket.close(None).await;
+                return Ok(false);
+            }
             match message.map_err(|e| format!("Falha ao receber áudio do Edge TTS: {e}"))? {
-                Message::Text(s) if s.contains("Path:turn.end") => break,
+                Message::Text(s) if s.contains("Path:turn.end") => {
+                    saw_turn_end = true;
+                    break;
+                }
                 Message::Binary(data) => {
                     if data.len() < 2 {
                         continue;
@@ -326,20 +536,80 @@ pub async fn tts_edge_speak(
                         .any(|w| w == b"Path:audio")
                     {
                         let payload = &data[2 + header_len..];
-                        if audio.len().saturating_add(payload.len()) > MAX_AUDIO_BYTES {
+                        if payload.is_empty() {
+                            continue;
+                        }
+                        chunk_bytes = chunk_bytes.saturating_add(payload.len());
+                        if chunk_bytes > MAX_AUDIO_BYTES {
                             return Err("Áudio do Edge TTS excedeu o limite permitido.".to_owned());
                         }
-                        audio.extend_from_slice(payload);
+                        on_audio(payload)?;
                     }
                 }
                 Message::Close(_) => break,
                 _ => {}
             }
         }
-        Ok::<Vec<u8>, String>(audio)
-    })
-    .await
-    .map_err(|_| "Tempo esgotado no Edge TTS.".to_owned())??;
+        if !saw_turn_end {
+            return Err("A transmissão de áudio do Edge TTS foi interrompida antes do fim.".to_owned());
+        }
+        Ok(true)
+    };
+    if let Some(cancel) = cancel {
+        tokio::select! {
+            () = cancel.wait_cancelled() => Ok(false),
+            res = tokio::time::timeout(CHUNK_TIMEOUT, run) => {
+                res.map_err(|_| "Tempo esgotado no Edge TTS.".to_owned())?
+            }
+        }
+    } else {
+        tokio::time::timeout(CHUNK_TIMEOUT, run)
+            .await
+            .map_err(|_| "Tempo esgotado no Edge TTS.".to_owned())?
+    }
+}
+
+fn ensure_cloud_tts_allowed(local_only: bool) -> Result<(), String> {
+    if local_only {
+        return Err("TTS em nuvem desativado no modo somente local.".into());
+    }
+    Ok(())
+}
+
+fn prepare_tts_chunks(text: &str) -> Result<Vec<String>, String> {
+    if text.chars().count() > MAX_TTS_TEXT_CHARS {
+        return Err(format!(
+            "Texto muito longo para TTS em nuvem (máximo de {MAX_TTS_TEXT_CHARS} caracteres)."
+        ));
+    }
+    let chunks = split_speech_chunks(text, MAX_TTS_CHUNK_CHARS);
+    if chunks.is_empty() {
+        return Err("Texto vazio.".to_owned());
+    }
+    Ok(chunks)
+}
+
+async fn synthesize_edge_speak(
+    text: String,
+    voice: String,
+    language: String,
+    rate: Option<String>,
+) -> Result<TtsAudio, String> {
+    let chunks = prepare_tts_chunks(&text)?;
+    let language = sanitize_language(&language);
+    let voice = sanitize_voice(&voice, language)?;
+    let rate = sanitize_rate(rate.as_deref());
+    let mut audio = Vec::new();
+    for chunk in &chunks {
+        synthesize_chunk(chunk, &voice, language, &rate, None, |payload| {
+            if audio.len().saturating_add(payload.len()) > MAX_STREAM_AUDIO_BYTES {
+                return Err("Áudio do Edge TTS excedeu o limite permitido.".to_owned());
+            }
+            audio.extend_from_slice(payload);
+            Ok(())
+        })
+        .await?;
+    }
     if audio.is_empty() {
         return Err("Edge TTS não retornou áudio.".to_owned());
     }
@@ -348,6 +618,106 @@ pub async fn tts_edge_speak(
         mime: "audio/mpeg".to_owned(),
         sample_rate: Some(24000),
     })
+}
+
+#[tauri::command]
+pub async fn tts_edge_speak(
+    shell: tauri::State<'_, crate::Shell>,
+    text: String,
+    voice: String,
+    language: String,
+    rate: Option<String>,
+) -> Result<TtsAudio, String> {
+    ensure_cloud_tts_allowed(shell.config().local_only)?;
+    synthesize_edge_speak(text, voice, language, rate).await
+}
+
+#[tauri::command]
+pub async fn tts_edge_stream(
+    shell: tauri::State<'_, crate::Shell>,
+    stream_id: String,
+    text: String,
+    voice: String,
+    language: String,
+    rate: Option<String>,
+    on_event: Channel<TtsStreamEvent>,
+) -> Result<(), String> {
+    ensure_cloud_tts_allowed(shell.config().local_only)?;
+    let guard = StreamGuard::register(stream_id)?;
+    let result: Result<bool, String> = async {
+        let chunks = prepare_tts_chunks(&text)?;
+        let language = sanitize_language(&language);
+        let voice = sanitize_voice(&voice, language)?;
+        let rate = sanitize_rate(rate.as_deref());
+        let mut seq = 0u32;
+        let mut total_bytes = 0usize;
+        for chunk in &chunks {
+            if guard.flag.is_cancelled() {
+                return Ok(false);
+            }
+            let completed = synthesize_chunk(
+                chunk,
+                &voice,
+                language,
+                &rate,
+                Some(&guard.flag),
+                |payload| {
+                    total_bytes = total_bytes.saturating_add(payload.len());
+                    if total_bytes > MAX_STREAM_AUDIO_BYTES {
+                        return Err("Áudio do Edge TTS excedeu o limite permitido.".to_owned());
+                    }
+                    let current_seq = seq;
+                    seq = seq.saturating_add(1);
+                    let _ = on_event.send(TtsStreamEvent::Chunk {
+                        seq: current_seq,
+                        audio_base64: STANDARD.encode(payload),
+                        mime: "audio/mpeg".to_owned(),
+                    });
+                    Ok(())
+                },
+            )
+            .await?;
+            if !completed {
+                return Ok(false);
+            }
+        }
+        if total_bytes == 0 {
+            return Err("Edge TTS não retornou áudio.".to_owned());
+        }
+        Ok(true)
+    }
+    .await;
+
+    match result {
+        Ok(true) if !guard.flag.is_cancelled() => {
+            let _ = on_event.send(TtsStreamEvent::Done);
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(message) if guard.flag.is_cancelled() => {
+            let _ = message;
+            Ok(())
+        }
+        Err(message) => {
+            let _ = on_event.send(TtsStreamEvent::Error {
+                message: message.clone(),
+            });
+            Err(message)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn tts_edge_cancel(stream_id: String) -> Result<(), String> {
+    if let Some(flag) = active_streams()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&stream_id)
+        .cloned()
+    {
+        flag.cancel();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -371,7 +741,7 @@ mod tests {
     #[allow(deprecated)]
     async fn live_edge_tts_synthesizes_mp3() {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let res = tts_edge_speak(
+        let res = synthesize_edge_speak(
             "Beleza, abrindo agora!".to_owned(),
             "auto".to_owned(),
             "pt-BR".to_owned(),
@@ -404,10 +774,40 @@ mod tests {
         assert_eq!(sanitize_voice("", "es-ES").unwrap(), "es-ES-ElviraNeural");
     }
     #[test]
+    fn splits_long_text_on_sentence_boundaries() {
+        let sentence = "Esta é uma frase de teste relativamente longa para verificar a divisão correta.";
+        let long_text = vec![sentence; 15].join(" ");
+        let chunks = split_speech_chunks(&long_text, MAX_TTS_CHUNK_CHARS);
+        assert!(chunks.len() >= 2);
+        assert!(chunks.iter().all(|c| c.chars().count() <= MAX_TTS_CHUNK_CHARS));
+        assert!(chunks.iter().all(|c| c.ends_with('.')));
+        assert_eq!(chunks.join(" "), long_text);
+    }
+    #[test]
+    fn stream_cancel_sets_flag_and_guards_reuse() {
+        let guard1 = StreamGuard::register("stream-test-1".into()).unwrap();
+        let guard2 = StreamGuard::register("stream-test-1".into()).unwrap();
+        assert!(guard1.flag.is_cancelled());
+        assert!(!guard2.flag.is_cancelled());
+        drop(guard1);
+        tts_edge_cancel("stream-test-1".into()).unwrap();
+        assert!(guard2.flag.is_cancelled());
+    }
+    #[test]
     fn rate_accepts_only_signed_percentages() {
         assert_eq!(sanitize_rate(Some("+8%")), "+8%");
         assert_eq!(sanitize_rate(Some("-5%")), "-5%");
         assert_eq!(sanitize_rate(Some("5%")), "+6%");
         assert_eq!(sanitize_rate(Some("+100%")), "+6%");
+    }
+    #[test]
+    fn cloud_tts_respects_local_only_and_length_cap() {
+        assert_eq!(
+            ensure_cloud_tts_allowed(true).unwrap_err(),
+            "TTS em nuvem desativado no modo somente local."
+        );
+        assert!(ensure_cloud_tts_allowed(false).is_ok());
+        assert!(prepare_tts_chunks(&"a".repeat(MAX_TTS_TEXT_CHARS + 1)).is_err());
+        assert!(prepare_tts_chunks(&"a".repeat(MAX_TTS_TEXT_CHARS)).is_ok());
     }
 }

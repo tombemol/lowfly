@@ -141,13 +141,14 @@ export function createSse(onData: (data: string) => void): (text: string) => voi
   };
 }
 
-function parseArgs(json: string): Record<string, unknown> {
-  if (!json.trim()) return {};
+function parseArgsStrict(json: string): Record<string, unknown> | null {
+  const trimmed = json.trim();
+  if (!trimmed) return {};
   try {
-    const value: unknown = JSON.parse(json);
-    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+    const value: unknown = JSON.parse(trimmed);
+    return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
   } catch {
-    return {};
+    return null;
   }
 }
 
@@ -156,17 +157,8 @@ interface Parser {
   finish(): LlmResult;
   /** Error reported inside a 200 stream. */
   error: string | null;
-}
-
-/** True when the text is a complete JSON object (a tool call cut by the token limit is not). */
-function completeArgs(json: string): boolean {
-  if (!json.trim()) return true;
-  try {
-    const value: unknown = JSON.parse(json);
-    return !!value && typeof value === "object" && !Array.isArray(value);
-  } catch {
-    return false;
-  }
+  /** True once at least one valid JSON response event was parsed. */
+  readonly hasEvents: boolean;
 }
 
 function stopError(provider: ProviderId, stop: Stop): Explained {
@@ -185,12 +177,18 @@ function openaiParser(onText: (delta: string) => void): Parser {
   const calls: { id: string; name: string; args: string }[] = [];
   const tokens = { input: 0, cached: 0, output: 0 };
   let finish = "";
+  let sawEvent = false;
   /** OpenRouter reasoning items, merged by index. They go back untouched with the tool results. */
   const reasoning: Json[] = [];
   const parser: Parser = {
     error: null,
+    get hasEvents() {
+      return sawEvent;
+    },
     feed(data) {
       const json = JSON.parse(data) as Json;
+      if (!json || typeof json !== "object") return;
+      sawEvent = true;
       if (json.error) {
         parser.error = typeof json.error === "string" ? json.error : (json.error.message ?? "erro");
         return;
@@ -245,17 +243,28 @@ function openaiParser(onText: (delta: string) => void): Parser {
     finish() {
       const cut = finish === "length";
       const details = reasoning.filter(Boolean);
+      const validCalls: ToolCall[] = [];
+      let malformed = false;
+      if (!cut) {
+        calls.forEach((c, i) => {
+          if (!c || !c.name) return;
+          const args = parseArgsStrict(c.args);
+          if (args === null) {
+            malformed = true;
+            return;
+          }
+          validCalls.push({ id: c.id || `call_${Date.now().toString(36)}_${i}`, name: c.name, args });
+        });
+      }
       const result: LlmResult = {
         text,
-        calls: calls
-          // A call cut by the token limit has half its arguments: never run it.
-          .filter((c) => c && c.name && (!cut || completeArgs(c.args)))
-          .map((c, i) => ({ id: c.id || `call_${Date.now().toString(36)}_${i}`, name: c.name, args: parseArgs(c.args) })),
+        calls: validCalls,
         tokens,
       };
       if (details.length > 0) result.raw = [{ reasoning_details: details }];
       if (cut) result.stop = "length";
       else if (finish === "content_filter") result.stop = "filter";
+      else if (malformed) result.stop = "malformed";
       return result;
     },
   };
@@ -316,10 +325,16 @@ function responsesParser(onText: (delta: string) => void): Parser {
   const calls: { id: string; name: string; args: string }[] = [];
   const byId = new Map<string, number>();
   const tokens = { input: 0, cached: 0, output: 0 };
+  let sawEvent = false;
   const parser: Parser = {
     error: null,
+    get hasEvents() {
+      return sawEvent;
+    },
     feed(data) {
       const ev = JSON.parse(data) as Json;
+      if (!ev || typeof ev !== "object") return;
+      sawEvent = true;
       const type = ev.type;
       if (type === "error" || type === "response.failed") {
         parser.error = ev.error?.message ?? ev.response?.error?.message ?? "erro";
@@ -348,7 +363,20 @@ function responsesParser(onText: (delta: string) => void): Parser {
       }
     },
     finish() {
-      return { text, calls: calls.filter((c) => c.name && completeArgs(c.args)).map((c, i) => ({ id: c.id || `call_${i}`, name: c.name, args: parseArgs(c.args) })), tokens };
+      const validCalls: ToolCall[] = [];
+      let malformed = false;
+      calls.forEach((c, i) => {
+        if (!c.name) return;
+        const args = parseArgsStrict(c.args);
+        if (args === null) {
+          malformed = true;
+          return;
+        }
+        validCalls.push({ id: c.id || `call_${i}`, name: c.name, args });
+      });
+      const result: LlmResult = { text, calls: validCalls, tokens };
+      if (malformed) result.stop = "malformed";
+      return result;
     },
   };
   return parser;
@@ -361,10 +389,16 @@ function anthropicParser(onText: (delta: string) => void): Parser {
   const partial: string[] = [];
   const tokens = { input: 0, cached: 0, output: 0 };
   let stopReason = "";
+  let sawEvent = false;
   const parser: Parser = {
     error: null,
+    get hasEvents() {
+      return sawEvent;
+    },
     feed(data) {
       const ev = JSON.parse(data) as Json;
+      if (!ev || typeof ev !== "object") return;
+      sawEvent = true;
       if (ev.type === "error") {
         parser.error = ev.error?.message ?? "erro";
       } else if (ev.type === "message_start") {
@@ -391,7 +425,10 @@ function anthropicParser(onText: (delta: string) => void): Parser {
         }
       } else if (ev.type === "content_block_stop") {
         const block = blocks[ev.index];
-        if (block?.type === "tool_use") block.input = parseArgs(partial[ev.index] ?? "");
+        if (block?.type === "tool_use") {
+          const parsed = parseArgsStrict(partial[ev.index] ?? "");
+          block.input = parsed;
+        }
       } else if (ev.type === "message_delta") {
         if (ev.usage?.output_tokens !== undefined) tokens.output = ev.usage.output_tokens;
         if (typeof ev.delta?.stop_reason === "string") stopReason = ev.delta.stop_reason;
@@ -400,8 +437,19 @@ function anthropicParser(onText: (delta: string) => void): Parser {
     finish() {
       // Tool calls only count when the model stopped to use them: a cut or refused answer may carry half a call.
       const runTools = !["max_tokens", "refusal", "schema_enforcement_failed", "model_context_window_exceeded"].includes(stopReason);
-      const raw = blocks.filter((b, i) => b && (b.type !== "tool_use" || (runTools && completeArgs(partial[i] ?? ""))));
-      for (const b of raw) if (b.type === "tool_use" && (!b.input || typeof b.input !== "object")) b.input = {};
+      let malformed = false;
+      const raw = blocks.filter((b, i) => {
+        if (!b) return false;
+        if (b.type !== "tool_use") return true;
+        if (!runTools) return false;
+        const parsed = parseArgsStrict(partial[i] ?? "");
+        if (parsed === null) {
+          malformed = true;
+          return false;
+        }
+        b.input = parsed;
+        return true;
+      });
       const result: LlmResult = {
         text: raw.filter((b) => b.type === "text").map((b) => b.text ?? "").join(""),
         calls: raw.filter((b) => b.type === "tool_use").map((b) => ({ id: b.id, name: b.name, args: b.input })),
@@ -410,7 +458,7 @@ function anthropicParser(onText: (delta: string) => void): Parser {
       };
       if (stopReason === "refusal") result.stop = "refusal";
       else if (stopReason === "max_tokens" || stopReason === "model_context_window_exceeded") result.stop = "length";
-      else if (stopReason === "schema_enforcement_failed") result.stop = "malformed";
+      else if (stopReason === "schema_enforcement_failed" || malformed) result.stop = "malformed";
       return result;
     },
   };
@@ -454,11 +502,18 @@ function geminiParser(onText: (delta: string) => void): Parser {
   const calls: ToolCall[] = [];
   const tokens = { input: 0, cached: 0, output: 0 };
   let finish = "";
+  let sawEvent = false;
+  let malformed = false;
   const parser: Parser = {
     error: null,
+    get hasEvents() {
+      return sawEvent;
+    },
     feed(data) {
       const parsed = JSON.parse(data) as Json;
       const json = (Array.isArray(parsed) ? parsed[0] : parsed) as Json;
+      if (!json || typeof json !== "object") return;
+      sawEvent = true;
       if (json.error) {
         parser.error = json.error.message ?? "erro";
         return;
@@ -474,7 +529,12 @@ function geminiParser(onText: (delta: string) => void): Parser {
       for (const part of (json.candidates?.[0]?.content?.parts ?? []) as Json[]) {
         if (part.functionCall) {
           const fc = part.functionCall;
-          calls.push({ id: fc.id || `${fc.name}_${calls.length}_${Date.now().toString(36)}`, name: fc.name, args: fc.args ?? {} });
+          const rawArgs: unknown = fc.args;
+          if (rawArgs !== undefined && (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs))) {
+            malformed = true;
+            continue;
+          }
+          calls.push({ id: fc.id || `${fc.name}_${calls.length}_${Date.now().toString(36)}`, name: fc.name, args: (rawArgs ?? {}) as Record<string, unknown> });
           parts.push(part);
         } else if (typeof part.text === "string") {
           if (part.thought) {
@@ -496,7 +556,7 @@ function geminiParser(onText: (delta: string) => void): Parser {
     finish() {
       const result: LlmResult = { text, calls, raw: parts, tokens };
       if (finish === "MAX_TOKENS") result.stop = "length";
-      else if (finish === "MALFORMED_FUNCTION_CALL" || finish === "UNEXPECTED_TOOL_CALL") result.stop = "malformed";
+      else if (finish === "MALFORMED_FUNCTION_CALL" || finish === "UNEXPECTED_TOOL_CALL" || malformed) result.stop = "malformed";
       else if (finish && finish !== "STOP" && finish !== "FINISH_REASON_UNSPECIFIED") result.stop = "filter";
       return result;
     },
@@ -698,7 +758,7 @@ export function createLlm(options: LlmOptions): Llm {
             if (settled) return;
             if (chunk.type === "head") status = chunk.status;
             else if (chunk.type === "chunk") {
-              if (status >= 400) errorBody += chunk.text;
+              if (status < 200 || status >= 300) errorBody += chunk.text;
               else sse(chunk.text);
             } else if (chunk.type === "end") {
               sse("\n\n");
@@ -723,7 +783,7 @@ export function createLlm(options: LlmOptions): Llm {
         if (cancelled) throw new Cancelled();
         const parser = responses ? responsesParser(onText) : wire === "openai" ? openaiParser(onText) : wire === "anthropic" ? anthropicParser(onText) : geminiParser(onText);
         const res = await once(parser);
-        if (res.status < 400) {
+        if (res.status >= 200 && res.status < 300) {
           if (parser.error) {
             const result = parser.finish();
             if (!result.text && result.calls.length === 0 && !waited && /overload|unavailable|try again|internal/i.test(parser.error)) {
@@ -733,10 +793,36 @@ export function createLlm(options: LlmOptions): Llm {
             }
             throw new LlmError({ kind: "server", message: `${CATALOG[provider].name} interrompeu a resposta: ${parser.error}`, fix: "retry", retryable: true });
           }
+          if (!parser.hasEvents) {
+            throw new LlmError({
+              kind: "server",
+              message: `${CATALOG[provider].name} encerrou a resposta vazia. Tente de novo.`,
+              fix: "retry",
+              retryable: true,
+            });
+          }
           const result = parser.finish();
-          // Nothing to say and nothing to do: tell the user why instead of going silent.
-          if (result.stop && !result.text.trim() && result.calls.length === 0) throw new LlmError(stopError(provider, result.stop));
+          // Malformed tool arguments are rejected even if text was emitted earlier.
+          if (result.stop === "malformed" || (result.stop && !result.text.trim() && result.calls.length === 0)) {
+            throw new LlmError(stopError(provider, result.stop));
+          }
           return result;
+        }
+        if (res.status >= 300 && res.status < 400) {
+          throw new LlmError({
+            kind: "server",
+            message: `${CATALOG[provider].name} respondeu com redirecionamento inesperado (HTTP ${res.status}). Confira o endereço do servidor.`,
+            fix: "settings",
+            retryable: false,
+          });
+        }
+        if (res.status < 200) {
+          throw new LlmError({
+            kind: "server",
+            message: `${CATALOG[provider].name} não enviou um status HTTP válido (HTTP ${res.status}). Tente de novo.`,
+            fix: "retry",
+            retryable: true,
+          });
         }
         const low = res.body.toLowerCase();
         const client = res.status === 400 || res.status === 422 || res.status === 404 || res.status === 415;

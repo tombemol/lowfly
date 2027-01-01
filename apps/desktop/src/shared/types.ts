@@ -23,6 +23,26 @@ export type HudPosition = "left" | "center" | "right";
 export type VoiceReplies = "normal" | "short" | "off";
 export type ResponseMode = "both" | "voice" | "text";
 export type Personality = "parceiro" | "direto" | "zoeiro";
+export type ThemeMode = "system" | "dark" | "light";
+export type UiDensity = "comfortable" | "compact";
+export type CaptureMode = "vad" | "ptt";
+export type DictationStyle = "literal" | "message" | "email";
+
+export interface VoiceRoutine {
+  id: string;
+  name: string;
+  trigger: string;
+  enabled: boolean;
+  steps: Record<string, unknown>[];
+}
+
+export interface AppRule {
+  process: string;
+  confirmOverride?: ConfirmPolicy | null;
+  disableHotkey?: boolean;
+  preferDictation?: boolean;
+  dictationStyle?: DictationStyle | null;
+}
 
 export interface AppConfig {
   version: 1;
@@ -66,6 +86,24 @@ export interface AppConfig {
   memoryEnabled: boolean;
   /** OpenAI authentication mode: paid API key or Sign in with ChatGPT (OAuth). */
   openaiAuth: "key" | "chatgpt";
+  theme: ThemeMode;
+  density: UiDensity;
+  captureMode: CaptureMode;
+  pttHotkey: string;
+  vadThresholdDb: number;
+  dictationHotkey: string;
+  dictationStyle: DictationStyle;
+  dictationPaste: boolean;
+  paletteHotkey: string;
+  ttsRate: number;
+  routines: VoiceRoutine[];
+  appRules: AppRule[];
+  pinnedNotes: string[];
+  mirrorReports: boolean;
+  somOverlayPreview: boolean;
+  localOnly: boolean;
+  /** Remembered OpenAI model for ChatGPT OAuth sessions, separate from API-key models.openai. */
+  openaiChatgptModel: string | null;
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
@@ -96,6 +134,23 @@ export const DEFAULT_CONFIG: AppConfig = {
   vaultPath: null,
   memoryEnabled: true,
   openaiAuth: "key",
+  theme: "system",
+  density: "comfortable",
+  captureMode: "vad",
+  pttHotkey: "RightAlt",
+  vadThresholdDb: -42,
+  dictationHotkey: "Ctrl+Shift+Space",
+  dictationStyle: "message",
+  dictationPaste: true,
+  paletteHotkey: "Ctrl+Shift+K",
+  ttsRate: 6,
+  routines: [],
+  appRules: [],
+  pinnedNotes: [],
+  mirrorReports: true,
+  somOverlayPreview: false,
+  localOnly: false,
+  openaiChatgptModel: null,
 };
 
 export type SecretStatus = Record<ProviderId, { present: boolean; hint: string }>;
@@ -122,6 +177,18 @@ export interface ClipboardResult {
   truncated: boolean;
 }
 
+export interface DictateResult {
+  ok: boolean;
+  inserted: boolean;
+  focusedWindow: string | null;
+  reason: string | null;
+}
+
+export interface GuardStatus {
+  hooked: boolean;
+  lastError: string | null;
+}
+
 export interface AppInfo {
   version: string;
   os: string;
@@ -137,6 +204,11 @@ export interface TtsAudio {
   sampleRate?: number;
 }
 
+export type TtsStreamEvent =
+  | { type: "chunk"; seq: number; audioBase64: string; mime: string }
+  | { type: "done" }
+  | { type: "error"; message: string };
+
 // ---------------------------------------------------------------- obsidian vault memory
 
 export interface VaultStatus {
@@ -145,6 +217,16 @@ export interface VaultStatus {
   noteCount: number;
   isObsidianVault: boolean;
   isDefault: boolean;
+  isBroadFolder?: boolean;
+}
+
+export interface VaultNote {
+  title: string;
+  relativePath: string;
+  content: string;
+  tags: string[];
+  updatedAt: number;
+  pinned: boolean;
 }
 
 export interface VaultHit {
@@ -219,6 +301,7 @@ export interface DiagnosticEvent {
   kind: DiagnosticEventKind;
   /** Allowlisted enum/tool name only. Never free-form user text. */
   code?: string;
+  reasonCode?: string;
   source?: "uia" | "ocr" | "point" | "-";
   changed?: boolean;
   durationMs?: number;
@@ -232,6 +315,7 @@ export interface SessionReportTotals {
   pointFallbacks: number;
   coordinateClicks?: number;
   unchangedActions: number;
+  loopBlocked?: number;
   confirmations: number;
   confirmationRejections: number;
   takeovers: number;
@@ -314,6 +398,8 @@ export interface ObserveOptions {
   grid?: boolean;
   /** Draw numbered orange Set-of-Mark badges matching Frame.items. */
   som?: boolean;
+  /** Monitor index to capture instead of the active/last monitor. */
+  monitor?: number;
 }
 
 export interface Frame {
@@ -321,6 +407,7 @@ export interface Frame {
   width: number;
   height: number;
   monitor: number;
+  frameId?: number;
   changed: boolean;
   items?: ScreenItem[];
 }
@@ -353,6 +440,9 @@ export interface Spot {
   target?: string;
   x?: number;
   y?: number;
+  id?: number;
+  frameId?: number;
+  monitor?: number;
 }
 
 export type Action = (
@@ -401,6 +491,8 @@ export type Action = (
   };
   /** Key presses already completed before a mid-repeat confirmation retry. */
   skipRepeats?: number;
+  /** Set when resuming a type+submit action after typing already succeeded. */
+  skipTyping?: boolean;
 };
 
 export interface ActionVerification {
@@ -434,14 +526,20 @@ export interface ActResult {
   risk?: { kind: "send" | "delete" | "pay" | "other"; label: string; targetId?: string } | null;
   /** Key presses already injected before pausing on a confirmation mid-repeat. */
   completedRepeats?: number;
+  completedStage?: string | null;
+  evidence?: string[];
   ms: number;
 }
 
 export type OverlayEvent =
   /** The pointer is on its way. Logical px inside the overlay window. */
-  | { kind: "target"; x: number; y: number; width: number; height: number; label: string; persist?: boolean; id?: string }
+  | { kind: "target"; x: number; y: number; width: number; height: number; label: string; persist?: boolean; id?: string; step?: number }
   | { kind: "click"; x: number; y: number }
-  | { kind: "note"; x: number; y: number; text: string; persist?: boolean; id?: string }
+  | { kind: "scroll"; x: number; y: number; direction: "up" | "down" | "left" | "right"; amount?: number }
+  | { kind: "type"; x: number; y: number; length: number }
+  | { kind: "drag"; fromX: number; fromY: number; toX: number; toY: number }
+  | { kind: "note"; x: number; y: number; text: string; persist?: boolean; id?: string; step?: number }
+  | { kind: "som_preview"; items: ScreenItem[]; active: boolean }
   | { kind: "dismiss"; id?: string }
   | { kind: "phase"; phase: Phase }
   | { kind: "clear" };
@@ -512,6 +610,7 @@ export interface SessionTurnAction {
   label: string;
   status: "pending" | "ok" | "unchanged" | "failed" | "cancelled";
   detail?: string;
+  evidence?: string[];
 }
 
 export interface SessionTurnEntry {
@@ -546,6 +645,14 @@ export interface EngineSnapshot {
   /** Most recently saved post-session diagnostic report (shown briefly on HUD after stop). */
   lastReport?: SessionReportSummary | null;
   reportError?: string | null;
+  dictating?: boolean;
+  pttActive?: boolean;
+  dictationDraft?: string | null;
+  reconnecting?: boolean;
+  activeProfile?: string | null;
+  lastActionMs?: number | null;
+  guardError?: string | null;
+  aecActive?: boolean | null;
 }
 
 /** What the HUD renders and calls. Works with useSyncExternalStore. */
@@ -563,6 +670,12 @@ export interface Engine {
   answerConfirm(id: string, ok: boolean): void;
   dismissGuide?(): void;
   clearHistory?(): void;
+  startDictation?(): void;
+  stopDictation?(): void;
+  runRoutine?(id: string): void;
+  dismissDictationDraft?(): void;
+  retryDictationDraft?(): Promise<void>;
+  triggerSomPreview?(on: boolean): Promise<void>;
 }
 
 // ---------------------------------------------------------------- brains (one per wire protocol)
@@ -606,9 +719,13 @@ export interface BrainEvents {
   userText(text: string, final: boolean, utteranceId?: string): void;
   modelText(text: string, final: boolean): void;
   /** 24 kHz mono PCM16 to play. */
-  audio(pcm: Int16Array): void;
+  audio(pcm: Int16Array, itemId?: string): void;
   /** Local speech synthesis (cascade): speak this instead of audio(). */
   speak?(text: string): void;
+  /** The connection dropped and is reconnecting transparently. */
+  reconnecting?(): void;
+  /** The connection resumed after a transient drop. */
+  resumed?(): void;
   /** The user barged in: drop queued playback now. */
   interrupted(): void;
   toolCalls(calls: ToolCall[]): void;
@@ -657,6 +774,8 @@ export interface Brain {
   interrupt(): void;
   /** Live update for response output mode without dropping session history. */
   setResponseMode?(mode: ResponseMode): void;
+  /** Finalizes the buffered push-to-talk audio turn when the key is released. */
+  commitPtt?(): void;
   close(): void;
 }
 

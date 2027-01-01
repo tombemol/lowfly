@@ -1,10 +1,17 @@
 //! AppConfig, the mirror of src/shared/types.ts, stored in %APPDATA%\LowFly\config.json.
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{Shell, hotkey, log, paths, win32, windows};
+
+static UPDATE_LOCK: Mutex<()> = Mutex::new(());
 
 pub const PROVIDERS: [&str; 8] =
     ["gemini", "openai", "xai", "anthropic", "openrouter", "groq", "ollama", "custom"];
@@ -43,6 +50,42 @@ choices!(VoiceReplies { Normal = "normal", Short = "short", Off = "off" });
 choices!(ResponseMode { Both = "both", Voice = "voice", Text = "text" });
 choices!(Personality { Parceiro = "parceiro", Direto = "direto", Zoeiro = "zoeiro" });
 choices!(OpenAiAuth { Key = "key", Chatgpt = "chatgpt" });
+choices!(ThemeMode { System = "system", Dark = "dark", Light = "light" });
+choices!(UiDensity { Comfortable = "comfortable", Compact = "compact" });
+choices!(CaptureMode { Vad = "vad", Ptt = "ptt" });
+choices!(DictationStyle { Literal = "literal", Message = "message", Email = "email" });
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VoiceRoutine {
+    pub id: String,
+    pub name: String,
+    pub trigger: String,
+    pub enabled: bool,
+    pub steps: Vec<Value>,
+}
+
+impl Default for VoiceRoutine {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            trigger: String::new(),
+            enabled: true,
+            steps: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppRule {
+    pub process: String,
+    pub confirm_override: Option<ConfirmPolicy>,
+    pub disable_hotkey: bool,
+    pub prefer_dictation: bool,
+    pub dictation_style: Option<DictationStyle>,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -74,6 +117,23 @@ pub struct AppConfig {
     pub vault_path: Option<String>,
     pub memory_enabled: bool,
     pub openai_auth: OpenAiAuth,
+    pub theme: ThemeMode,
+    pub density: UiDensity,
+    pub capture_mode: CaptureMode,
+    pub ptt_hotkey: String,
+    pub vad_threshold_db: i32,
+    pub dictation_hotkey: String,
+    pub dictation_style: DictationStyle,
+    pub dictation_paste: bool,
+    pub palette_hotkey: String,
+    pub tts_rate: i32,
+    pub routines: Vec<VoiceRoutine>,
+    pub app_rules: Vec<AppRule>,
+    pub pinned_notes: Vec<String>,
+    pub mirror_reports: bool,
+    pub som_overlay_preview: bool,
+    pub local_only: bool,
+    pub openai_chatgpt_model: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -106,6 +166,23 @@ impl Default for AppConfig {
             vault_path: None,
             memory_enabled: true,
             openai_auth: OpenAiAuth::Key,
+            theme: ThemeMode::System,
+            density: UiDensity::Comfortable,
+            capture_mode: CaptureMode::Vad,
+            ptt_hotkey: "RightAlt".into(),
+            vad_threshold_db: -42,
+            dictation_hotkey: "Ctrl+Shift+Space".into(),
+            dictation_style: DictationStyle::Message,
+            dictation_paste: true,
+            palette_hotkey: "Ctrl+Shift+K".into(),
+            tts_rate: 6,
+            routines: Vec::new(),
+            app_rules: Vec::new(),
+            pinned_notes: Vec::new(),
+            mirror_reports: true,
+            som_overlay_preview: false,
+            local_only: false,
+            openai_chatgpt_model: None,
         }
     }
 }
@@ -155,21 +232,45 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<(), String> {
 }
 
 /// Merges, saves, applies side effects and tells every window.
+/// Serialized by `UPDATE_LOCK` so concurrent updates never emit stale snapshots.
 pub fn update(app: &AppHandle, patch: &Map<String, Value>) -> Result<AppConfig, String> {
+    let _update_guard = UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let shell = app.state::<Shell>();
     let (old, new) = {
-        let mut current = shell.config.lock().unwrap_or_else(|e| e.into_inner());
-        let new = current.merged(patch)?;
-        save(&path(), &new)?;
-        (std::mem::replace(&mut *current, new.clone()), new)
+        let current = shell.config.lock().unwrap_or_else(|e| e.into_inner());
+        (current.clone(), current.merged(patch)?)
     };
-    if old.hotkey != new.hotkey {
-        hotkey::apply(app, &new.hotkey);
-    }
-    if old.autostart != new.autostart
-        && let Err(e) = win32::set_autostart(new.autostart)
-    {
+    let autostart_changed = old.autostart != new.autostart;
+    if autostart_changed && let Err(e) = win32::set_autostart(new.autostart) {
         log::error(format!("autostart: {e}"));
+        return Err(format!("Não consegui atualizar a inicialização automática: {e}"));
+    }
+    if let Err(e) = save(&path(), &new) {
+        if autostart_changed && let Err(rollback_err) = win32::set_autostart(old.autostart) {
+            log::error(format!("autostart rollback: {rollback_err}"));
+        }
+        return Err(e);
+    }
+    *shell.config.lock().unwrap_or_else(|e| e.into_inner()) = new.clone();
+
+    let hotkeys_changed = old.hotkey != new.hotkey
+        || old.ptt_hotkey != new.ptt_hotkey
+        || old.dictation_hotkey != new.dictation_hotkey
+        || old.palette_hotkey != new.palette_hotkey
+        || old.capture_mode != new.capture_mode;
+    if hotkeys_changed {
+        let prev_error = shell.hotkey_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        hotkey::apply_all(app, &new);
+        let next_error = shell.hotkey_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if next_error != prev_error || next_error.is_some() {
+            if let Some(err) = next_error.as_deref() {
+                log::warn(format!("hotkey side effect failed: {err}"));
+            }
+            let _ = app.emit("hotkey-error", &next_error);
+        }
+    }
+    if old.theme != new.theme {
+        windows::apply_theme(app, new.theme);
     }
     if old.glow != new.glow {
         windows::sync_overlay(app);
@@ -203,17 +304,23 @@ mod tests {
     #[test]
     fn defaults_match_typescript() {
         let value = serde_json::to_value(AppConfig::default()).unwrap();
-        assert_eq!(
-            value,
-            json!({
-                "version": 1, "onboarded": false, "provider": "gemini", "models": {}, "voices": {},
-                "endpoints": {}, "stt": "auto", "sttEndpoint": "http://127.0.0.1:8080/v1", "ttsVoice": "auto",
-                "language": "pt-BR", "speed": "balanced", "confirm": "countdown", "voiceReplies": "short",
-                "responseMode": "both", "personality": "parceiro", "micDeviceId": null, "hotkey": "Ctrl+Space", "autostart": false, "startOnLaunch": false,
-                "instructions": "", "captions": true, "glow": true, "hudPosition": "center",
-                "idleMinutes": 10, "vaultPath": null, "memoryEnabled": true, "openaiAuth": "key"
-            })
-        );
+        let mut expected = patch(json!({
+            "version": 1, "onboarded": false, "provider": "gemini", "models": {}, "voices": {},
+            "endpoints": {}, "stt": "auto", "sttEndpoint": "http://127.0.0.1:8080/v1", "ttsVoice": "auto",
+            "language": "pt-BR", "speed": "balanced", "confirm": "countdown", "voiceReplies": "short",
+            "responseMode": "both", "personality": "parceiro", "micDeviceId": null, "hotkey": "Ctrl+Space",
+            "autostart": false, "startOnLaunch": false, "instructions": "", "captions": true, "glow": true,
+            "hudPosition": "center", "idleMinutes": 10, "vaultPath": null, "memoryEnabled": true, "openaiAuth": "key"
+        }));
+        expected.extend(patch(json!({
+            "theme": "system", "density": "comfortable", "captureMode": "vad",
+            "pttHotkey": "RightAlt", "vadThresholdDb": -42, "dictationHotkey": "Ctrl+Shift+Space",
+            "dictationStyle": "message", "dictationPaste": true, "paletteHotkey": "Ctrl+Shift+K",
+            "ttsRate": 6, "routines": [], "appRules": [], "pinnedNotes": [],
+            "mirrorReports": true, "somOverlayPreview": false, "localOnly": false,
+            "openaiChatgptModel": null
+        })));
+        assert_eq!(value, Value::Object(expected));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Open windows: list, find, focus, close, arrange.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::Path;
 use std::thread::sleep;
@@ -17,6 +18,7 @@ use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, GUID, PWSTR};
@@ -53,6 +55,41 @@ pub enum Side {
     BottomLeft,
     BottomRight,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchPolicy {
+    pub min_score: u32,
+    pub ambiguity_margin: u32,
+}
+
+impl MatchPolicy {
+    pub const STANDARD: Self = Self { min_score: 45, ambiguity_margin: 10 };
+    /// Stricter threshold and ambiguity margin for destructive actions such as closing a window.
+    pub const CLOSE: Self = Self { min_score: 70, ambiguity_margin: 15 };
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FindError {
+    EmptyQuery,
+    NoMatch,
+    Weak { best_score: u32, candidates: Vec<WindowInfo> },
+    Ambiguous { candidates: Vec<WindowInfo> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CloseOutcome {
+    Closed,
+    MinimizedToTray,
+    SaveDialog { dialog_hwnd: isize, dialog_title: String },
+    Timeout,
+}
+
+const VERIFY_TIMEOUT: Duration = Duration::from_millis(600);
+const CLOSE_VERIFY_TIMEOUT: Duration = Duration::from_millis(1_500);
+const TRAY_HIDE_GRACE: Duration = Duration::from_millis(200);
 
 fn handle(hwnd: isize) -> HWND {
     HWND(hwnd as *mut c_void)
@@ -294,21 +331,67 @@ pub(crate) fn score(query: &str, window: &WindowInfo, browser: Option<&str>) -> 
     by_title.max(by_process).max(combined)
 }
 
-/// Windows that match a title or program name, best first. Accents, case and language do not matter.
+fn scored_windows(query: &str, browser: Option<&str>) -> Vec<(u32, WindowInfo)> {
+    let mut scored: Vec<(u32, WindowInfo)> = list()
+        .into_iter()
+        .map(|window| (score(query, &window, browser), window))
+        .filter(|(score, _)| *score > 0)
+        .collect();
+    // Stable: equal scores keep the front-to-back order.
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    scored
+}
+
+fn select_match(scored: Vec<(u32, WindowInfo)>, policy: MatchPolicy) -> std::result::Result<WindowInfo, FindError> {
+    let Some(&(best_score, _)) = scored.first() else {
+        return Err(FindError::NoMatch);
+    };
+    if best_score < policy.min_score {
+        let candidates = scored.into_iter().take(5).map(|(_, w)| w).collect();
+        return Err(FindError::Weak { best_score, candidates });
+    }
+    if let Some(&(second_score, _)) = scored.get(1)
+        && best_score.saturating_sub(second_score) < policy.ambiguity_margin
+    {
+        let candidates = scored
+            .into_iter()
+            .take_while(|(s, _)| best_score.saturating_sub(*s) < policy.ambiguity_margin)
+            .take(5)
+            .map(|(_, w)| w)
+            .collect();
+        return Err(FindError::Ambiguous { candidates });
+    }
+    Ok(scored.into_iter().next().expect("checked non-empty").1)
+}
+
+pub(crate) fn find_with_browser(query: &str, browser: Option<&str>) -> Vec<WindowInfo> {
+    scored_windows(query, browser)
+        .into_iter()
+        .filter(|(score, _)| *score >= MatchPolicy::STANDARD.min_score)
+        .map(|(_, window)| window)
+        .collect()
+}
+
+/// Windows that match a title or program name above the minimum score threshold, best first.
+/// Accents, case and language do not matter.
 pub fn find(query: &str) -> Vec<WindowInfo> {
     let query = text::query(query);
     if query.is_empty() {
         return Vec::new();
     }
     let browser = text::is_browser(&query).then(crate::apps::browser_process).flatten();
-    let mut scored: Vec<(u32, WindowInfo)> = list()
-        .into_iter()
-        .map(|window| (score(&query, &window, browser.as_deref()), window))
-        .filter(|(score, _)| *score > 0)
-        .collect();
-    // Stable: equal scores keep the front-to-back order.
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    scored.into_iter().map(|(_, window)| window).collect()
+    find_with_browser(&query, browser.as_deref())
+}
+
+/// Precision window lookup enforcing minimum score and ambiguity margin (stricter when `for_close` is true).
+pub fn find_checked(query: &str, for_close: bool) -> std::result::Result<WindowInfo, FindError> {
+    let query = text::query(query);
+    if query.is_empty() {
+        return Err(FindError::EmptyQuery);
+    }
+    let browser = text::is_browser(&query).then(crate::apps::browser_process).flatten();
+    let policy = if for_close { MatchPolicy::CLOSE } else { MatchPolicy::STANDARD };
+    select_match(scored_windows(&query, browser.as_deref()), policy)
 }
 
 // ---------------------------------------------------------------------------------------------- acting
@@ -434,29 +517,158 @@ fn with_attached_input(target: HWND, action: impl FnOnce()) {
     }
 }
 
-/// Asks the window to close and returns at once. The app may still ask about unsaved work.
-pub fn close(hwnd: isize) -> Result<()> {
-    let hwnd = usable(hwnd)?;
-    unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
-        .map_err(|e| HandsError::os("Não consegui fechar a janela. Tente fechar no X.", e.message()))
+fn looks_like_dialog_title(raw: &str) -> bool {
+    let norm = text::norm(raw);
+    norm.split(' ').any(|word| {
+        matches!(
+            word,
+            "save" | "salvar" | "unsaved" | "salvo" | "discard" | "descartar" | "confirm" | "confirmar"
+                | "alteracoes" | "changes" | "exit" | "sair" | "close" | "fechar"
+        )
+    })
 }
 
-fn show(hwnd: isize, command: SHOW_WINDOW_CMD) -> Result<()> {
+fn visible_related_windows(target: HWND, target_pid: u32) -> Vec<HWND> {
+    struct Search {
+        target: HWND,
+        target_pid: u32,
+        found: Vec<HWND>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(data.0 as *mut Search) };
+        if hwnd != search.target
+            && unsafe { IsWindowVisible(hwnd) }.as_bool()
+            && (pid_of(hwnd) == search.target_pid
+                || unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| owner == search.target))
+        {
+            search.found.push(hwnd);
+        }
+        true.into()
+    }
+    let mut search = Search { target, target_pid, found: Vec::new() };
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut search as isize)) };
+    search.found
+}
+
+fn detect_save_dialog(hwnd: HWND, target_pid: u32, before_popups: &HashSet<isize>) -> Option<(isize, String)> {
+    let owner_disabled = !unsafe { IsWindowEnabled(hwnd) }.as_bool();
+    let popup = unsafe { GetLastActivePopup(hwnd) };
+    if !popup.is_invalid() && popup != hwnd && unsafe { IsWindowVisible(popup) }.as_bool() {
+        let popup_title = title(popup);
+        let is_new = !before_popups.contains(&(popup.0 as isize));
+        if owner_disabled || is_new || class(popup) == "#32770" || looks_like_dialog_title(&popup_title) {
+            return Some((popup.0 as isize, popup_title));
+        }
+    }
+    for candidate in visible_related_windows(hwnd, target_pid) {
+        if before_popups.contains(&(candidate.0 as isize)) {
+            continue;
+        }
+        let owned = unsafe { GetWindow(candidate, GW_OWNER) }.is_ok_and(|owner| owner == hwnd);
+        let candidate_class = class(candidate);
+        let candidate_title = title(candidate);
+        if owned || candidate_class == "#32770" || looks_like_dialog_title(&candidate_title) {
+            return Some((candidate.0 as isize, candidate_title));
+        }
+    }
+    None
+}
+
+/// Asks the window to close and polls until closed, minimized to tray, blocked by a save dialog, or timed out.
+pub fn close_verified(hwnd: isize, timeout: Duration) -> Result<CloseOutcome> {
+    let hwnd = usable(hwnd)?;
+    let target_pid = pid_of(hwnd);
+    let before_popups: HashSet<isize> = visible_related_windows(hwnd, target_pid)
+        .into_iter()
+        .map(|w| w.0 as isize)
+        .collect();
+    unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+        .map_err(|e| HandsError::os("Não consegui fechar a janela. Tente fechar no X.", e.message()))?;
+
+    let deadline = Instant::now() + timeout;
+    let hide_grace = timeout.min(TRAY_HIDE_GRACE);
+    let mut hidden_since: Option<Instant> = None;
+    loop {
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return Ok(CloseOutcome::Closed);
+        }
+        if let Some((dialog_hwnd, dialog_title)) = detect_save_dialog(hwnd, target_pid, &before_popups) {
+            return Ok(CloseOutcome::SaveDialog { dialog_hwnd, dialog_title });
+        }
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            let since = *hidden_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= hide_grace || Instant::now() >= deadline {
+                return if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                    Ok(CloseOutcome::Closed)
+                } else {
+                    Ok(CloseOutcome::MinimizedToTray)
+                };
+            }
+        } else {
+            hidden_since = None;
+        }
+        if Instant::now() >= deadline {
+            return Ok(CloseOutcome::Timeout);
+        }
+        sleep(Duration::from_millis(25));
+    }
+}
+
+/// Asks the window to close and verifies it actually closed instead of hiding to tray or opening a save dialog.
+pub fn close(hwnd: isize) -> Result<()> {
+    match close_verified(hwnd, CLOSE_VERIFY_TIMEOUT)? {
+        CloseOutcome::Closed => Ok(()),
+        CloseOutcome::MinimizedToTray => Err(HandsError::Os(
+            "window_minimized_to_tray: A janela foi minimizada para a bandeja em vez de fechar.".into(),
+        )),
+        CloseOutcome::SaveDialog { dialog_title, .. } => {
+            let label = if dialog_title.is_empty() { "caixa de diálogo" } else { dialog_title.as_str() };
+            Err(HandsError::Os(format!(
+                "window_save_dialog: A janela abriu uma confirmação ({label}) antes de fechar."
+            )))
+        }
+        CloseOutcome::Timeout => Err(HandsError::Os(
+            "window_close_timeout: A janela não fechou dentro do tempo esperado.".into(),
+        )),
+    }
+}
+
+fn show_verified(hwnd: isize, command: SHOW_WINDOW_CMD, action_label: &str, check: impl Fn(HWND) -> bool) -> Result<()> {
     let hwnd = usable(hwnd)?;
     let _ = unsafe { ShowWindowAsync(hwnd, command) };
-    Ok(())
+    if wait_for(VERIFY_TIMEOUT, || check(hwnd)) {
+        Ok(())
+    } else {
+        Err(HandsError::Os(format!(
+            "window_state_timeout: O Windows não confirmou que “{}” foi {action_label}.",
+            title(hwnd)
+        )))
+    }
 }
 
 pub fn minimize(hwnd: isize) -> Result<()> {
-    show(hwnd, SW_MINIMIZE)
+    show_verified(hwnd, SW_MINIMIZE, "minimizada", |h| unsafe { IsIconic(h) }.as_bool())
 }
 
 pub fn maximize(hwnd: isize) -> Result<()> {
-    show(hwnd, SW_MAXIMIZE)
+    show_verified(hwnd, SW_MAXIMIZE, "maximizada", |h| unsafe { IsZoomed(h) }.as_bool())
 }
 
 pub fn restore(hwnd: isize) -> Result<()> {
-    show(hwnd, SW_RESTORE)
+    let target = usable(hwnd)?;
+    let was_minimized = unsafe { IsIconic(target) }.as_bool();
+    let was_maximized = unsafe { IsZoomed(target) }.as_bool();
+    show_verified(hwnd, SW_RESTORE, "restaurada", |h| {
+        let iconic = unsafe { IsIconic(h) }.as_bool();
+        let zoomed = unsafe { IsZoomed(h) }.as_bool();
+        if was_minimized {
+            !iconic
+        } else if was_maximized {
+            !zoomed
+        } else {
+            !iconic && !zoomed
+        }
+    })
 }
 
 fn part(work: RECT, side: Side) -> RECT {
@@ -487,6 +699,17 @@ fn with_borders(target: RECT, window: RECT, frame: RECT) -> RECT {
     }
 }
 
+fn rect_matches_snap(before: RECT, actual: RECT, target: RECT) -> bool {
+    let near = |a: i32, b: i32| (a - b).abs() <= 16;
+    let exact = near(actual.left, target.left)
+        && near(actual.top, target.top)
+        && near(actual.right, target.right)
+        && near(actual.bottom, target.bottom);
+    // Respect windows with minimum width/height that still moved into the requested corner.
+    let corner_moved = before != actual && near(actual.left, target.left) && near(actual.top, target.top);
+    exact || corner_moved
+}
+
 /// Fills one half or quarter of the monitor the window is on, above the taskbar.
 pub fn snap(hwnd: isize, side: Side) -> Result<()> {
     let hwnd = usable(hwnd)?;
@@ -501,10 +724,20 @@ pub fn snap(hwnd: isize, side: Side) -> Result<()> {
             // The frame bounds follow the restore animation.
             sleep(Duration::from_millis(60));
         }
-        let place = with_borders(part(monitor.rcWork, side), window_rect(hwnd), frame_rect(hwnd));
+        let target = part(monitor.rcWork, side);
+        let before = frame_rect(hwnd);
+        let place = with_borders(target, window_rect(hwnd), before);
         let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
         SetWindowPos(hwnd, None, place.left, place.top, place.right - place.left, place.bottom - place.top, flags)
-            .map_err(|e| HandsError::os("Não consegui mover a janela. Tente arrastar com o mouse.", e.message()))
+            .map_err(|e| HandsError::os("Não consegui mover a janela. Tente arrastar com o mouse.", e.message()))?;
+        if wait_for(VERIFY_TIMEOUT, || rect_matches_snap(before, frame_rect(hwnd), target)) {
+            Ok(())
+        } else {
+            Err(HandsError::Os(format!(
+                "window_snap_timeout: O Windows não confirmou o posicionamento de “{}”.",
+                title(hwnd)
+            )))
+        }
     }
 }
 
@@ -559,5 +792,32 @@ mod tests {
     fn invisible_borders_are_compensated() {
         let placed = with_borders(rect(0, 0, 960, 1040), rect(100, 100, 500, 500), rect(107, 100, 493, 493));
         assert_eq!(placed, rect(-7, 0, 967, 1047));
+    }
+
+    #[test]
+    fn window_matching_enforces_threshold_and_ambiguity() {
+        let w1 = window("Relatório - Google Chrome", "chrome");
+        let w2 = window("Docs - Google Chrome", "chrome");
+        assert!(matches!(
+            select_match(vec![(39, w1.clone())], MatchPolicy::STANDARD),
+            Err(FindError::Weak { best_score: 39, .. })
+        ));
+        assert!(matches!(
+            select_match(vec![(80, w1.clone()), (72, w2.clone())], MatchPolicy::CLOSE),
+            Err(FindError::Ambiguous { candidates }) if candidates.len() == 2
+        ));
+        assert_eq!(
+            select_match(vec![(96, w1.clone()), (70, w2)], MatchPolicy::CLOSE).unwrap(),
+            w1
+        );
+    }
+
+    #[test]
+    fn snap_verification_accepts_exact_and_min_size_corner_move() {
+        let before = rect(100, 100, 1100, 800);
+        let target = rect(0, 0, 960, 1040);
+        assert!(rect_matches_snap(before, rect(2, 0, 958, 1040), target));
+        assert!(rect_matches_snap(before, rect(0, 0, 1024, 1040), target));
+        assert!(!rect_matches_snap(before, before, target));
     }
 }

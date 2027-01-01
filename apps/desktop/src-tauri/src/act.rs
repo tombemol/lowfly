@@ -21,12 +21,16 @@ impl Cancel {
 // ---------------------------------------------------------------- contract
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(rename_all = "camelCase", default)]
 #[cfg_attr(not(feature = "native"), allow(dead_code))]
 pub struct Spot {
     pub target: Option<String>,
     pub x: Option<f64>,
     pub y: Option<f64>,
+    pub id: Option<u32>,
+    #[serde(alias = "frame_id")]
+    pub frame_id: Option<u64>,
+    pub monitor: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -70,6 +74,8 @@ pub struct Action {
     pub approved: bool,
     pub approved_risk: Option<ApprovedRisk>,
     pub skip_repeats: u32,
+    #[serde(default)]
+    pub skip_typing: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -110,6 +116,10 @@ pub struct ActResult {
     pub risk: Option<Risk>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub completed_repeats: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
     pub ms: u64,
 }
 
@@ -233,11 +243,11 @@ pub enum KeyRisk {
 pub fn key_risk(chord: &str) -> Option<KeyRisk> {
     #[cfg(feature = "native")]
     {
-        return match lowfly_hands::classify_chord(chord).ok()? {
+        match lowfly_hands::classify_chord(chord).ok()? {
             lowfly_hands::ChordClass::DeleteForGood => Some(KeyRisk::DeleteForGood),
             lowfly_hands::ChordClass::Activate => Some(KeyRisk::Enter),
             lowfly_hands::ChordClass::Other => None,
-        };
+        }
     }
     #[cfg(not(feature = "native"))]
     {
@@ -404,5 +414,9 @@ mod tests {
         assert!(action.approved);
         let drag: Action = serde_json::from_str(r#"{"kind":"drag","from":{"x":1,"y":2},"to":{"target":"B"}}"#).unwrap();
         assert_eq!(drag.to.unwrap().target.as_deref(), Some("B"));
+        let som: Action = serde_json::from_str(r#"{"kind":"click","id":4,"frameId":12,"monitor":1}"#).unwrap();
+        assert_eq!((som.spot.id, som.spot.frame_id, som.spot.monitor), (Some(4), Some(12), Some(1)));
+        let resume: Action = serde_json::from_str(r#"{"kind":"type","submit":true,"skipTyping":true}"#).unwrap();
+        assert!(resume.skip_typing && resume.submit);
     }
 }

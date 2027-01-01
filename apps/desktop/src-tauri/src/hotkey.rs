@@ -9,11 +9,26 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-use crate::{Shell, log, win32};
+use crate::{Shell, config, log, win32};
 
-/// The shortcut the user chose, registered or not.
-static WANTED: Mutex<String> = Mutex::new(String::new());
-/// A game is in front, so a shortcut with the space bar is put away.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Bindings {
+    toggle: String,
+    ptt: String,
+    ptt_enabled: bool,
+    dictation: String,
+    palette: String,
+}
+
+/// The shortcuts the user chose, registered or not.
+static WANTED: Mutex<Bindings> = Mutex::new(Bindings {
+    toggle: String::new(),
+    ptt: String::new(),
+    ptt_enabled: false,
+    dictation: String::new(),
+    palette: String::new(),
+});
+/// A game is in front, so shortcuts with the space bar are put away.
 static IN_GAME: AtomicBool = AtomicBool::new(false);
 static WATCHER: OnceLock<std::thread::Thread> = OnceLock::new();
 
@@ -85,8 +100,44 @@ pub fn is_game(front: &Front) -> bool {
     front.exclusive
 }
 
-fn wanted() -> String {
+fn wanted() -> Bindings {
     WANTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn any_uses_space(b: &Bindings) -> bool {
+    uses_space(&b.toggle)
+        || (b.ptt_enabled && uses_space(&b.ptt))
+        || uses_space(&b.dictation)
+        || uses_space(&b.palette)
+}
+
+#[cfg(feature = "native")]
+fn sync_ignored_bindings(b: &Bindings) {
+    let mut ignored: Vec<String> = Vec::new();
+    for combo in [
+        b.toggle.as_str(),
+        if b.ptt_enabled { b.ptt.as_str() } else { "" },
+        b.dictation.as_str(),
+        b.palette.as_str(),
+    ] {
+        let trimmed = combo.trim();
+        if !trimmed.is_empty() && !ignored.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+            ignored.push(trimmed.to_owned());
+        }
+    }
+    lowfly_hands::guard::set_ignored_hotkeys(ignored);
+}
+
+#[cfg(feature = "native")]
+pub fn sync_ignored(config: &config::AppConfig) {
+    let b = Bindings {
+        toggle: config.hotkey.clone(),
+        ptt: config.ptt_hotkey.clone(),
+        ptt_enabled: config.capture_mode == config::CaptureMode::Ptt,
+        dictation: config.dictation_hotkey.clone(),
+        palette: config.palette_hotkey.clone(),
+    };
+    sync_ignored_bindings(&b);
 }
 
 fn game_in_front() -> bool {
@@ -106,40 +157,110 @@ fn on_main(app: &AppHandle, task: fn(&AppHandle)) {
     }
 }
 
-/// Makes the registered shortcut match what is wanted now. Main thread only, so two callers never mix.
+fn register_binding<F>(
+    shortcuts: &tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>,
+    registered: &mut Vec<String>,
+    combo: &str,
+    in_game: bool,
+    handler: F,
+) -> Option<String>
+where
+    F: Fn(&AppHandle, &tauri_plugin_global_shortcut::Shortcut, tauri_plugin_global_shortcut::ShortcutEvent)
+        + Send
+        + Sync
+        + 'static,
+{
+    let trimmed = combo.trim();
+    if trimmed.is_empty() || (uses_space(trimmed) && in_game) {
+        return None;
+    }
+    if registered.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+        log::warn(format!("hotkey {trimmed}: duplicate binding skipped"));
+        return None;
+    }
+    match shortcuts.on_shortcut(trimmed, handler) {
+        Ok(()) => {
+            registered.push(trimmed.to_owned());
+            None
+        }
+        Err(e) => {
+            log::error(format!("hotkey {trimmed}: {e}"));
+            Some(format!("O atalho {trimmed} não pôde ser usado: outro programa já usa ou ele é inválido. Escolha outro."))
+        }
+    }
+}
+
+/// Makes registered shortcuts match what is wanted now. Main thread only, so two callers never mix.
 fn reconcile(app: &AppHandle) {
-    let hotkey = wanted();
+    let b = wanted();
     let shortcuts = app.global_shortcut();
     let _ = shortcuts.unregister_all();
-    let put_away = uses_space(&hotkey) && IN_GAME.load(Ordering::SeqCst);
-    let error = if hotkey.trim().is_empty() || put_away {
-        None
-    } else {
-        shortcuts
-            .on_shortcut(hotkey.as_str(), |app, _, event| {
-                if event.state() != ShortcutState::Pressed {
-                    return;
-                }
-                // The watcher may be up to half a second late: look again before starting anything.
-                if uses_space(&wanted()) && game_in_front() {
+    let in_game = IN_GAME.load(Ordering::SeqCst);
+    let mut registered = Vec::new();
+    let toggle_error = register_binding(shortcuts, &mut registered, &b.toggle, in_game, |app, _, event| {
+        if event.state() != ShortcutState::Pressed {
+            return;
+        }
+        // The watcher may be up to half a second late: look again before starting anything.
+        if uses_space(&wanted().toggle) && game_in_front() {
+            wake();
+            return;
+        }
+        toggle(app);
+    });
+    let ptt_error = if b.ptt_enabled {
+        register_binding(shortcuts, &mut registered, &b.ptt, in_game, |app, _, event| match event.state() {
+            ShortcutState::Pressed => {
+                if uses_space(&wanted().ptt) && game_in_front() {
                     wake();
                     return;
                 }
-                toggle(app);
-            })
-            .err()
-            .map(|e| {
-                log::error(format!("hotkey {hotkey}: {e}"));
-                format!("O atalho {hotkey} não pôde ser usado: outro programa já usa ou ele é inválido. Escolha outro.")
-            })
+                let _ = app.emit("ptt-down", ());
+            }
+            ShortcutState::Released => {
+                let _ = app.emit("ptt-up", ());
+            }
+        })
+    } else {
+        None
     };
+    let dictation_error = register_binding(shortcuts, &mut registered, &b.dictation, in_game, |app, _, event| {
+        if event.state() != ShortcutState::Pressed {
+            return;
+        }
+        if uses_space(&wanted().dictation) && game_in_front() {
+            wake();
+            return;
+        }
+        let _ = app.emit("dictation-toggle", ());
+    });
+    let palette_error = register_binding(shortcuts, &mut registered, &b.palette, in_game, |app, _, event| {
+        if event.state() != ShortcutState::Pressed {
+            return;
+        }
+        if uses_space(&wanted().palette) && game_in_front() {
+            wake();
+            return;
+        }
+        let _ = app.emit("palette-toggle", ());
+    });
+    let error = toggle_error.or(ptt_error).or(dictation_error).or(palette_error);
     *app.state::<Shell>().hotkey_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
 }
 
-/// Replaces the shortcut. A failure is kept for the settings page (AppInfo.hotkeyError).
-pub fn apply(app: &AppHandle, hotkey: &str) {
-    *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = hotkey.to_owned();
-    IN_GAME.store(uses_space(hotkey) && game_in_front(), Ordering::SeqCst);
+/// Replaces all configured shortcuts and updates guard ignore list.
+pub fn apply_all(app: &AppHandle, config: &config::AppConfig) {
+    let bindings = Bindings {
+        toggle: config.hotkey.clone(),
+        ptt: config.ptt_hotkey.clone(),
+        ptt_enabled: config.capture_mode == config::CaptureMode::Ptt,
+        dictation: config.dictation_hotkey.clone(),
+        palette: config.palette_hotkey.clone(),
+    };
+    #[cfg(feature = "native")]
+    sync_ignored_bindings(&bindings);
+    *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = bindings.clone();
+    IN_GAME.store(any_uses_space(&bindings) && game_in_front(), Ordering::SeqCst);
     on_main(app, reconcile);
     wake();
 }
@@ -150,8 +271,8 @@ fn wake() {
     }
 }
 
-/// Starts the thread that puts a shortcut with the space bar away while a game is in front.
-/// It sleeps for good while the shortcut has no space bar; otherwise it looks twice a second.
+/// Starts the thread that puts shortcuts with the space bar away while a game is in front.
+/// It sleeps for good while no shortcut has the space bar; otherwise it looks twice a second.
 pub fn watch(app: &AppHandle) {
     if WATCHER.get().is_some() {
         return;
@@ -159,7 +280,7 @@ pub fn watch(app: &AppHandle) {
     let app = app.clone();
     let spawned = std::thread::Builder::new().name("hotkey-games".into()).spawn(move || {
         loop {
-            if !uses_space(&wanted()) {
+            if !any_uses_space(&wanted()) {
                 std::thread::park();
                 continue;
             }

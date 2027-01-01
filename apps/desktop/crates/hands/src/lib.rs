@@ -19,12 +19,15 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-pub use apps::{AppEntry, Opened};
+pub use apps::{
+    AppEntry, ERR_APP_NOT_FOUND, ERR_CATALOGUE_UNAVAILABLE, ERR_FOCUS_DENIED,
+    ERR_LAUNCH_TIMEOUT, ERR_SHELL_REJECTED, LaunchState, Opened,
+};
 pub use chord::{ChordClass, classify_chord, non_modifier_count};
-pub use guard::GuardEvent;
-pub use input::Button;
+pub use guard::{GuardEvent, GuardHealth};
+pub use input::{Button, contains_control_keys, inject_text_verified};
 pub use system::SystemAction;
-pub use self::windows::{Side, WindowInfo};
+pub use self::windows::{CloseOutcome, FindError, MatchPolicy, Side, WindowInfo};
 
 pub type Result<T> = std::result::Result<T, HandsError>;
 

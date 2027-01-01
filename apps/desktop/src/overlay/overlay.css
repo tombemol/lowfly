@@ -1,4 +1,5 @@
-/* Screen overlay. Static, pre-rendered layers; only transform and opacity ever change. */
+/* Overlay 2.0 spatial canvas. Fixed non-scaling SVG frame, bounded 8-pin pool,
+   batched transform/opacity writes only, strictly click-through and transparent. */
 
 *,
 *::before,
@@ -21,127 +22,289 @@ body {
 }
 
 body[data-test-bg="light"] {
+  color-scheme: light;
   background: #f4f5f7 repeating-linear-gradient(0deg, transparent 0 39px, #dfe2e7 39px 40px);
 }
 body[data-test-bg="dark"] {
-  background: #000 repeating-linear-gradient(0deg, transparent 0 39px, #14161a 39px 40px);
+  color-scheme: dark;
+  background: #07090d repeating-linear-gradient(0deg, transparent 0 39px, #141821 39px 40px);
 }
 
 .overlay {
   position: fixed;
   inset: 0;
-  --glow: 0;
+  pointer-events: none;
+  overflow: hidden;
+  --_guide: var(--lf-guide, light-dark(#0284c7, #38bdf8));
+  --_guide-soft: var(--lf-guide-soft, color-mix(in srgb, var(--_guide) 18%, transparent));
+  --_guide-line: var(--lf-guide-line, color-mix(in srgb, var(--_guide) 56%, transparent));
+  --_alert: color-mix(in srgb, var(--lf-warn) 50%, var(--lf-signal));
+}
+
+.pins-layer,
+.fx-layer,
+.som-layer {
+  position: fixed;
+  inset: 0;
   pointer-events: none;
 }
 
-/* ------------------------------------------------------------ edge glow
-   Four thin strips painted once. The phase only changes their opacity. */
+/* ------------------------------------------------------------ fixed SVG viewport frame
+   Uses vector-effect="non-scaling-stroke" so border hairlines never stretch across monitors. */
 
-.edge {
-  position: absolute;
+.frame {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
   opacity: 0;
-  transition: opacity var(--lf-dur-slow) linear;
-}
-.edge-top,
-.edge-bottom {
-  left: 0;
-  right: 0;
-  height: 22px;
-}
-.edge-left,
-.edge-right {
-  top: 0;
-  bottom: 0;
-  width: 22px;
-}
-.edge-top {
-  top: 0;
-  background: linear-gradient(180deg, rgba(255, 91, 20, 0.55), rgba(255, 91, 20, 0.14) 35%, transparent);
-  border-top: 2px solid var(--lf-signal);
-}
-.edge-bottom {
-  bottom: 0;
-  background: linear-gradient(0deg, rgba(255, 91, 20, 0.55), rgba(255, 91, 20, 0.14) 35%, transparent);
-  border-bottom: 2px solid var(--lf-signal);
-}
-.edge-left {
-  left: 0;
-  background: linear-gradient(90deg, rgba(255, 91, 20, 0.55), rgba(255, 91, 20, 0.14) 35%, transparent);
-  border-left: 2px solid var(--lf-signal);
-}
-.edge-right {
-  right: 0;
-  background: linear-gradient(270deg, rgba(255, 91, 20, 0.55), rgba(255, 91, 20, 0.14) 35%, transparent);
-  border-right: 2px solid var(--lf-signal);
+  transition: opacity var(--lf-dur-base) var(--lf-ease-out);
 }
 
-.overlay[data-phase="connecting"] .edge,
-.overlay[data-phase="yielding"] .edge {
-  opacity: 0.18;
+.frame-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
 }
-.overlay[data-phase="listening"] .edge,
-.overlay[data-phase="thinking"] .edge,
-.overlay[data-phase="speaking"] .edge {
-  opacity: 0.34;
+
+.frame-aura {
+  stroke: var(--lf-signal);
+  stroke-width: 16;
+  opacity: 0.14;
 }
-.overlay[data-phase="confirming"] .edge {
-  opacity: 0.7;
+.frame-glow {
+  stroke: var(--lf-signal);
+  stroke-width: 6;
+  opacity: 0.28;
 }
-.overlay[data-phase="acting"] .edge {
+.frame-hairline {
+  stroke: var(--lf-signal);
+  stroke-width: 3;
+  opacity: 0.96;
+}
+
+.frame-corner {
+  position: absolute;
+  pointer-events: none;
+  overflow: visible;
+}
+.frame-corner path {
+  stroke: var(--lf-signal);
+  stroke-width: 1.75;
+  stroke-linecap: square;
+  opacity: 0.88;
+}
+.frame-corner path.tick {
+  stroke-width: 1;
+  opacity: 0.45;
+}
+.frame-corner.tl {
+  top: 8px;
+  left: 8px;
+}
+.frame-corner.tr {
+  top: 8px;
+  right: 8px;
+}
+.frame-corner.bl {
+  bottom: 8px;
+  left: 8px;
+}
+.frame-corner.br {
+  bottom: 8px;
+  right: 8px;
+}
+
+/* Phase styling: calm, non-flashing opacity ramps */
+.overlay[data-phase="off"] .frame {
+  opacity: 0;
+}
+.overlay[data-phase="connecting"] .frame {
+  opacity: 0.28;
+}
+.overlay[data-phase="listening"] .frame,
+.overlay[data-phase="thinking"] .frame,
+.overlay[data-phase="speaking"] .frame {
+  opacity: 0.42;
+}
+.overlay[data-phase="acting"] .frame {
+  opacity: 0.94;
+}
+.overlay[data-phase="yielding"] .frame {
+  opacity: 0.72;
+}
+.overlay[data-phase="yielding"] .frame-aura,
+.overlay[data-phase="yielding"] .frame-glow,
+.overlay[data-phase="yielding"] .frame-hairline,
+.overlay[data-phase="yielding"] .frame-corner path {
+  stroke: var(--lf-warn);
+}
+.overlay[data-phase="confirming"] .frame {
+  opacity: 0.88;
+}
+.overlay[data-phase="confirming"] .frame-aura,
+.overlay[data-phase="confirming"] .frame-glow,
+.overlay[data-phase="confirming"] .frame-hairline,
+.overlay[data-phase="confirming"] .frame-corner path {
+  stroke: var(--_alert);
+}
+.overlay[data-phase="error"] .frame {
+  opacity: 0.76;
+}
+.overlay[data-phase="error"] .frame-aura,
+.overlay[data-phase="error"] .frame-glow,
+.overlay[data-phase="error"] .frame-hairline,
+.overlay[data-phase="error"] .frame-corner path {
+  stroke: var(--lf-danger);
+}
+
+/* Show / guide active switches passive session frames to --lf-guide cyan */
+.overlay[data-guide="true"][data-phase="connecting"] .frame,
+.overlay[data-guide="true"][data-phase="listening"] .frame,
+.overlay[data-guide="true"][data-phase="thinking"] .frame,
+.overlay[data-guide="true"][data-phase="speaking"] .frame {
+  opacity: 0.82;
+}
+.overlay[data-guide="true"][data-phase="connecting"] .frame-aura,
+.overlay[data-guide="true"][data-phase="connecting"] .frame-glow,
+.overlay[data-guide="true"][data-phase="connecting"] .frame-hairline,
+.overlay[data-guide="true"][data-phase="connecting"] .frame-corner path,
+.overlay[data-guide="true"][data-phase="listening"] .frame-aura,
+.overlay[data-guide="true"][data-phase="listening"] .frame-glow,
+.overlay[data-guide="true"][data-phase="listening"] .frame-hairline,
+.overlay[data-guide="true"][data-phase="listening"] .frame-corner path,
+.overlay[data-guide="true"][data-phase="thinking"] .frame-aura,
+.overlay[data-guide="true"][data-phase="thinking"] .frame-glow,
+.overlay[data-guide="true"][data-phase="thinking"] .frame-hairline,
+.overlay[data-guide="true"][data-phase="thinking"] .frame-corner path,
+.overlay[data-guide="true"][data-phase="speaking"] .frame-aura,
+.overlay[data-guide="true"][data-phase="speaking"] .frame-glow,
+.overlay[data-guide="true"][data-phase="speaking"] .frame-hairline,
+.overlay[data-guide="true"][data-phase="speaking"] .frame-corner path {
+  stroke: var(--_guide);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .overlay[data-phase="listening"] .frame,
+  .overlay[data-phase="speaking"] .frame {
+    animation: frame-breath 2800ms ease-in-out infinite alternate;
+  }
+  .overlay[data-phase="acting"] .frame {
+    animation: frame-live 1200ms ease-in-out infinite alternate;
+  }
+  .overlay[data-phase="confirming"] .frame {
+    animation: frame-alert 1600ms ease-in-out infinite alternate;
+  }
+  .overlay[data-guide="true"][data-phase="listening"] .frame,
+  .overlay[data-guide="true"][data-phase="speaking"] .frame {
+    animation: frame-guide 2600ms ease-in-out infinite alternate;
+  }
+}
+
+@keyframes frame-breath {
+  from { opacity: 0.28; }
+  to { opacity: 0.52; }
+}
+@keyframes frame-live {
+  from { opacity: 0.72; }
+  to { opacity: 1; }
+}
+@keyframes frame-alert {
+  from { opacity: 0.68; }
+  to { opacity: 0.96; }
+}
+@keyframes frame-guide {
+  from { opacity: 0.66; }
+  to { opacity: 0.92; }
+}
+
+/* ------------------------------------------------------------ SVG guide connectors */
+
+.connectors-svg,
+.drag-svg {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--lf-dur-base) var(--lf-ease-out);
+}
+.connectors-svg[data-on="true"],
+.drag-svg[data-on="true"] {
   opacity: 1;
-  animation: edge-live 900ms ease-in-out infinite alternate;
 }
-@keyframes edge-live {
-  from {
-    opacity: 0.6;
-  }
-  to {
-    opacity: 1;
+
+.guide-connector-casing {
+  fill: none;
+  stroke: rgba(7, 9, 13, 0.58);
+  stroke-width: 5;
+  stroke-linecap: round;
+}
+.guide-connector {
+  fill: none;
+  stroke: var(--_guide);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-dasharray: 6 5;
+}
+.guide-arrow-head {
+  fill: var(--_guide);
+  stroke: rgba(7, 9, 13, 0.45);
+  stroke-width: 0.6;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .connectors-svg[data-on="true"] .guide-connector {
+    animation: dash-flow 900ms linear infinite;
   }
 }
 
-/* ------------------------------------------------------------ target ring
-   Four corners and four sides, each moved with a transform, so the ring can change
-   size without layout and without its stroke or radius being stretched. */
+/* ------------------------------------------------------------ bounded 8-pin pool */
+
+.pin-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
 
 .ring,
 .chip,
-.note {
+.note,
+.note-dot,
+.step-badge {
   position: absolute;
   left: 0;
   top: 0;
+  pointer-events: none;
 }
+
 .ring {
   opacity: 0;
-  transition: opacity var(--lf-dur-base) linear;
+  transition: opacity var(--lf-dur-base) var(--lf-ease-out);
 }
 .ring[data-on="true"] {
   opacity: 1;
-}
-.ring[data-persist="true"] .corner {
-  border-color: #e8ad58;
-  filter: drop-shadow(0 0 3px rgba(232, 173, 88, 0.45));
-}
-.ring[data-persist="true"] .side {
-  background: #e8ad58;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.72), 0 0 5px rgba(232, 173, 88, 0.7);
 }
 .ring i {
   position: absolute;
   left: 0;
   top: 0;
   transform-origin: 0 0;
-  transition: transform var(--lf-dur-slow) var(--lf-ease-out);
+  transition: transform var(--lf-dur-base) var(--lf-ease-out);
 }
 .ring[data-jump="true"] i,
 .chip[data-jump="true"] {
   transition: none;
 }
+
 .corner {
   width: 12px;
   height: 12px;
   border: 2.5px solid var(--lf-signal);
-  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.78)) drop-shadow(0 0 2px rgba(255, 91, 20, 0.62));
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.78)) drop-shadow(0 0 3px rgba(255, 91, 20, 0.55));
 }
 .corner.tl {
   border-right: 0;
@@ -165,7 +328,7 @@ body[data-test-bg="dark"] {
 }
 .side {
   background: var(--lf-signal);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.72), 0 0 4px rgba(255, 91, 20, 0.72);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.68), 0 0 4px rgba(255, 91, 20, 0.62);
 }
 .side-h {
   width: 1px;
@@ -176,17 +339,27 @@ body[data-test-bg="dark"] {
   height: 1px;
 }
 
+.ring[data-guide="true"] .corner {
+  border-color: var(--_guide);
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.72)) drop-shadow(0 0 4px var(--_guide-line));
+}
+.ring[data-guide="true"] .side {
+  background: var(--_guide);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.65), 0 0 5px var(--_guide-line);
+}
+
 .chip {
   display: flex;
   align-items: center;
   gap: 6px;
   height: 24px;
   padding: 0 9px 0 7px;
-  max-width: 320px;
+  max-width: 300px;
   border-radius: var(--lf-radius-s);
   border: 1px solid var(--lf-line-strong);
-  background: var(--lf-surface-glass);
+  background: var(--lf-surface-float);
   box-shadow: var(--lf-bevel), 0 0 0 1px var(--lf-line-outer), var(--lf-shadow-float);
+  color: var(--lf-text);
   font-size: var(--lf-size-s);
   font-weight: 600;
   white-space: nowrap;
@@ -194,22 +367,15 @@ body[data-test-bg="dark"] {
   text-overflow: ellipsis;
   opacity: 0;
   transition:
-    opacity var(--lf-dur-base) linear,
-    transform var(--lf-dur-slow) var(--lf-ease-out);
+    opacity var(--lf-dur-base) var(--lf-ease-out),
+    transform var(--lf-dur-base) var(--lf-ease-out);
 }
 .chip[data-on="true"] {
   opacity: 1;
 }
-.chip[data-persist="true"] {
-  border-color: rgba(232, 173, 88, 0.72);
-  box-shadow: var(--lf-bevel), 0 0 0 1px rgba(0, 0, 0, 0.72), 0 0 5px rgba(232, 173, 88, 0.4), var(--lf-shadow-float);
-}
-.chip[data-persist="true"]::after {
-  content: "Dica na tela";
-  flex: none;
-  padding-left: 6px;
-  color: #f0c47e;
-  font-size: var(--lf-size-xs);
+.chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .chip-mark {
   flex: none;
@@ -219,134 +385,469 @@ body[data-test-bg="dark"] {
   background: var(--lf-signal);
   transform: rotate(45deg);
 }
-
-/* ------------------------------------------------------------ click ripple */
-
-.ripple {
-  position: absolute;
-  width: 44px;
-  height: 44px;
-  margin: -22px 0 0 -22px;
-  border-radius: 50%;
-  border: 2.5px solid var(--lf-signal);
-  animation: ripple 380ms var(--lf-ease-out) both;
+.chip[data-guide="true"] {
+  border-color: var(--_guide-line);
+  box-shadow: var(--lf-bevel), 0 0 0 1px rgba(0, 0, 0, 0.55), 0 0 10px var(--_guide-soft), var(--lf-shadow-float);
 }
-.ripple::after {
-  content: "";
-  position: absolute;
-  inset: 14px;
-  border-radius: 50%;
-  background: var(--lf-signal);
-}
-@keyframes ripple {
-  from {
-    opacity: 1;
-    transform: scale(0.25);
-  }
-  45% {
-    opacity: 1;
-  }
-  to {
-    opacity: 0;
-    transform: scale(1);
-  }
+.chip[data-guide="true"] .chip-mark {
+  background: var(--_guide);
 }
 
-/* ------------------------------------------------------------ note bubble */
+.step-badge {
+  z-index: 6;
+  display: grid;
+  place-items: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1.5px solid var(--lf-surface-float);
+  background: var(--_guide);
+  color: light-dark(#ffffff, #03131f);
+  font-family: var(--lf-font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 0 0 1px var(--_guide-line), 0 3px 10px rgba(0, 0, 0, 0.45);
+  opacity: 0;
+  transition:
+    opacity var(--lf-dur-base) var(--lf-ease-out),
+    transform var(--lf-dur-base) var(--lf-ease-out);
+}
+.step-badge[data-on="true"] {
+  opacity: 1;
+}
 
 .note {
-  position: absolute;
   z-index: 4;
-  max-width: 300px;
+  max-width: 280px;
   padding: 8px 12px;
   border-radius: var(--lf-radius-m);
   border: 1px solid var(--lf-line-strong);
-  background: var(--lf-surface-glass);
+  background: var(--lf-surface-float);
   box-shadow: var(--lf-bevel), 0 0 0 1px var(--lf-line-outer), var(--lf-shadow-float);
+  color: var(--lf-text);
+  font-size: var(--lf-size-m);
   line-height: 1.35;
   opacity: 0;
-  transform: translateY(6px) scale(0.96);
-  transform-origin: 50% 100%;
-  transition: opacity 180ms var(--lf-ease-out), transform 180ms var(--lf-ease-out);
+  transition:
+    opacity var(--lf-dur-base) var(--lf-ease-out),
+    transform var(--lf-dur-base) var(--lf-ease-out);
 }
 .note[data-on="true"] {
   opacity: 1;
-  transform: none;
-  animation: note-in 260ms cubic-bezier(.2,.8,.2,1) both;
 }
-.note[data-persist="true"] {
-  border-color: rgba(232, 173, 88, 0.72);
-  box-shadow: var(--lf-bevel), 0 0 0 1px rgba(0, 0, 0, 0.72), 0 0 5px rgba(232, 173, 88, 0.4), var(--lf-shadow-float);
+.note[data-guide="true"] {
+  border-color: var(--_guide-line);
+  box-shadow: var(--lf-bevel), 0 0 0 1px rgba(0, 0, 0, 0.5), 0 0 14px var(--_guide-soft), var(--lf-shadow-float);
 }
 .note[data-persist="true"]::after {
   content: "Dica na tela";
   display: block;
-  margin-top: 5px;
-  color: #f0c47e;
+  margin-top: 4px;
+  color: var(--_guide);
   font-size: var(--lf-size-xs);
   font-weight: 600;
+  letter-spacing: 0.01em;
 }
-@keyframes note-in {
-  from { opacity: 0; translate: 0 6px; scale: 0.96; }
-  to { opacity: 1; translate: 0 0; scale: 1; }
+.note-text {
+  position: relative;
+  display: block;
 }
 .note-tip {
   position: absolute;
-  left: -6px;
+  left: -5px;
   top: -5px;
-  width: 12px;
-  height: 12px;
+  width: 10px;
+  height: 10px;
   border-radius: 2px;
   background: var(--lf-signal);
-  box-shadow: 0 0 0 2px var(--lf-ink-1);
+  box-shadow: 0 0 0 1.5px var(--lf-surface-float);
+}
+.note[data-guide="true"] .note-tip {
+  background: var(--_guide);
 }
 .note[data-side="above"] .note-tip {
   top: auto;
   bottom: -5px;
 }
+
 .note-dot {
-  position: absolute;
   z-index: 5;
   width: 8px;
   height: 8px;
   border: 2px solid var(--lf-signal);
   border-radius: 50%;
   background: var(--lf-ink-1);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lf-signal) 22%, transparent), 0 0 12px var(--lf-signal);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lf-signal) 24%, transparent), 0 0 10px var(--lf-signal);
   opacity: 0;
-  transform: scale(0.5);
-  transition: opacity 160ms var(--lf-ease-out), transform 220ms var(--lf-ease-out);
-  pointer-events: none;
+  transition:
+    opacity var(--lf-dur-base) var(--lf-ease-out),
+    transform var(--lf-dur-base) var(--lf-ease-out);
 }
-.note[data-on="true"] + .note-dot { opacity: 1; transform: scale(1); }
-.note span {
-  position: relative;
+.note-dot[data-guide="true"] {
+  border-color: var(--_guide);
+  box-shadow: 0 0 0 3px var(--_guide-soft), 0 0 10px var(--_guide-line);
+}
+.note-dot[data-on="true"] {
+  opacity: 1;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .overlay[data-phase="acting"] .edge {
-    animation: none;
+/* ------------------------------------------------------------ click ripple + crosshair */
+
+.click-fx {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.ripple {
+  position: absolute;
+  width: 48px;
+  height: 48px;
+  margin: -24px 0 0 -24px;
+  border-radius: 50%;
+  border: 2.5px solid var(--lf-signal);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45), 0 0 12px rgba(255, 91, 20, 0.35);
+  animation: ripple-fade 520ms linear both;
+}
+
+.crosshair {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  margin: -12px 0 0 -12px;
+  animation: cross-fade 520ms linear both;
+}
+.crosshair::before,
+.crosshair::after {
+  content: "";
+  position: absolute;
+  background: var(--lf-signal);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+}
+.crosshair::before {
+  left: 11px;
+  top: 0;
+  width: 2px;
+  height: 24px;
+}
+.crosshair::after {
+  left: 0;
+  top: 11px;
+  width: 24px;
+  height: 2px;
+}
+
+.click-fx[data-still="true"] .ripple {
+  animation: none;
+  opacity: 0.92;
+  transform: scale(0.84);
+}
+.click-fx[data-still="true"] .crosshair {
+  animation: none;
+  opacity: 0.96;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .click-fx:not([data-still="true"]) .ripple {
+    animation: ripple-grow 420ms var(--lf-ease-out) both;
   }
-  .ring i,
-  .chip,
-  .note,
-  .note-dot {
-    transition: none;
-  }
-  .note[data-on="true"] { animation: none; transform: none; }
-  /* No growth, but the click still shows: a still circle that fades. */
-  .ripple {
-    animation-name: ripple-fade;
-    animation-duration: 600ms;
-    animation-timing-function: linear;
+  .click-fx:not([data-still="true"]) .crosshair {
+    animation: cross-pulse 420ms var(--lf-ease-out) both;
   }
 }
-@keyframes ripple-fade {
-  from,
-  50% {
+
+@keyframes ripple-grow {
+  from {
     opacity: 1;
+    transform: scale(0.32);
+  }
+  50% {
+    opacity: 0.95;
   }
   to {
     opacity: 0;
+    transform: scale(1.1);
+  }
+}
+@keyframes cross-pulse {
+  from {
+    opacity: 1;
+    transform: scale(0.75);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+}
+@keyframes ripple-fade {
+  from, 50% { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes cross-fade {
+  from, 45% { opacity: 1; }
+  to { opacity: 0; }
+}
+
+/* ------------------------------------------------------------ directional scroll chevrons */
+
+.scroll-fx {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 40px;
+  height: 40px;
+  margin: -20px 0 0 -20px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--lf-signal-line, rgba(255, 91, 20, 0.5));
+  background: var(--lf-surface-float);
+  box-shadow: var(--lf-bevel), 0 0 0 1px var(--lf-line-outer), var(--lf-shadow-float);
+  opacity: 0;
+  animation: scroll-fade 760ms var(--lf-ease-out) both;
+}
+.scroll-fx[data-on="true"] {
+  opacity: 1;
+}
+.scroll-fx[data-still="true"] {
+  animation: none;
+  opacity: 1;
+}
+
+.scroll-svg {
+  display: block;
+  overflow: visible;
+}
+.scroll-fx[data-dir="up"] .scroll-svg {
+  rotate: 180deg;
+}
+.scroll-fx[data-dir="left"] .scroll-svg {
+  rotate: 90deg;
+}
+.scroll-fx[data-dir="right"] .scroll-svg {
+  rotate: -90deg;
+}
+
+.scroll-chevron {
+  fill: none;
+  stroke: var(--lf-signal);
+  stroke-width: 2.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.scroll-chevron.second {
+  opacity: 0.45;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .scroll-fx:not([data-still="true"]) .scroll-chevron.first {
+    animation: chevron-step 680ms var(--lf-ease-out) both;
+  }
+  .scroll-fx:not([data-still="true"]) .scroll-chevron.second {
+    animation: chevron-step 680ms 90ms var(--lf-ease-out) both;
+  }
+}
+
+@keyframes scroll-fade {
+  0% { opacity: 0; }
+  18%, 70% { opacity: 1; }
+  100% { opacity: 0; }
+}
+@keyframes chevron-step {
+  0% { opacity: 0.35; transform: translateY(-3px); }
+  50% { opacity: 1; transform: translateY(2px); }
+  100% { opacity: 0.25; transform: translateY(5px); }
+}
+
+/* ------------------------------------------------------------ floating typing pulse badge */
+
+.type-badge {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 96px;
+  padding: 6px 10px;
+  border-radius: var(--lf-radius-m);
+  border: 1px solid var(--lf-signal-line, rgba(255, 91, 20, 0.48));
+  background: var(--lf-surface-float);
+  box-shadow: var(--lf-bevel), 0 0 0 1px var(--lf-line-outer), var(--lf-shadow-float);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity var(--lf-dur-base) var(--lf-ease-out),
+    transform var(--lf-dur-base) var(--lf-ease-out);
+}
+.type-badge[data-on="true"] {
+  opacity: 1;
+}
+
+.type-caret {
+  flex: none;
+  width: 2.5px;
+  height: 18px;
+  border-radius: 2px;
+  background: var(--lf-signal);
+  box-shadow: 0 0 8px rgba(255, 91, 20, 0.55);
+}
+.type-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 62px;
+}
+.type-count {
+  color: var(--lf-text);
+  font-family: var(--lf-font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.type-track {
+  width: 68px;
+  height: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lf-text) 16%, transparent);
+  overflow: hidden;
+}
+.type-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--lf-signal);
+  transform-origin: 0 50%;
+  transform: scaleX(0.2);
+  transition: transform var(--lf-dur-base) var(--lf-ease-out);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .type-badge[data-on="true"]:not([data-still="true"]) .type-caret {
+    animation: caret-blink 900ms steps(2, jump-none) infinite;
+  }
+}
+
+@keyframes caret-blink {
+  from { opacity: 1; }
+  to { opacity: 0.25; }
+}
+
+/* ------------------------------------------------------------ drag dashed Bézier trail */
+
+.drag-casing {
+  fill: none;
+  stroke: rgba(7, 9, 13, 0.65);
+  stroke-width: 5.5;
+  stroke-linecap: round;
+}
+.drag-path {
+  fill: none;
+  stroke: var(--lf-signal);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-dasharray: 7 6;
+}
+.drag-arrow-head {
+  fill: var(--lf-signal);
+  stroke: rgba(7, 9, 13, 0.55);
+  stroke-width: 0.6;
+}
+.drag-origin-halo {
+  fill: rgba(255, 91, 20, 0.2);
+  stroke: var(--lf-signal);
+  stroke-width: 1.5;
+}
+.drag-origin {
+  fill: var(--lf-signal);
+  stroke: var(--lf-ink-1);
+  stroke-width: 1.5;
+}
+.drag-dest {
+  fill: none;
+  stroke: var(--lf-signal);
+  stroke-width: 1.5;
+  opacity: 0.65;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .drag-svg[data-on="true"]:not([data-still="true"]) .drag-path {
+    animation: dash-flow 850ms linear infinite;
+  }
+}
+
+@keyframes dash-flow {
+  from { stroke-dashoffset: 26; }
+  to { stroke-dashoffset: 0; }
+}
+
+/* ------------------------------------------------------------ Set-of-Mark preview badges */
+
+.som-layer {
+  opacity: 0;
+  transition: opacity var(--lf-dur-base) var(--lf-ease-out);
+}
+.som-layer[data-on="true"] {
+  opacity: 1;
+}
+
+.som-badge {
+  position: absolute;
+  left: 0;
+  top: 0;
+  min-width: 22px;
+  height: 19px;
+  padding: 0 5px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 5px;
+  border: 1px solid rgba(26, 10, 2, 0.45);
+  background: rgba(255, 91, 20, 0.78);
+  color: var(--lf-signal-ink);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.26),
+    0 2px 8px rgba(0, 0, 0, 0.42);
+  font-family: var(--lf-font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  pointer-events: none;
+}
+.som-badge[data-editable="true"] {
+  border-color: rgba(255, 255, 255, 0.85);
+  box-shadow:
+    0 0 0 1.5px rgba(255, 91, 20, 0.9),
+    0 2px 8px rgba(0, 0, 0, 0.48);
+}
+
+/* ------------------------------------------------------------ reduced motion overrides */
+
+@media (prefers-reduced-motion: reduce) {
+  .ring i,
+  .chip,
+  .note,
+  .note-dot,
+  .step-badge,
+  .type-badge,
+  .type-fill {
+    transition: opacity var(--lf-dur-base) linear;
+  }
+  .frame,
+  .connectors-svg,
+  .drag-svg,
+  .som-layer {
+    transition: opacity var(--lf-dur-base) linear;
   }
 }

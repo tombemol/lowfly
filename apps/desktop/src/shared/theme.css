@@ -1,43 +1,145 @@
-/* LowFly design tokens. Shared by the HUD, the overlay and the settings window.
-   Identity: instrument ink + one signal colour (international orange, the paint used on
-   things that must be seen at low altitude). Token names are stable: do not rename. */
+/* LowFly Design System 2.0 tokens and shared primitives.
+   Shared by the HUD, the overlay and the settings window.
+   Identity: instrument ink/ceramic + one signal colour (international orange).
+   Token names are stable: do not rename existing --lf-* tokens. */
 
 :root {
-  color-scheme: dark;
+  color-scheme: light dark;
 
-  /* Ink surfaces, darkest to lightest */
-  --lf-ink-0: #07090d; /* window background */
-  --lf-ink-1: #0c1016; /* panels, the pill */
-  --lf-ink-2: #131822; /* cards, inputs */
-  --lf-ink-3: #1b2230; /* hover, raised */
-  --lf-ink-4: #252f40; /* pressed, selected */
-  /* The pill sits on a transparent window: solid enough for white and black apps */
-  --lf-surface-float: rgba(13, 16, 20, 0.95);
-  --lf-surface-glass: linear-gradient(180deg, rgba(20, 26, 36, 0.94), rgba(11, 14, 20, 0.96));
+  /* Raw Daylight Light palette */
+  --lf-ink-0-light: #f6f7f9;
+  --lf-ink-1-light: #ffffff;
+  --lf-ink-2-light: #eef0f4;
+  --lf-ink-3-light: #e4e7ed;
+  --lf-ink-4-light: #d5dae3;
+  --lf-surface-float-light: rgba(255, 255, 255, 0.96);
+  --lf-surface-glass-top-light: rgba(255, 255, 255, 0.96);
+  --lf-surface-glass-bottom-light: rgba(238, 240, 244, 0.97);
+  --lf-line-light: rgba(17, 22, 31, 0.10);
+  --lf-line-strong-light: rgba(17, 22, 31, 0.18);
+  --lf-line-outer-light: rgba(17, 22, 31, 0.14);
+  --lf-text-light: #11161f;
+  --lf-text-dim-light: #495466;
+  --lf-text-faint-light: #5e697a;
+  --lf-signal-light: #d44200;
+  --lf-signal-hover-light: #bd3a00;
+  --lf-signal-press-light: #a33200;
+  --lf-signal-ink-light: #ffffff;
+  --lf-signal-soft-light: rgba(224, 71, 0, 0.10);
+  --lf-signal-line-light: rgba(224, 71, 0, 0.38);
+  --lf-signal-glow-light: rgba(224, 71, 0, 0.18);
+  --lf-danger-light: #d92d20;
+  --lf-danger-text-light: #b42318;
+  --lf-danger-soft-light: rgba(217, 45, 32, 0.10);
+  --lf-danger-line-light: rgba(180, 35, 24, 0.34);
+  --lf-warn-light: #9a6700;
+  --lf-warn-soft-light: rgba(154, 103, 0, 0.10);
+  --lf-warn-line-light: rgba(154, 103, 0, 0.34);
+  --lf-ok-light: #067647;
+  --lf-ok-soft-light: rgba(6, 118, 71, 0.10);
+  --lf-ok-line-light: rgba(6, 118, 71, 0.34);
+  --lf-guide-light: #0369a1;
+  --lf-guide-soft-light: rgba(2, 132, 199, 0.10);
+  --lf-guide-line-light: rgba(2, 132, 199, 0.36);
+  --lf-scrollbar-thumb-light: #6b7688;
+  --lf-scrollbar-track-light: #eef0f4;
+  --lf-bevel-light: rgba(255, 255, 255, 0.8);
+  --lf-shadow-soft-light: rgba(17, 22, 31, 0.07);
+  --lf-shadow-mid-light: rgba(17, 22, 31, 0.10);
+  --lf-shadow-strong-light: rgba(17, 22, 31, 0.18);
+  --lf-backdrop-light: rgba(17, 22, 31, 0.36);
+
+  /* Raw Obsidian Dark palette */
+  --lf-ink-0-dark: #080a0e;
+  --lf-ink-1-dark: #0d1118;
+  --lf-ink-2-dark: #141923;
+  --lf-ink-3-dark: #1c2432;
+  --lf-ink-4-dark: #273144;
+  --lf-surface-float-dark: rgba(13, 17, 24, 0.96);
+  --lf-surface-glass-top-dark: rgba(20, 25, 35, 0.94);
+  --lf-surface-glass-bottom-dark: rgba(11, 15, 22, 0.96);
+  --lf-line-dark: rgba(255, 255, 255, 0.09);
+  --lf-line-strong-dark: rgba(255, 255, 255, 0.18);
+  --lf-line-outer-dark: rgba(0, 0, 0, 0.55);
+  --lf-text-dark: #f2f5f8;
+  --lf-text-dim-dark: #aab4c0;
+  --lf-text-faint-dark: #909cad;
+  --lf-signal-dark: #ff5b14;
+  --lf-signal-hover-dark: #ff7032;
+  --lf-signal-press-dark: #e84c08;
+  --lf-signal-ink-dark: #1a0a02;
+  --lf-signal-soft-dark: rgba(255, 91, 20, 0.14);
+  --lf-signal-line-dark: rgba(255, 91, 20, 0.45);
+  --lf-signal-glow-dark: rgba(255, 91, 20, 0.24);
+  --lf-danger-dark: #ff3b57;
+  --lf-danger-text-dark: #ff7b8d;
+  --lf-danger-soft-dark: rgba(255, 59, 87, 0.14);
+  --lf-danger-line-dark: rgba(255, 59, 87, 0.42);
+  --lf-warn-dark: #ffc53d;
+  --lf-warn-soft-dark: rgba(255, 197, 61, 0.14);
+  --lf-warn-line-dark: rgba(255, 197, 61, 0.40);
+  --lf-ok-dark: #3ddc97;
+  --lf-ok-soft-dark: rgba(61, 220, 151, 0.14);
+  --lf-ok-line-dark: rgba(61, 220, 151, 0.40);
+  --lf-guide-dark: #38bdf8;
+  --lf-guide-soft-dark: rgba(56, 189, 248, 0.14);
+  --lf-guide-line-dark: rgba(56, 189, 248, 0.42);
+  --lf-scrollbar-thumb-dark: #66758c;
+  --lf-scrollbar-track-dark: #141923;
+  --lf-bevel-dark: rgba(255, 255, 255, 0.07);
+  --lf-shadow-soft-dark: rgba(0, 0, 0, 0.34);
+  --lf-shadow-mid-dark: rgba(0, 0, 0, 0.42);
+  --lf-shadow-strong-dark: rgba(0, 0, 0, 0.58);
+  --lf-backdrop-dark: rgba(4, 6, 10, 0.68);
+
+  /* Surfaces */
+  --lf-ink-0: light-dark(var(--lf-ink-0-light), var(--lf-ink-0-dark)); /* window background */
+  --lf-ink-1: light-dark(var(--lf-ink-1-light), var(--lf-ink-1-dark)); /* panels, the pill */
+  --lf-ink-2: light-dark(var(--lf-ink-2-light), var(--lf-ink-2-dark)); /* cards, inputs */
+  --lf-ink-3: light-dark(var(--lf-ink-3-light), var(--lf-ink-3-dark)); /* hover, raised */
+  --lf-ink-4: light-dark(var(--lf-ink-4-light), var(--lf-ink-4-dark)); /* pressed, selected */
+  --lf-surface-float: light-dark(var(--lf-surface-float-light), var(--lf-surface-float-dark));
+  --lf-surface-glass-top: light-dark(var(--lf-surface-glass-top-light), var(--lf-surface-glass-top-dark));
+  --lf-surface-glass-bottom: light-dark(var(--lf-surface-glass-bottom-light), var(--lf-surface-glass-bottom-dark));
+  --lf-surface-glass: linear-gradient(180deg, var(--lf-surface-glass-top), var(--lf-surface-glass-bottom));
 
   /* Lines */
-  --lf-line: rgba(255, 255, 255, 0.09);
-  --lf-line-strong: rgba(255, 255, 255, 0.18);
-  --lf-line-outer: rgba(0, 0, 0, 0.55); /* hairline that separates ink from light apps */
+  --lf-line: light-dark(var(--lf-line-light), var(--lf-line-dark));
+  --lf-line-strong: light-dark(var(--lf-line-strong-light), var(--lf-line-strong-dark));
+  --lf-line-outer: light-dark(var(--lf-line-outer-light), var(--lf-line-outer-dark));
 
   /* Text */
-  --lf-text: #f2f5f8;
-  --lf-text-dim: #a9b3bf;
-  --lf-text-faint: #98a4b2;
+  --lf-text: light-dark(var(--lf-text-light), var(--lf-text-dark));
+  --lf-text-dim: light-dark(var(--lf-text-dim-light), var(--lf-text-dim-dark));
+  --lf-text-faint: light-dark(var(--lf-text-faint-light), var(--lf-text-faint-dark));
 
-  /* Signal: the only accent */
-  --lf-signal: #ff5b14;
-  --lf-signal-hover: #ff7032;
-  --lf-signal-press: #e84c08;
-  --lf-signal-ink: #1a0a02; /* text on top of signal */
-  --lf-signal-soft: rgba(255, 91, 20, 0.14);
-  --lf-signal-line: rgba(255, 91, 20, 0.45);
+  /* Signal: the primary brand accent */
+  --lf-signal: light-dark(var(--lf-signal-light), var(--lf-signal-dark));
+  --lf-signal-hover: light-dark(var(--lf-signal-hover-light), var(--lf-signal-hover-dark));
+  --lf-signal-press: light-dark(var(--lf-signal-press-light), var(--lf-signal-press-dark));
+  --lf-signal-ink: light-dark(var(--lf-signal-ink-light), var(--lf-signal-ink-dark));
+  --lf-signal-soft: light-dark(var(--lf-signal-soft-light), var(--lf-signal-soft-dark));
+  --lf-signal-line: light-dark(var(--lf-signal-line-light), var(--lf-signal-line-dark));
 
-  /* Status (used sparingly, always together with a shape or a word) */
-  --lf-danger: #ff3b57;
-  --lf-danger-soft: rgba(255, 59, 87, 0.14);
-  --lf-warn: #ffc53d;
-  --lf-ok: #3ddc97;
+  /* Status (always paired with a shape or a word) */
+  --lf-danger: light-dark(var(--lf-danger-light), var(--lf-danger-dark));
+  --lf-danger-text: light-dark(var(--lf-danger-text-light), var(--lf-danger-text-dark));
+  --lf-danger-soft: light-dark(var(--lf-danger-soft-light), var(--lf-danger-soft-dark));
+  --lf-danger-line: light-dark(var(--lf-danger-line-light), var(--lf-danger-line-dark));
+  --lf-warn: light-dark(var(--lf-warn-light), var(--lf-warn-dark));
+  --lf-warn-soft: light-dark(var(--lf-warn-soft-light), var(--lf-warn-soft-dark));
+  --lf-warn-line: light-dark(var(--lf-warn-line-light), var(--lf-warn-line-dark));
+  --lf-ok: light-dark(var(--lf-ok-light), var(--lf-ok-dark));
+  --lf-ok-soft: light-dark(var(--lf-ok-soft-light), var(--lf-ok-soft-dark));
+  --lf-ok-line: light-dark(var(--lf-ok-line-light), var(--lf-ok-line-dark));
+  --lf-guide: light-dark(var(--lf-guide-light), var(--lf-guide-dark));
+  --lf-guide-soft: light-dark(var(--lf-guide-soft-light), var(--lf-guide-soft-dark));
+  --lf-guide-line: light-dark(var(--lf-guide-line-light), var(--lf-guide-line-dark));
+
+  /* Native browser UI tokens */
+  --lf-scrollbar-thumb: light-dark(var(--lf-scrollbar-thumb-light), var(--lf-scrollbar-thumb-dark));
+  --lf-scrollbar-track: light-dark(var(--lf-scrollbar-track-light), var(--lf-scrollbar-track-dark));
+  --lf-backdrop: light-dark(var(--lf-backdrop-light), var(--lf-backdrop-dark));
 
   /* Type */
   --lf-font-text: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
@@ -50,7 +152,8 @@
   --lf-size-xl: 20px;
   --lf-size-xxl: 28px;
 
-  /* Space */
+  /* Space & density */
+  --lf-density-scale: 1;
   --lf-space-1: 4px;
   --lf-space-2: 8px;
   --lf-space-3: 12px;
@@ -66,11 +169,15 @@
   --lf-hit: 32px; /* smallest click target */
 
   /* Depth */
-  --lf-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --lf-shadow-2: 0 6px 18px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.4);
-  --lf-shadow-float: 0 14px 36px rgba(0, 0, 0, 0.55), 0 3px 10px rgba(0, 0, 0, 0.4);
-  --lf-bevel: inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --lf-signal-glow: 0 0 18px rgba(255, 91, 20, 0.24);
+  --lf-shadow-1: 0 1px 2px light-dark(var(--lf-shadow-soft-light), var(--lf-shadow-soft-dark));
+  --lf-shadow-2:
+    0 6px 18px light-dark(var(--lf-shadow-mid-light), var(--lf-shadow-mid-dark)),
+    0 1px 3px light-dark(var(--lf-shadow-soft-light), var(--lf-shadow-soft-dark));
+  --lf-shadow-float:
+    0 14px 36px light-dark(var(--lf-shadow-strong-light), var(--lf-shadow-strong-dark)),
+    0 3px 10px light-dark(var(--lf-shadow-mid-light), var(--lf-shadow-mid-dark));
+  --lf-bevel: inset 0 1px 0 light-dark(var(--lf-bevel-light), var(--lf-bevel-dark));
+  --lf-signal-glow: 0 0 18px light-dark(var(--lf-signal-glow-light), var(--lf-signal-glow-dark));
   --lf-press-scale: 0.96;
   --lf-focus-ring: 0 0 0 2px var(--lf-ink-1), 0 0 0 4px var(--lf-signal);
 
@@ -81,6 +188,363 @@
   --lf-ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
   --lf-ease-in: cubic-bezier(0.5, 0, 0.9, 0.4);
   --lf-ease-spring: cubic-bezier(0.3, 1.4, 0.5, 1);
+
+  /* Global native controls */
+  accent-color: light-dark(var(--lf-signal-light), var(--lf-signal-dark));
+  scrollbar-color: var(--lf-scrollbar-thumb) var(--lf-scrollbar-track);
+  scrollbar-width: thin;
+}
+
+/* Reflect <meta name="color-scheme"> override back into CSS color-scheme */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+:root[data-density="compact"] {
+  --lf-density-scale: 0.85;
+}
+
+:root[data-contrast="high"] {
+  --lf-line: light-dark(rgba(17, 22, 31, 0.24), rgba(255, 255, 255, 0.26));
+  --lf-line-strong: light-dark(rgba(17, 22, 31, 0.44), rgba(255, 255, 255, 0.44));
+  --lf-line-outer: light-dark(rgba(17, 22, 31, 0.36), rgba(0, 0, 0, 0.85));
+  --lf-text-dim: light-dark(#293242, #d4dce6);
+  --lf-text-faint: light-dark(#3c4759, #b9c5d4);
+  --lf-signal-line: light-dark(rgba(224, 71, 0, 0.72), rgba(255, 91, 20, 0.78));
+  --lf-danger-line: light-dark(rgba(180, 35, 24, 0.72), rgba(255, 123, 141, 0.72));
+  --lf-warn-line: light-dark(rgba(154, 103, 0, 0.72), rgba(255, 197, 61, 0.72));
+  --lf-ok-line: light-dark(rgba(6, 118, 71, 0.72), rgba(61, 220, 151, 0.72));
+  --lf-guide-line: light-dark(rgba(2, 132, 199, 0.72), rgba(56, 189, 248, 0.72));
+  --lf-scrollbar-thumb: light-dark(#495466, #94a3b8);
+}
+
+/* Legacy scrollbar fallback for engines without scrollbar-color support */
+@supports not (scrollbar-color: auto) {
+  :root {
+    scrollbar-width: auto;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--lf-scrollbar-track);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--lf-scrollbar-thumb);
+    border: 2px solid transparent;
+    background-clip: padding-box;
+    border-radius: var(--lf-radius-pill);
+  }
+}
+
+/* Native modal dialog containment and entry/exit transitions */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: var(--lf-backdrop);
+  backdrop-filter: blur(4px);
+  opacity: 0;
+  transition:
+    display var(--lf-dur-base) var(--lf-ease-out),
+    overlay var(--lf-dur-base) var(--lf-ease-out),
+    opacity var(--lf-dur-base) var(--lf-ease-out);
+  transition-behavior: allow-discrete;
+}
+
+dialog[open]::backdrop {
+  opacity: 1;
+}
+
+@starting-style {
+  dialog[open]::backdrop {
+    opacity: 0;
+  }
+}
+
+/* Shared dialog primitive (.lf-dialog) — never set unconditional display on dialog */
+dialog.lf-dialog {
+  margin: auto;
+  padding: 0;
+  max-height: calc(100vh - 32px);
+  border: 1px solid var(--lf-line-strong);
+  border-radius: var(--lf-radius-l);
+  background: var(--lf-ink-1);
+  color: var(--lf-text);
+  box-shadow: var(--lf-bevel), var(--lf-shadow-float);
+  font-family: var(--lf-font-text);
+  font-size: var(--lf-size-m);
+  overflow: hidden;
+  opacity: 0;
+  translate: 0 8px;
+  scale: 0.985;
+  transition:
+    display var(--lf-dur-base) var(--lf-ease-out),
+    overlay var(--lf-dur-base) var(--lf-ease-out),
+    opacity var(--lf-dur-base) var(--lf-ease-out),
+    translate var(--lf-dur-base) var(--lf-ease-out),
+    scale var(--lf-dur-base) var(--lf-ease-out);
+  transition-behavior: allow-discrete;
+}
+
+dialog.lf-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  opacity: 1;
+  translate: 0 0;
+  scale: 1;
+}
+
+@starting-style {
+  dialog.lf-dialog[open] {
+    opacity: 0;
+    translate: 0 8px;
+    scale: 0.985;
+  }
+}
+
+.lf-dialog--sm {
+  width: min(380px, calc(100vw - 32px));
+}
+
+.lf-dialog--md {
+  width: min(520px, calc(100vw - 32px));
+}
+
+.lf-dialog--lg {
+  width: min(720px, calc(100vw - 32px));
+}
+
+.lf-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--lf-space-3);
+  padding: var(--lf-space-4) var(--lf-space-5) var(--lf-space-3);
+  border-bottom: 1px solid var(--lf-line);
+}
+
+.lf-dialog-titles {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lf-dialog-title {
+  margin: 0;
+  font-family: var(--lf-font-display);
+  font-size: var(--lf-size-l);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--lf-text);
+  text-wrap: balance;
+}
+
+.lf-dialog-subtitle {
+  margin: 0;
+  font-size: var(--lf-size-s);
+  line-height: 1.4;
+  color: var(--lf-text-dim);
+  text-wrap: pretty;
+}
+
+.lf-dialog-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--lf-hit);
+  height: var(--lf-hit);
+  min-height: var(--lf-hit);
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--lf-radius-s);
+  background: transparent;
+  color: var(--lf-text-dim);
+  cursor: pointer;
+  transition:
+    background var(--lf-dur-fast) var(--lf-ease-out),
+    color var(--lf-dur-fast) var(--lf-ease-out),
+    border-color var(--lf-dur-fast) var(--lf-ease-out);
+}
+
+.lf-dialog-close:hover {
+  background: var(--lf-ink-3);
+  color: var(--lf-text);
+}
+
+.lf-dialog-close:focus-visible {
+  outline: none;
+  box-shadow: var(--lf-focus-ring);
+}
+
+.lf-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: var(--lf-space-4) var(--lf-space-5);
+}
+
+.lf-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--lf-space-2);
+  padding: var(--lf-space-3) var(--lf-space-5) var(--lf-space-4);
+  border-top: 1px solid var(--lf-line);
+  background: var(--lf-ink-2);
+}
+
+/* Shared toast notification stack (.lf-toast-stack) */
+.lf-toast-stack {
+  position: fixed;
+  right: var(--lf-space-4);
+  bottom: var(--lf-space-4);
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--lf-space-2);
+  max-width: min(380px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.lf-toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--lf-space-2);
+  padding: var(--lf-space-2) var(--lf-space-2) var(--lf-space-2) var(--lf-space-3);
+  border: 1px solid var(--lf-line-strong);
+  border-radius: var(--lf-radius-m);
+  background: var(--lf-surface-float);
+  color: var(--lf-text);
+  box-shadow: var(--lf-bevel), var(--lf-shadow-float);
+  font-family: var(--lf-font-text);
+  font-size: var(--lf-size-s);
+  line-height: 1.4;
+  opacity: 1;
+  translate: 0 0;
+  transition:
+    opacity var(--lf-dur-base) var(--lf-ease-out),
+    translate var(--lf-dur-base) var(--lf-ease-out);
+}
+
+@starting-style {
+  .lf-toast {
+    opacity: 0;
+    translate: 0 8px;
+  }
+}
+
+.lf-toast--info {
+  border-color: var(--lf-guide-line);
+}
+
+.lf-toast--ok {
+  border-color: var(--lf-ok-line);
+}
+
+.lf-toast--warn {
+  border-color: var(--lf-warn-line);
+}
+
+.lf-toast--error {
+  border-color: var(--lf-danger-line);
+}
+
+.lf-toast-glyph {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lf-toast--info .lf-toast-glyph {
+  color: var(--lf-guide);
+}
+
+.lf-toast--ok .lf-toast-glyph {
+  color: var(--lf-ok);
+}
+
+.lf-toast--warn .lf-toast-glyph {
+  color: var(--lf-warn);
+}
+
+.lf-toast--error .lf-toast-glyph {
+  color: var(--lf-danger-text);
+}
+
+.lf-toast-message {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lf-toast-action {
+  flex: none;
+  min-height: 28px;
+  padding: 0 var(--lf-space-2);
+  border: 1px solid var(--lf-line-strong);
+  border-radius: var(--lf-radius-s);
+  background: var(--lf-ink-3);
+  color: var(--lf-text);
+  font-family: var(--lf-font-text);
+  font-size: var(--lf-size-xs);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--lf-dur-fast) var(--lf-ease-out),
+    border-color var(--lf-dur-fast) var(--lf-ease-out);
+}
+
+.lf-toast-action:hover {
+  background: var(--lf-ink-4);
+}
+
+.lf-toast-dismiss {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--lf-radius-s);
+  background: transparent;
+  color: var(--lf-text-dim);
+  cursor: pointer;
+  transition:
+    background var(--lf-dur-fast) var(--lf-ease-out),
+    color var(--lf-dur-fast) var(--lf-ease-out);
+}
+
+.lf-toast-dismiss:hover {
+  background: var(--lf-ink-3);
+  color: var(--lf-text);
+}
+
+.lf-toast-action:focus-visible,
+.lf-toast-dismiss:focus-visible {
+  outline: none;
+  box-shadow: var(--lf-focus-ring);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -88,5 +552,19 @@
     --lf-dur-fast: 1ms;
     --lf-dur-base: 1ms;
     --lf-dur-slow: 1ms;
+  }
+
+  dialog.lf-dialog,
+  .lf-toast {
+    translate: none;
+    scale: none;
+  }
+
+  @starting-style {
+    dialog.lf-dialog[open],
+    .lf-toast {
+      translate: none;
+      scale: none;
+    }
   }
 }

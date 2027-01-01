@@ -49,6 +49,26 @@ impl Shell {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GuardStatus {
+    pub hooked: bool,
+    pub last_error: Option<String>,
+}
+
+#[tauri::command]
+fn guard_status() -> GuardStatus {
+    #[cfg(feature = "native")]
+    {
+        let health = lowfly_hands::guard::health();
+        GuardStatus { hooked: health.hooked, last_error: health.last_error }
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        GuardStatus { hooked: false, last_error: Some(UNAVAILABLE.into()) }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct AppInfo {
     version: String,
     os: String,
@@ -126,7 +146,9 @@ fn arm(app: &AppHandle, on: bool) {
                 log::error(format!("guard: {e}"));
             }
         });
-        let _ = guard::set_hotkey(&app.state::<Shell>().config().hotkey);
+        let cfg = app.state::<Shell>().config();
+        let _ = guard::set_hotkey(&cfg.hotkey);
+        hotkey::sync_ignored(&cfg);
     } else {
         app.state::<Shell>().acts.cancel_all();
     }
@@ -150,7 +172,7 @@ fn setup(app: &AppHandle, toggle: bool) -> tauri::Result<()> {
     }
     tray::create(app)?;
     windows::create(app)?;
-    hotkey::apply(app, &config.hotkey);
+    hotkey::apply_all(app, &config);
     hotkey::watch(app);
     if config.autostart
         && !cfg!(debug_assertions)
@@ -221,6 +243,8 @@ pub fn run() {
             oauth::chatgpt_sign_in,
             oauth::chatgpt_sign_out,
             tts::tts_edge_speak,
+            tts::tts_edge_stream,
+            tts::tts_edge_cancel,
             vault::vault_init,
             vault::vault_status,
             vault::vault_pick_folder,
@@ -228,6 +252,11 @@ pub fn run() {
             vault::vault_recall,
             vault::vault_remember,
             vault::vault_summary,
+            vault::vault_read,
+            vault::vault_update,
+            vault::vault_delete,
+            vault::vault_pin,
+            vault::vault_use_default,
             reports::report_save,
             reports::report_list,
             reports::report_read,
@@ -245,9 +274,13 @@ pub fn run() {
             act::act_cancel,
             clipboard::clipboard_read,
             clipboard::clipboard_write,
+            clipboard::dictate_insert,
+            clipboard::foreground_hwnd,
             windows::hud_resize,
             windows::hud_typing,
             windows::open_settings,
+            windows::window_set_theme,
+            guard_status,
             log::log_line,
             engine_state,
             open_external,
@@ -271,6 +304,7 @@ pub fn run() {
     match app {
         Ok(app) => app.run(|app, event| {
             if let RunEvent::Exit = event {
+                let _ = app.emit("app-exit", ());
                 // Let a running action stop and let go of its keys, so none stays down after we are gone.
                 let acts = &app.state::<Shell>().acts;
                 acts.cancel_all();

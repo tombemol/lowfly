@@ -123,17 +123,20 @@ test("spoken command: transcript, tool call, output plus screen, spoken answer, 
 
 test("talking over the answer truncates it at what was heard and the next turn works", async () => {
   const r = await rig();
-  await r.brain.connect();
-  await until(() => r.seen.includes("ready"), "ready");
-  r.fake.plan({ say: "Essa resposta é bem longa e vai ser cortada no meio", chunks: 40 }, { say: "Tudo bem." });
-  await r.fake.hear("me conta uma história");
-  await until(() => r.audio >= 3, "audio started");
-  await r.fake.hear("para");
-  await until(() => r.seen.filter((name) => name === "turnEnd").length >= 1 && r.seen.includes("modelText:Tudo bem.:true"), "second answer");
-  assert.ok(r.seen.includes("interrupted"));
-  assert.equal(r.of("conversation.item.truncate").length, 1);
-  assert.deepEqual(r.fake.errors, []);
-  await r.end();
+  try {
+    await r.brain.connect();
+    await until(() => r.seen.includes("ready"), "ready");
+    r.fake.plan({ say: "Essa resposta é bem longa e vai ser cortada no meio", chunks: 40 }, { say: "Tudo bem." });
+    await r.fake.hear("me conta uma história");
+    await until(() => r.audio >= 3, "audio started");
+    await r.fake.hear("para");
+    await until(() => r.seen.filter((name) => name === "turnEnd").length >= 1 && r.seen.includes("modelText:Tudo bem.:true"), "second answer");
+    assert.ok(r.seen.includes("interrupted"));
+    assert.equal(r.of("conversation.item.truncate").length, 1);
+    assert.deepEqual(r.fake.errors, []);
+  } finally {
+    await r.end();
+  }
 });
 
 test("typed text while the model speaks cancels first and never doubles a response", async () => {

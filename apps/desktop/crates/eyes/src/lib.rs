@@ -16,11 +16,15 @@ mod win;
 mod worker;
 
 pub use capture::{
-    active_monitor, capture, capture_opts, capture_patch, capture_rect, capture_rect_opts, capture_rect_som,
-    capture_rect_som_on, capture_som, changed, frame_sig, monitors, patch_changed, sig_changed, wait_settled,
-    wait_settled_after, FrameSig, LocalPatch,
+    active_monitor, capture, capture_monitor_if_changed, capture_opts, capture_patch, capture_rect,
+    capture_rect_opts, capture_rect_som, capture_rect_som_on, capture_som, changed, frame_sig, monitors,
+    patch_changed, sig_changed, wait_settled, wait_settled_after, wait_settled_events, win_event_seq, FrameSig,
+    LocalPatch,
 };
-pub use resolve::{focused, focused_checked, read_screen, resolve};
+pub use resolve::{focused, focused_checked, read_screen, read_screen_on, resolve};
+pub use uia::{
+    focused_snapshot, invoke_element_at, scrollable_ancestor_at, try_scroll_pattern, FocusedSnapshot, ScrollTarget,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EyesError {
@@ -155,6 +159,8 @@ pub struct Hit {
     pub rect: Option<Rect>,
     pub editable: bool,
     pub score: f32,
+    #[serde(skip)]
+    pub automation_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -182,18 +188,33 @@ pub struct ScreenItem {
     pub rect: Rect,
     pub editable: bool,
     pub value: Option<String>,
+    #[serde(skip)]
+    pub automation_id: String,
+    #[serde(skip)]
+    pub enabled: bool,
+    #[serde(skip)]
+    pub can_invoke: bool,
 }
 
 /// Internal element shared by UIA and OCR.
 #[derive(Debug, Clone)]
 pub(crate) struct Elem {
     pub name: String,
+    pub automation_id: String,
     pub role: &'static str,
     pub rect: Rect,
     pub source: Source,
     pub enabled: bool,
+    pub offscreen: bool,
     pub editable: bool,
     pub password: bool,
+    pub can_invoke: bool,
+    #[allow(dead_code)]
+    pub can_toggle: bool,
+    pub can_scroll: bool,
+    pub can_value: bool,
+    pub toggle_state: Option<i32>,
+    pub scroll_v_percent: Option<f64>,
     pub value: Option<String>,
     /// OCR lines keep their words so a phrase inside a longer line can be located.
     pub words: Vec<(String, Rect)>,

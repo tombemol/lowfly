@@ -16,6 +16,8 @@ export interface VadOptions {
   maxMs?: number;
   /** RMS (0..32767) below which nothing is ever speech. */
   minRms?: number;
+  /** Threshold in dBFS (e.g. -42) used when minRms is not specified. */
+  vadThresholdDb?: number;
 }
 
 export interface VadEvents {
@@ -31,6 +33,8 @@ export interface Vad {
   push(pcm: Int16Array): void;
   /** Deliver now: the words so far are already a full command. */
   end(): void;
+  /** Adjust trailing silence required before closing an utterance (for incomplete clauses). */
+  setSilenceMs(ms: number): void;
   /** The last sound had no words in it. After two in a row the same loudness no longer triggers for a while. */
   rejected(pcm: Int16Array): void;
   /** Words were understood: forget what rejected() learned. */
@@ -46,6 +50,11 @@ const FRAME_MS = 20;
 const PITCHED = 0.45;
 /** Loudest the learned threshold may get, so a normal voice always passes. */
 const LEARNED_MAX = 650;
+
+export function dbToRms(db: number): number {
+  const clamped = Math.max(-70, Math.min(-10, db));
+  return Math.max(20, Math.min(12000, Math.round(32768 * 10 ** (clamped / 20))));
+}
 
 function rms(samples: Int16Array): number {
   let sum = 0;
@@ -105,12 +114,16 @@ export function createVad(events: VadEvents, options: VadOptions = {}): Vad {
   const rate = options.sampleRate ?? 16000;
   const frame = Math.round((rate * FRAME_MS) / 1000);
   const preRollFrames = Math.ceil((options.preRollMs ?? 420) / FRAME_MS);
-  const silenceFrames = Math.ceil((options.silenceMs ?? 650) / FRAME_MS);
   const pauseFrames = Math.ceil((options.pauseMs ?? 400) / FRAME_MS);
+  let silenceFrames = Math.ceil((options.silenceMs ?? 650) / FRAME_MS);
   const minSpeechFrames = Math.ceil((options.minSpeechMs ?? 140) / FRAME_MS);
   const minPitchedFrames = Math.ceil(minSpeechFrames * 0.5);
   const maxFrames = Math.floor((options.maxMs ?? 30000) / FRAME_MS);
-  const minRms = options.minRms ?? 130;
+  const minRms =
+    options.minRms ??
+    (typeof options.vadThresholdDb === "number" && Number.isFinite(options.vadThresholdDb)
+      ? dbToRms(options.vadThresholdDb)
+      : 130);
   /** A candidate that stays quiet this long before reaching minSpeech was a click. */
   const candidateGapFrames = Math.ceil(240 / FRAME_MS);
   /** Loud sound without pitch keeps an utterance open only this long: "s", "ch", not a keyboard. */
@@ -265,6 +278,9 @@ export function createVad(events: VadEvents, options: VadOptions = {}): Vad {
     },
     end(): void {
       if (state === "speech") deliver();
+    },
+    setSilenceMs(ms: number): void {
+      silenceFrames = Math.max(pauseFrames + 1, Math.ceil(Math.max(100, ms) / FRAME_MS));
     },
     rejected(pcm: Int16Array): void {
       rejections++;

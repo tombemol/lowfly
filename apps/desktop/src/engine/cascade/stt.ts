@@ -78,23 +78,46 @@ export function multipart(fields: Record<string, string>, file: { name: string; 
 }
 
 /** Sentences Whisper invents when it hears silence or noise. */
-const HALLUCINATIONS = [
+const ALWAYS_HALLUCINATIONS = [
   /amara\.?org/,
   /^legendas? (pela|por|da|de|em)\b/,
-  /^(muito )?obrigad[oa]( a todos)?( por (assistir|ver|assistirem))?$/,
-  /^(obrigad[oa] )?por assistir/,
-  /^(e )?(ate|nos vemos) (a proxima|o proximo video|mais|logo)$/,
-  /^tchau( tchau)?$/,
+  /^(muito )?obrigad[oa]( a todos)? por (assistir|ver|assistirem)/,
+  /^por assistir/,
+  /^(e )?(ate|nos vemos) (a proxima|o proximo video)$/,
   /inscreva se( no canal)?/,
-  /^(thanks?|thank you)( so much)?( for watching)?$/,
+  /^(thanks?|thank you)( so much)? for watching/,
   /^subtitles? (by|made by)/,
   /^subtitulos? (por|realizados)/,
-  /^gracias( por ver( el video)?)?$/,
-  /^(you|bye|\.+|musica|music|aplausos|silencio)$/,
+  /^gracias por ver( el video)?/,
+  /^(\.+|musica|music|aplausos|silencio)$/,
   /^transcri(cao|ption) (por|by)/,
 ];
 
-export function cleanTranscript(text: string): string {
+/** Short farewells/courtesies Whisper hallucinates on silence, but valid when clearly voiced. */
+const SHORT_COURTESY_HALLUCINATIONS = [
+  /^(muito )?obrigad[oa]( a todos)?$/,
+  /^(e )?(ate|nos vemos) (mais|logo)$/,
+  /^tchau( tchau)?$/,
+  /^(thanks?|thank you)( so much)?$/,
+  /^gracias$/,
+  /^(you|bye)$/,
+];
+
+function isClearlyVoiced(pcm: Int16Array): boolean {
+  if (pcm.length < 3200) return false;
+  let peak = 0;
+  let sum = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    const sample = pcm[i] ?? 0;
+    const abs = Math.abs(sample);
+    if (abs > peak) peak = abs;
+    sum += sample * sample;
+  }
+  const rms = Math.sqrt(sum / pcm.length);
+  return peak >= 1200 && rms >= 250;
+}
+
+export function cleanTranscript(text: string, opts?: { voiced?: boolean }): string {
   let trimmed = text.replace(/\s+/g, " ").trim();
   if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("«") && trimmed.endsWith("»"))) {
     trimmed = trimmed.slice(1, -1).trim();
@@ -107,7 +130,9 @@ export function cleanTranscript(text: string): string {
     .replace(/\s+/g, " ")
     .trim();
   if (!plain) return "";
-  return HALLUCINATIONS.some((pattern) => pattern.test(plain)) ? "" : trimmed;
+  if (ALWAYS_HALLUCINATIONS.some((pattern) => pattern.test(plain))) return "";
+  if (!opts?.voiced && SHORT_COURTESY_HALLUCINATIONS.some((pattern) => pattern.test(plain))) return "";
+  return trimmed;
 }
 
 const LANGUAGE_NAME: Record<Language, string> = { "pt-BR": "português do Brasil", "en-US": "English", "es-ES": "español" };
@@ -151,6 +176,19 @@ export interface Stt {
   readonly engine: SttEngine | null;
 }
 
+export function isLoopbackEndpoint(raw: string | undefined): boolean {
+  if (!raw?.trim()) return false;
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
+    return /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
 export function createStt(options: SttOptions): Stt {
   const { net, config } = options;
   const lang = options.language.slice(0, 2);
@@ -184,12 +222,18 @@ export function createStt(options: SttOptions): Stt {
     if (engine === "local" && !/^https?:\/\//i.test(config.sttEndpoint.trim())) {
       throw new SttError("O endereço do Whisper local está vazio ou errado. Corrija em Configurações.", "settings");
     }
+    if (engine === "local" && config.localOnly && !isLoopbackEndpoint(config.sttEndpoint)) {
+      throw new SttError(
+        "Modo somente local ativo: o endereço do Whisper local precisa apontar para este computador (localhost, 127.0.0.1 ou [::1]). Corrija em Configurações.",
+        "settings",
+      );
+    }
     let res;
     try {
       if (engine === "gemini") {
         for (;;) {
           const remaining = deadline === undefined ? timeoutMs ?? timeoutFor(wav) : deadline - performance.now();
-          if (remaining <= 100) throw new SttError("A transcriÃ§Ã£o excedeu o prazo.", "retry", true);
+          if (remaining <= 100) throw new SttError("A transcrição excedeu o prazo.", "retry", true);
           const model = GEMINI_STT_MODELS[geminiModel]!;
           res = await net.request({
             url: `${where}/v1beta/models/${model}:generateContent`,
@@ -231,10 +275,13 @@ export function createStt(options: SttOptions): Stt {
       const e = explainThrown(provider, error, where);
       throw new SttError(`Transcrição: ${e.message}`, e.fix, e.retryable);
     }
-    if (deadline !== undefined && performance.now() >= deadline) throw new SttError("A transcriÃ§Ã£o excedeu o prazo.", "retry", true);
-    if (res.status >= 400) {
+    if (deadline !== undefined && performance.now() >= deadline) throw new SttError("A transcrição excedeu o prazo.", "retry", true);
+    if (res.status < 200 || res.status >= 300) {
       if (engine === "local") {
         throw new SttError(`O Whisper local em ${config.sttEndpoint} respondeu erro ${res.status}. O endereço costuma terminar em /v1.`, "settings");
+      }
+      if (res.status >= 300 && res.status < 400) {
+        throw new SttError(`Transcrição: redirecionamento inesperado (HTTP ${res.status}).`, "settings", false);
       }
       const e = explainHttp(provider, res.status, res.body);
       throw new SttError(`Transcrição: ${e.message}`, e.fix, e.retryable);
@@ -264,43 +311,62 @@ export function createStt(options: SttOptions): Stt {
       return working;
     },
     async transcribe(pcm: Int16Array): Promise<string> {
+      const voiced = isClearlyVoiced(pcm);
       const wav = wavBytes(normalizePcm(pcm), 16000);
       const started = Date.now();
       const deadline = performance.now() + AUTO_DEADLINE_MS;
+      const localOnly =
+        Boolean((config as AppConfig & { localOnly?: boolean }).localOnly) ||
+        config.provider === "ollama" ||
+        config.stt === "local";
       /** A blip on the network must not cost the user a repeated command. */
-      const again = async (engine: SttEngine, error: unknown): Promise<string> => {
+      const again = async (engine: SttEngine, error: unknown, useDeadline = true): Promise<string> => {
         if (!(error instanceof SttError) || !error.retryable || Date.now() - started > 5000) throw error;
-        await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(0, deadline - performance.now()))));
-        const remaining = deadline - performance.now();
-        if (remaining <= 100) throw error;
-        return run(engine, wav, Math.max(1, Math.floor(Math.min(timeoutFor(wav), remaining))), deadline);
+        const waitMs = useDeadline ? Math.min(250, Math.max(0, deadline - performance.now())) : 250;
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        if (useDeadline) {
+          const remaining = deadline - performance.now();
+          if (remaining <= 100) throw error;
+          return run(engine, wav, Math.max(1, Math.floor(Math.min(timeoutFor(wav), remaining))), deadline);
+        }
+        return run(engine, wav);
       };
+      if (localOnly) {
+        const text = await run("local", wav).catch((error: unknown) => again("local", error, false));
+        working = "local";
+        return cleanTranscript(text, { voiced });
+      }
       if (config.stt !== "auto") {
         const chosen = config.stt;
-        const text = await run(chosen, wav).catch((error: unknown) => again(chosen, error));
+        const text = await run(chosen, wav).catch((error: unknown) => again(chosen, error, false));
         working = config.stt;
-        return cleanTranscript(text);
+        return cleanTranscript(text, { voiced });
       }
       // The engine that worked goes first. If it has a hiccup the others with a key take this one.
       const oauthOpenAi = options.provider === "openai" && config.openaiAuth === "chatgpt";
       const order = working && !oauthOpenAi ? [working, ...autoOrder().filter((e) => e !== working)] : autoOrder();
-      let firstReal: SttError | null = null;
+      let firstReal: { engine: SttEngine; error: SttError } | null = null;
       for (const engine of order) {
         const remaining = deadline - performance.now();
         if (remaining <= 100) break;
         try {
           const text = await run(engine, wav, Math.max(1, Math.floor(Math.min(timeoutFor(wav), remaining))), deadline);
           // A refused key stays refused: remember the one that works. A hiccup does not change the order.
-          if (!firstReal?.retryable) working = engine;
-          return cleanTranscript(text);
+          if (!firstReal?.error.retryable) working = engine;
+          return cleanTranscript(text, { voiced });
         } catch (error) {
           const e = error instanceof SttError ? error : new SttError(errorText(error), "retry", true);
           const noKey = /falta a chave de api/i.test(e.message);
           if (noKey || engine === "local") unavailable.add(engine);
-          else firstReal ??= e;
+          else firstReal ??= { engine, error: e };
         }
       }
-      if (firstReal && order[0] && deadline - performance.now() > 100) return cleanTranscript(await again(order[0], firstReal));
+      if (firstReal) {
+        if (firstReal.error.retryable && deadline - performance.now() > 100) {
+          return cleanTranscript(await again(firstReal.engine, firstReal.error), { voiced });
+        }
+        throw firstReal.error;
+      }
       unavailable.clear();
       throw new SttError(
         `Para falar com este modelo falta um serviço de transcrição. Em Configurações, cole uma chave da Groq (grátis), da OpenAI ou do Gemini, ou ligue um Whisper local em ${config.sttEndpoint}. Digitar funciona sem isso.`,

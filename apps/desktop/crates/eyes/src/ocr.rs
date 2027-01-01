@@ -1,6 +1,6 @@
 //! Windows.Media.Ocr on a native-resolution crop of the desktop. Pixels never leave memory.
 
-use std::cell::OnceCell;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -12,12 +12,13 @@ use crate::capture::{resize_bgra, with_grab};
 use crate::{Elem, Rect, Source};
 
 thread_local! {
-    static ENGINE: OnceCell<Option<OcrEngine>> = const { OnceCell::new() };
+    static ENGINE: RefCell<Option<Option<OcrEngine>>> = const { RefCell::new(None) };
 }
 
 fn engine() -> Option<OcrEngine> {
     ENGINE.with(|cell| {
-        cell.get_or_init(|| {
+        let mut slot = cell.borrow_mut();
+        slot.get_or_insert_with(|| {
             OcrEngine::TryCreateFromUserProfileLanguages().ok().or_else(|| {
                 let languages = OcrEngine::AvailableRecognizerLanguages().ok()?;
                 (0..languages.Size().ok()?)
@@ -29,13 +30,39 @@ fn engine() -> Option<OcrEngine> {
     })
 }
 
+pub(crate) fn clear_thread() {
+    ENGINE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
 /// Recognises the text inside `rect` (physical pixels). `zoom` > 1 upscales first, for tiny text.
 /// Returns one element per line, with its words, mapped back to physical pixels.
 pub(crate) fn recognize(rect: Rect, zoom: f32, deadline: Instant, cancel: &AtomicBool) -> Vec<Elem> {
-    run(rect, zoom, deadline, cancel).unwrap_or_default()
+    recognize_with_pixels(rect, None, zoom, deadline, cancel)
 }
 
-fn run(rect: Rect, zoom: f32, deadline: Instant, cancel: &AtomicBool) -> Option<Vec<Elem>> {
+/// Same as `recognize`, optionally reusing pre-grabbed BGRA bytes matching `rect` to avoid a second screen grab.
+pub(crate) fn recognize_with_pixels(
+    rect: Rect,
+    pixels: Option<(&[u8], u32, u32)>,
+    zoom: f32,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Vec<Elem> {
+    run(rect, pixels, zoom, deadline, cancel).unwrap_or_default()
+}
+
+fn run(
+    rect: Rect,
+    pixels: Option<(&[u8], u32, u32)>,
+    zoom: f32,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Option<Vec<Elem>> {
+    if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let engine = engine()?;
     let limit = OcrEngine::MaxImageDimension().unwrap_or(10000).max(1000);
     let mut zoom = zoom.max(1.0);
@@ -47,15 +74,26 @@ fn run(rect: Rect, zoom: f32, deadline: Instant, cancel: &AtomicBool) -> Option<
         return None;
     }
     let writer = DataWriter::new().ok()?;
-    with_grab(rect, |px, pw, ph| {
+    let write_pixels = |px: &[u8], pw: u32, ph: u32| -> Option<()> {
         if zoom > 1.0 {
             let big = resize_bgra(px, pw, ph, w, h, true).ok()?;
             writer.WriteBytes(&big).ok()
         } else {
             writer.WriteBytes(px).ok()
         }
-    })
-    .ok()??;
+    };
+    if let Some((px, pw, ph)) = pixels {
+        let needed = (pw as usize).checked_mul(ph as usize)?.checked_mul(4)?;
+        if pw != rect.width || ph != rect.height || px.len() < needed {
+            return None;
+        }
+        write_pixels(&px[..needed], pw, ph)?;
+    } else {
+        if Instant::now() >= deadline || cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        with_grab(rect, write_pixels).ok()??;
+    }
     let buffer = writer.DetachBuffer().ok()?;
     let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
         &buffer,
@@ -107,12 +145,20 @@ fn run(rect: Rect, zoom: f32, deadline: Instant, cancel: &AtomicBool) -> Option<
             let name = group.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(" ");
             out.push(Elem {
                 name,
+                automation_id: String::new(),
                 role: "text",
                 rect,
                 source: Source::Ocr,
                 enabled: true,
+                offscreen: false,
                 editable: false,
                 password: false,
+                can_invoke: false,
+                can_toggle: false,
+                can_scroll: false,
+                can_value: false,
+                toggle_state: None,
+                scroll_v_percent: None,
                 value: None,
                 words: std::mem::take(group),
             });

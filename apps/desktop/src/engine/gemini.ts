@@ -12,7 +12,18 @@ const IDLE_MS = 2500;
 const KEEP_AUDIO_MS = 8000;
 
 type Json = Record<string, unknown>;
-const record = (value: unknown): Json => (value && typeof value === "object" ? (value as Json) : {});
+type EventsExt = BrainEvents & { reconnecting?: () => void; resumed?: () => void };
+type StepStatus = "requested" | "verified" | "failed" | "cancelled";
+interface HistoryStep {
+  label: string;
+  status: StepStatus;
+}
+const record = (value: unknown): Json =>
+  value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Json) : {};
+const strictArgs = (value: unknown): Json | null => {
+  if (value === undefined) return {};
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Json) : null;
+};
 const list = (value: unknown): Json[] => (Array.isArray(value) ? value.map(record) : []);
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
@@ -71,6 +82,7 @@ export function geminiFailure(detail: string, status?: number | null): Parameter
 
 export function createGeminiBrain(options: BrainOptions): Brain {
   const { events, net } = options;
+  const eventsExt = events as EventsExt;
   const base = (options.endpoint || "https://generativelanguage.googleapis.com").replace(/^http/, "ws").replace(/\/+$/, "");
   const url = `${base}${PATH}?key={{key:gemini}}`;
 
@@ -79,6 +91,7 @@ export function createGeminiBrain(options: BrainOptions): Brain {
   let closed = false;
   let handle: string | null = null;
   let reconnects = 0;
+  let reconnecting = false;
   let generation = 0;
   let lastFrame: string | null = null;
   let userText = "";
@@ -103,8 +116,8 @@ export function createGeminiBrain(options: BrainOptions): Brain {
   let idleTimer: ReturnType<typeof setInterval> | null = null;
   /** Told to a session that starts without the history of the previous one. */
   let recap = "";
-  const history: { user: string; did: string[]; said: string; sent: boolean }[] = [];
-  const calls = new Map<string, { step: string[]; at: number }>();
+  const history: { user: string; did: HistoryStep[]; said: string; sent: boolean }[] = [];
+  const calls = new Map<string, HistoryStep>();
   const gate = new VoiceGate();
   /** Sound the server has not reacted to yet; a new connection gets it again. */
   let unheard: Int16Array[] = [];
@@ -127,7 +140,14 @@ export function createGeminiBrain(options: BrainOptions): Brain {
 
   const remember = (user: string, sent = true) => {
     history.push({ user, did: [], said: "", sent });
-    if (history.length > 8) history.shift();
+    if (history.length > 8) {
+      const removed = history.shift();
+      if (removed) {
+        for (const [id, step] of calls) {
+          if (removed.did.includes(step)) calls.delete(id);
+        }
+      }
+    }
   };
 
   const sendPcm = (pcm: Int16Array) =>
@@ -157,8 +177,10 @@ export function createGeminiBrain(options: BrainOptions): Brain {
 
   function onServer(message: Json) {
     if ("setupComplete" in message) {
+      const wasReconnecting = reconnecting;
       ready = true;
       begun = true;
+      reconnecting = false;
       lastEvent = Date.now();
       if (lastFrame) push({ realtimeInput: { video: { data: lastFrame, mimeType: "image/jpeg" } } });
       const hadQueued = history.some((entry) => !entry.sent);
@@ -168,6 +190,7 @@ export function createGeminiBrain(options: BrainOptions): Brain {
       for (const pcm of unheard) sendPcm(pcm);
       idleTimer ??= setInterval(whenIdle, 500);
       events.ready();
+      if (wasReconnecting) eventsExt.resumed?.();
     }
 
     const update = record(message.sessionResumptionUpdate);
@@ -233,17 +256,45 @@ export function createGeminiBrain(options: BrainOptions): Brain {
       rounds += 1;
       unheard = [];
       lastEvent = Date.now();
-      const asked = list(record(message.toolCall).functionCalls).map((call, index) => ({
-        id: text(call.id) || `call-${Date.now()}-${index}`,
-        name: text(call.name),
-        args: record(call.args),
-      }));
+      const rawCalls = list(record(message.toolCall).functionCalls);
+      const asked: { id: string; name: string; args: Json }[] = [];
+      const rejected: { id: string; name: string }[] = [];
+      for (let index = 0; index < rawCalls.length; index += 1) {
+        const call = rawCalls[index]!;
+        const id = text(call.id) || `call-${Date.now()}-${index}`;
+        const fnName = text(call.name);
+        const args = strictArgs(call.args);
+        if (!fnName || args === null) {
+          rejected.push({ id, name: fnName });
+          continue;
+        }
+        asked.push({ id, name: fnName, args });
+      }
+      if (rejected.length) {
+        push({
+          toolResponse: {
+            functionResponses: rejected.map(({ id, name: fnName }) => ({
+              id,
+              name: fnName,
+              response: {
+                ok: false,
+                reason_code: "malformed_arguments",
+                detail: "Malformed tool call arguments: expected a valid JSON object.",
+              },
+            })),
+          },
+        });
+      }
       for (const call of asked) {
         open.add(call.id);
         const entry = history.at(-1);
         if (!entry) continue;
-        entry.did.push(`${call.name} ${JSON.stringify(call.args).slice(0, 90)}`);
-        calls.set(call.id, { step: entry.did, at: entry.did.length - 1 });
+        const step: HistoryStep = {
+          label: `${call.name} ${JSON.stringify(call.args).slice(0, 90)}`,
+          status: "requested",
+        };
+        entry.did.push(step);
+        calls.set(call.id, step);
       }
       if (asked.length) events.toolCalls(asked);
     }
@@ -267,11 +318,16 @@ export function createGeminiBrain(options: BrainOptions): Brain {
   /** What a session without history has to know. */
   function recall(): string {
     const lines = history.filter((entry) => entry.sent).slice(-6).map(({ user, did, said }) => {
-      const steps = did.slice(-6).join("; ");
-      return `- User: "${user.slice(0, 200)}"${steps ? `. You did: ${steps}` : ""}${said ? `. You said: "${said.slice(0, 160)}"` : ""}`;
+      const recent = did.slice(-6);
+      const verified = recent.filter((step) => step.status === "verified").map((step) => step.label).join("; ");
+      const unverified = recent
+        .filter((step) => step.status !== "verified")
+        .map((step) => `${step.label} (${step.status === "requested" ? "interrupted/unverified" : step.status})`)
+        .join("; ");
+      return `- User: "${user.slice(0, 200)}"${verified ? `. Verified actions: ${verified}` : ""}${unverified ? `. Not verified/incomplete: ${unverified}` : ""}${said ? `. You said: "${said.slice(0, 160)}"` : ""}`;
     });
     if (!lines.length) return "";
-    return `# Earlier in this conversation\nAll of this is over. Do not repeat it; use it only to understand words like "again", "the other one" or "that".\n${lines.join("\n")}`;
+    return `# Earlier in this conversation\nOnly verified actions completed; never assume interrupted, cancelled, or failed actions happened. Use this only to understand words like "again", "the other one" or "that".\n${lines.join("\n")}`;
   }
 
   /** Nobody is talking and nothing runs: the moment to swap a heavy session for a light one. */
@@ -301,7 +357,12 @@ export function createGeminiBrain(options: BrainOptions): Brain {
   function cancelled(value: Json) {
     const ids = Array.isArray(value.ids) ? value.ids.map(String) : [];
     if (!ids.length) return;
-    for (const id of ids) open.delete(id);
+    for (const id of ids) {
+      open.delete(id);
+      const step = calls.get(id);
+      if (step && step.status === "requested") step.status = "cancelled";
+      calls.delete(id);
+    }
     events.toolCancelled(ids);
   }
 
@@ -319,22 +380,39 @@ export function createGeminiBrain(options: BrainOptions): Brain {
           .reduce((sum, item) => sum + count(item.tokenCount), 0);
       const audioIn = by(meta.promptTokensDetails, "AUDIO");
       const imageIn = by(meta.promptTokensDetails, "IMAGE") + by(meta.promptTokensDetails, "VIDEO");
+      const textIn = Math.max(0, inputTokens - audioIn - imageIn);
       const audioOut = by(meta.responseTokensDetails, "AUDIO");
-      const input = (audio: number, image: number, all: number) =>
-        audio * (price.audioIn ?? price.textIn ?? 0) +
-        image * (price.imageIn ?? price.textIn ?? 0) +
-        Math.max(0, all - audio - image) * (price.textIn ?? 0);
-      // Models with a cache price take 95% off every kind of token they already had.
-      const cached = price.cachedIn
-        ? input(
-            by(meta.cacheTokensDetails, "AUDIO"),
-            by(meta.cacheTokensDetails, "IMAGE") + by(meta.cacheTokensDetails, "VIDEO"),
-            count(meta.cachedContentTokenCount),
-          )
-        : 0;
+      let inputCost =
+        audioIn * (price.audioIn ?? price.textIn ?? 0) +
+        imageIn * (price.imageIn ?? price.textIn ?? 0) +
+        textIn * (price.textIn ?? 0);
+      if (price.cachedIn !== undefined) {
+        const cachedAudioRaw = by(meta.cacheTokensDetails, "AUDIO");
+        const cachedImageRaw = by(meta.cacheTokensDetails, "IMAGE") + by(meta.cacheTokensDetails, "VIDEO");
+        const cachedTotal = Math.max(count(meta.cachedContentTokenCount), cachedAudioRaw + cachedImageRaw);
+        let uncachedAudio = Math.max(0, audioIn - Math.min(audioIn, cachedAudioRaw));
+        let uncachedImage = Math.max(0, imageIn - Math.min(imageIn, cachedImageRaw));
+        const cachedTextRaw = Math.max(0, cachedTotal - Math.min(audioIn, cachedAudioRaw) - Math.min(imageIn, cachedImageRaw));
+        const cachedText = Math.min(textIn, cachedTextRaw);
+        const uncachedText = Math.max(0, textIn - cachedText);
+        let overflow = Math.max(0, cachedTextRaw - cachedText);
+        if (overflow > 0) {
+          const takeImage = Math.min(uncachedImage, overflow);
+          uncachedImage -= takeImage;
+          overflow -= takeImage;
+        }
+        if (overflow > 0) {
+          const takeAudio = Math.min(uncachedAudio, overflow);
+          uncachedAudio -= takeAudio;
+        }
+        inputCost =
+          uncachedAudio * (price.audioIn ?? price.textIn ?? 0) +
+          uncachedImage * (price.imageIn ?? price.textIn ?? 0) +
+          uncachedText * (price.textIn ?? 0) +
+          Math.min(inputTokens, cachedTotal) * price.cachedIn;
+      }
       usd =
-        (input(audioIn, imageIn, inputTokens) -
-          cached * 0.95 +
+        (inputCost +
           audioOut * (price.audioOut ?? price.textOut ?? 0) +
           Math.max(0, outputTokens - audioOut) * (price.textOut ?? 0)) /
         1e6;
@@ -392,20 +470,32 @@ export function createGeminiBrain(options: BrainOptions): Brain {
   function stop() {
     closed = true;
     ready = false;
+    reconnecting = false;
     generation += 1;
     if (idleTimer) clearInterval(idleTimer);
     idleTimer = null;
     unheard = [];
   }
 
-  function dropCalls() {
+  function clearPendingCalls(emitCancelled: boolean) {
+    for (const step of calls.values()) {
+      if (step.status === "requested") step.status = "cancelled";
+    }
+    calls.clear();
     if (!open.size) return;
-    events.toolCancelled([...open]);
+    const ids = [...open];
     open.clear();
+    if (emitCancelled) events.toolCancelled(ids);
   }
 
   function reconnect(reason: "planned_renewal" | "go_away" | "socket_closed" | "error") {
-    if (begun) options.onDisconnect?.(reason);
+    if (begun) {
+      options.onDisconnect?.(reason);
+      if ((reason === "socket_closed" || reason === "error") && !reconnecting) {
+        reconnecting = true;
+        eventsExt.reconnecting?.();
+      }
+    }
     // Discard unfinished user speech on reconnect so a partial "yes" never becomes a fabricated final transcript.
     userDone = true;
     userText = "";
@@ -414,8 +504,14 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     // A resumed handle already contains the in-flight request. Replaying it here would
     // make Gemini act twice; only hand it over when the old context was actually lost.
     if (busy && begun && task && task.sent && !handle) {
-      // The server forgets a turn that was cut: hand the request over.
-      const steps = task.did.length ? ` Steps already done: ${task.did.slice(-8).join("; ")}.` : "";
+      const recent = task.did.slice(-8);
+      const verified = recent.filter((step) => step.status === "verified").map((step) => step.label);
+      const unfinished = recent
+        .filter((step) => step.status !== "verified")
+        .map((step) => `${step.label} (${step.status === "requested" ? "interrupted/unverified" : step.status})`);
+      const steps =
+        (verified.length ? ` Verified steps already completed: ${verified.join("; ")}.` : "") +
+        (unfinished.length ? ` Unverified/failed/cancelled steps (do NOT assume done): ${unfinished.join("; ")}.` : "");
       outbox.unshift(
         JSON.stringify({
           realtimeInput: {
@@ -432,7 +528,7 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     ready = false;
     connectedAt = 0;
     leaving = false;
-    dropCalls();
+    clearPendingCalls(true);
     const previous = socket;
     socket = null;
     previous?.close();
@@ -498,8 +594,8 @@ export function createGeminiBrain(options: BrainOptions): Brain {
       if (!live.length) return;
       lastEvent = Date.now();
       for (const { id, output, image, name, fullFrame } of live) {
-        const call = calls.get(id);
-        if (call) call.step[call.at] += output.ok === false ? " (failed)" : " (ok)";
+        const step = calls.get(id);
+        if (step) step.status = output.ok === false ? "failed" : "verified";
         calls.delete(id);
         // A new connection must show the newest full screen, including full-screen SoM/look, but never zoomed crops.
         if (image && (name !== "look" || fullFrame)) lastFrame = image;
@@ -520,6 +616,7 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     },
     close() {
       stop();
+      clearPendingCalls(false);
       socket?.close();
       socket = null;
     },

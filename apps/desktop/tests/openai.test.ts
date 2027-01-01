@@ -112,11 +112,13 @@ test("tool call: output, new screen, then exactly one response.create, only afte
     type: "response.output_item.done",
     item: { type: "function_call", call_id: "c1", name: "click", arguments: '{"target":"Biblioteca"}' },
   });
-  assert.deepEqual(s.calls, [{ id: "c1", name: "click", args: { target: "Biblioteca" } }]);
-  // The hands can be faster than response.done.
-  s.brain.sendToolResults([{ id: "c1", name: "click", output: { ok: true }, image: "two" }]);
+  // P0-07: calls are buffered until response.done (status: "completed").
+  assert.deepEqual(s.calls, []);
   assert.equal(s.of("response.create").length, 0);
   s.done();
+  await tick();
+  assert.deepEqual(s.calls, [{ id: "c1", name: "click", args: { target: "Biblioteca" } }]);
+  s.brain.sendToolResults([{ id: "c1", name: "click", output: { ok: true }, image: "two" }]);
   await tick();
   assert.equal(s.of("response.create").length, 1);
   assert.deepEqual(s.errors, []);

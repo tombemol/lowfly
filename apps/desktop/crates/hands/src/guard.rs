@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -34,6 +34,13 @@ pub enum GuardEvent {
     Escape,
     /// Esc twice.
     Panic,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardHealth {
+    pub hooked: bool,
+    pub last_error: Option<String>,
 }
 
 const IDLE_AFTER: u64 = 900;
@@ -64,6 +71,12 @@ static EPOCH: AtomicU32 = AtomicU32::new(0);
 static LAST_ACTIVITY: AtomicU64 = AtomicU64::new(0);
 /// The app hotkey: modifier bits in the high half, virtual key in the low half. 0 is none.
 static HOTKEY: AtomicU32 = AtomicU32::new(0);
+/// Last hook/start error for fail-closed health reporting. Cleared on successful install/start.
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+/// Extra hotkeys synced atomically from hotkey manager to the hook thread without locking in `on_key`.
+static IGNORED_HOTKEYS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static HOTKEYS_ASKED: AtomicU64 = AtomicU64::new(0);
+static HOTKEYS_SYNCED: AtomicU64 = AtomicU64::new(0);
 
 const CTRL: u32 = 1;
 const ALT: u32 = 2;
@@ -90,8 +103,11 @@ struct Watch {
     travel_since: u64,
     esc_down: bool,
     last_esc: u64,
-    /// A hotkey is being pressed: keys do not count until this one goes up.
-    hotkey_down: Option<u32>,
+    /// A hotkey is being pressed: `(vk, had_modifiers)` so keys do not count until it goes up.
+    hotkey_down: Option<(u32, bool)>,
+    /// Hook-thread mirror of `IGNORED_HOTKEYS` so `on_key` never touches a mutex.
+    ignored_hotkeys: Vec<u32>,
+    ignored_version: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -131,7 +147,9 @@ impl Watch {
             return Verdict::Escape;
         }
         if !down {
-            if self.hotkey_down == Some(vk) {
+            if let Some((held_vk, _)) = self.hotkey_down
+                && held_vk == vk
+            {
                 self.hotkey_down = None;
             }
             return Verdict::Nothing;
@@ -140,11 +158,17 @@ impl Watch {
             return Verdict::Nothing;
         }
         let pressed = modifiers << 16 | vk;
-        if pressed == CTRL << 16 | u32::from(VK_SPACE.0) || (hotkey != 0 && pressed == hotkey) {
-            self.hotkey_down = Some(vk);
+        let is_default = pressed == CTRL << 16 | u32::from(VK_SPACE.0);
+        let is_primary = hotkey != 0 && pressed == hotkey;
+        let is_ignored = self.ignored_hotkeys.contains(&pressed);
+        if is_default || is_primary || is_ignored {
+            self.hotkey_down = Some((vk, modifiers != 0));
         }
         // Without its modifiers the hotkey was let go and we missed it.
-        if self.hotkey_down.is_some() && modifiers == 0 && hotkey >> 16 != 0 {
+        if let Some((_, had_mods)) = self.hotkey_down
+            && had_mods
+            && modifiers == 0
+        {
             self.hotkey_down = None;
         }
         if self.hotkey_down.is_some() { Verdict::Nothing } else { Verdict::Activity }
@@ -267,19 +291,49 @@ fn remove(hooks: [HHOOK; 2]) {
     }
 }
 
+fn set_last_error(error: Option<String>) {
+    *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = error;
+}
+
+/// Keeps the hook thread's lock-free mirror of ignored hotkeys in step with `IGNORED_HOTKEYS`.
+fn sync_hotkeys() {
+    let target = HOTKEYS_ASKED.load(SeqCst);
+    let need = WATCH.with(|watch| watch.try_borrow().ok().is_some_and(|w| w.0.ignored_version < target));
+    if !need {
+        return;
+    }
+    let (snapshot, applied) = {
+        let guard = IGNORED_HOTKEYS.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.clone(), HOTKEYS_ASKED.load(SeqCst))
+    };
+    WATCH.with(|watch| {
+        if let Ok(mut watch) = watch.try_borrow_mut() {
+            watch.0.ignored_hotkeys = snapshot;
+            watch.0.ignored_version = applied;
+        }
+    });
+    HOTKEYS_SYNCED.fetch_max(applied, SeqCst);
+}
+
 /// Forgets the last session and starts from what is true now: where the pointer is, whether Esc is held.
 fn fresh_watch() {
+    let (snapshot, version) = {
+        let guard = IGNORED_HOTKEYS.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.clone(), HOTKEYS_ASKED.load(SeqCst))
+    };
     WATCH.with(|watch| {
         let mut watch = watch.borrow_mut();
         let mut at = POINT::default();
         let last = unsafe { GetCursorPos(&mut at) }.is_ok().then_some((at.x, at.y));
         let esc_down = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0;
-        watch.0 = Watch { last, esc_down, ..Watch::default() };
+        watch.0 = Watch { last, esc_down, ignored_hotkeys: snapshot, ignored_version: version, ..Watch::default() };
     });
+    HOTKEYS_SYNCED.fetch_max(version, SeqCst);
 }
 
 /// Runs on the hook thread: installs when armed, removes when disarmed.
 fn sync_hooks(latch: &mut Latch<[HHOOK; 2]>, timer: &mut usize) {
+    sync_hotkeys();
     // Read before the flag: every call counted here has written its flag already.
     let asked = ASKED.load(SeqCst);
     let want = ARMED.load(SeqCst);
@@ -287,9 +341,17 @@ fn sync_hooks(latch: &mut Latch<[HHOOK; 2]>, timer: &mut usize) {
         want,
         || {
             fresh_watch();
-            let hooks = install().ok()?;
-            INSTALLS.fetch_add(1, SeqCst);
-            Some(hooks)
+            match install() {
+                Ok(hooks) => {
+                    set_last_error(None);
+                    INSTALLS.fetch_add(1, SeqCst);
+                    Some(hooks)
+                }
+                Err(error) => {
+                    set_last_error(Some(format!("hook_install_failed: {error}")));
+                    None
+                }
+            }
         },
         remove,
     );
@@ -323,10 +385,16 @@ fn hook_thread(sender: Sender<Signal>, ready: Sender<()>) {
                 WM_SYNC => sync_hooks(&mut latch, &mut timer),
                 WM_TIMER if ARMED.load(SeqCst) && latch.held.is_some() => {
                     // New hooks first, so no event is missed in between.
-                    if let Ok(fresh) = install()
-                        && let Some(old) = latch.held.replace(fresh)
-                    {
-                        remove(old);
+                    match install() {
+                        Ok(fresh) => {
+                            set_last_error(None);
+                            if let Some(old) = latch.held.replace(fresh) {
+                                remove(old);
+                            }
+                        }
+                        Err(error) => {
+                            set_last_error(Some(format!("hook_renew_failed: {error}")));
+                        }
                     }
                 }
                 WM_TIMER => sync_hooks(&mut latch, &mut timer),
@@ -404,6 +472,15 @@ pub fn start(on_event: impl Fn(GuardEvent) + Send + 'static) -> Result<()> {
         return Err(HandsError::Os("O guarda do mouse já está ligado.".into()));
     }
     let failed = |error: &dyn std::fmt::Display| {
+        let thread = HOOK_THREAD.load(SeqCst);
+        if thread != 0 {
+            let _ = unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            let end = Instant::now() + SYNC_WAIT;
+            while HOOK_THREAD.load(SeqCst) != 0 && Instant::now() < end {
+                std::thread::yield_now();
+            }
+        }
+        set_last_error(Some(format!("guard_start_failed: {error}")));
         STARTED.store(false, SeqCst);
         HandsError::os("Não consegui vigiar o mouse e o teclado. Reinicie o LowFly.", error)
     };
@@ -418,6 +495,9 @@ pub fn start(on_event: impl Fn(GuardEvent) + Send + 'static) -> Result<()> {
         .name("lowfly-guard-events".into())
         .spawn(move || dispatch(signals, on_event))
         .map_err(|e| failed(&e))?;
+    if !ARMED.load(SeqCst) {
+        set_last_error(None);
+    }
     Ok(())
 }
 
@@ -435,7 +515,8 @@ pub fn set_armed(on: bool) {
     if thread == 0 || thread == unsafe { GetCurrentThreadId() } {
         return;
     }
-    if unsafe { PostThreadMessageW(thread, WM_SYNC, WPARAM(0), LPARAM(0)) }.is_err() {
+    if let Err(error) = unsafe { PostThreadMessageW(thread, WM_SYNC, WPARAM(0), LPARAM(0)) } {
+        set_last_error(Some(format!("hook_sync_post_failed: {error}")));
         return;
     }
     let end = Instant::now() + SYNC_WAIT;
@@ -449,8 +530,15 @@ pub fn hooked() -> bool {
     HOOKED.load(SeqCst)
 }
 
-/// The app hotkey, e.g. "ctrl+space". Pressing it is not a takeover. Ctrl+Space is always exempt.
-pub fn set_hotkey(hotkey: &str) -> Result<()> {
+/// Fail-closed snapshot of hook installation status and the most recent guard error.
+pub fn health() -> GuardHealth {
+    GuardHealth {
+        hooked: hooked(),
+        last_error: LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+    }
+}
+
+fn encode_hotkey(hotkey: &str) -> Result<u32> {
     let parsed = chord::parse(hotkey)?;
     let mut bits = 0;
     for vk in parsed.modifiers {
@@ -470,8 +558,43 @@ pub fn set_hotkey(hotkey: &str) -> Result<()> {
         }
         None => 0,
     };
-    HOTKEY.store(if vk == 0 { 0 } else { bits << 16 | vk }, SeqCst);
+    Ok(if vk == 0 { 0 } else { bits << 16 | vk })
+}
+
+/// The app hotkey, e.g. "ctrl+space". Pressing it is not a takeover. Ctrl+Space is always exempt.
+pub fn set_hotkey(hotkey: &str) -> Result<()> {
+    HOTKEY.store(encode_hotkey(hotkey)?, SeqCst);
     Ok(())
+}
+
+/// Atomically replaces the list of extra hotkeys ignored by the takeover guard.
+/// Callable whenever hotkeys change; the hook thread swaps in a lock-free mirror.
+pub fn set_ignored_hotkeys(combos: Vec<String>) {
+    let mut encoded = Vec::with_capacity(combos.len());
+    for combo in combos {
+        if let Ok(code) = encode_hotkey(&combo)
+            && code != 0
+            && !encoded.contains(&code)
+        {
+            encoded.push(code);
+        }
+    }
+    let mine = {
+        let mut guard = IGNORED_HOTKEYS.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = encoded;
+        HOTKEYS_ASKED.fetch_add(1, SeqCst) + 1
+    };
+    let thread = HOOK_THREAD.load(SeqCst);
+    if thread == 0 || thread == unsafe { GetCurrentThreadId() } {
+        return;
+    }
+    if unsafe { PostThreadMessageW(thread, WM_SYNC, WPARAM(0), LPARAM(0)) }.is_err() {
+        return;
+    }
+    let end = Instant::now() + SYNC_WAIT;
+    while HOTKEYS_SYNCED.load(SeqCst) < mine && HOOK_THREAD.load(SeqCst) != 0 && Instant::now() < end {
+        std::thread::yield_now();
+    }
 }
 
 /// True from the first touch of the user until 900 ms after the last one.
@@ -548,6 +671,18 @@ mod tests {
         assert_eq!(watch.key(A, true, CTRL | ALT, custom, 2000), Verdict::Nothing);
         watch.key(A, false, 0, custom, 2100);
         assert_eq!(watch.key(A, true, CTRL, custom, 2200), Verdict::Activity);
+        // Ignored hotkeys mirror behaves identically without touching a lock in `on_key`.
+        let extra = (CTRL | SHIFT) << 16 | A;
+        watch.ignored_hotkeys = vec![extra];
+        assert_eq!(watch.key(A, true, CTRL | SHIFT, 0, 3000), Verdict::Nothing);
+        assert_eq!(watch.key(A, true, CTRL | SHIFT, 0, 3050), Verdict::Nothing);
+        assert_eq!(watch.key(A, true, 0, 0, 3100), Verdict::Activity);
+    }
+
+    #[test]
+    fn health_reports_snapshot() {
+        let snap = health();
+        assert_eq!(snap.hooked, hooked());
     }
 
     #[test]

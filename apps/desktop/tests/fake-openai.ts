@@ -404,6 +404,7 @@ export async function startFakeOpenAi(options: FakeOptions = {}): Promise<FakeOp
         if (n < chunks) {
           send(c, { type: "response.output_audio.delta", ...at, delta: Buffer.alloc(4800).toString("base64") });
           ms += 100;
+          item.audio_ms = ms;
         }
         await wait();
       }

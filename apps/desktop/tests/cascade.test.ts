@@ -510,7 +510,7 @@ test("stt auto: active provider first, then groq, openai, gemini, local; remembe
 
 test("stt auto: nothing available says exactly what to configure", async () => {
   const { net, requests } = fakeNet((req) => (req.url.includes("127.0.0.1") ? new Error("connection refused") : new Error("Falta a chave de API.")));
-  const stt = createStt({ net, config: { ...DEFAULT_CONFIG, provider: "ollama" }, provider: "ollama", language: "pt-BR" });
+  const stt = createStt({ net, config: { ...DEFAULT_CONFIG, provider: "openrouter" }, provider: "openrouter", language: "pt-BR" });
   await assert.rejects(stt.transcribe(tone(300, 5000)), (e: Error & { fix?: string }) => {
     assert.match(e.message, /Groq/);
     assert.match(e.message, /OpenAI/);
@@ -521,6 +521,22 @@ test("stt auto: nothing available says exactly what to configure", async () => {
   });
   assert.equal(requests.length, 4);
   assert.equal(requests[3]?.url, "http://127.0.0.1:8080/v1/audio/transcriptions");
+});
+
+test("stt local-only: provider ollama and localOnly=true never hit cloud STT endpoints", async () => {
+  for (const cfg of [
+    { ...DEFAULT_CONFIG, provider: "ollama" as const, stt: "auto" as const },
+    { ...DEFAULT_CONFIG, provider: "openai" as const, stt: "auto" as const, localOnly: true },
+  ]) {
+    const { net, requests } = fakeNet(() => new Error("connection refused"));
+    const stt = createStt({ net, config: cfg, provider: cfg.provider, language: "pt-BR" });
+    await assert.rejects(stt.transcribe(tone(300, 5000)), (e: Error & { fix?: string }) => {
+      assert.equal(e.fix, "settings");
+      return true;
+    });
+    assert.ok(requests.length >= 1);
+    assert.ok(requests.every((q) => q.url === "http://127.0.0.1:8080/v1/audio/transcriptions"));
+  }
 });
 
 test("stt: transcript cleaning and WAV header", () => {

@@ -1,6 +1,6 @@
 //! Installed apps: list, open (or focus when already open), and open links.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::channel;
@@ -19,12 +19,28 @@ use crate::com::{Com, take_pwstr};
 use crate::windows::{self as desktop, WindowInfo};
 use crate::{Cancel, HandsError, Result, text};
 
+pub const ERR_APP_NOT_FOUND: &str = "app_not_found";
+pub const ERR_CATALOGUE_UNAVAILABLE: &str = "catalogue_unavailable";
+pub const ERR_FOCUS_DENIED: &str = "focus_denied";
+pub const ERR_SHELL_REJECTED: &str = "shell_rejected";
+pub const ERR_LAUNCH_TIMEOUT: &str = "launch_timeout";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppEntry {
     pub name: String,
     /// App identity (AUMID) in shell:AppsFolder, or the full path of a shortcut.
     pub id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchState {
+    AlreadyFocused,
+    Dispatched,
+    WindowReady,
+    Focused,
+    Timeout,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -34,6 +50,7 @@ pub struct Opened {
     pub window: Option<WindowInfo>,
     /// `false` when the app was open already and only got the focus.
     pub launched: bool,
+    pub state: LaunchState,
 }
 
 #[derive(Debug, Clone)]
@@ -43,17 +60,44 @@ struct Entry {
     key: String,
     /// Normalised file stem of the program behind it, when Windows knows it.
     exe: Option<String>,
+    /// Alternate launch targets (e.g. Start Menu / Desktop shortcuts) sharing the same normalised name.
+    alternates: Vec<AppEntry>,
 }
 
 impl Entry {
     fn new(name: String, id: String, target: Option<&str>) -> Self {
         let exe = target.and_then(exe_stem).or_else(|| exe_stem(&id));
-        Self { key: text::norm(&name), exe, app: AppEntry { name, id } }
+        Self { key: text::norm(&name), exe, app: AppEntry { name, id }, alternates: Vec::new() }
     }
 
     fn is_shortcut(&self) -> bool {
         let id = self.app.id.to_ascii_lowercase();
         id.ends_with(".lnk") || id.ends_with(".url")
+    }
+
+    fn push_alternate(&mut self, alt: AppEntry, alt_exe: Option<String>) {
+        if self.exe.is_none() {
+            self.exe = alt_exe;
+        }
+        let exists = self.app.id.eq_ignore_ascii_case(&alt.id)
+            || self.alternates.iter().any(|existing| existing.id.eq_ignore_ascii_case(&alt.id));
+        if !exists {
+            self.alternates.push(alt);
+        }
+    }
+
+    fn candidates(&self) -> Vec<Entry> {
+        let mut out = Vec::with_capacity(1 + self.alternates.len());
+        out.push(self.clone());
+        for alt in &self.alternates {
+            out.push(Entry {
+                app: alt.clone(),
+                key: self.key.clone(),
+                exe: self.exe.clone().or_else(|| exe_stem(&alt.id)),
+                alternates: Vec::new(),
+            });
+        }
+        out
     }
 }
 
@@ -77,51 +121,110 @@ struct Cache {
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+/// Serializes scans without ever holding `CACHE`, so readers never block on shell enumeration.
+static SCAN_LOCK: Mutex<()> = Mutex::new(());
 static REFRESHING: AtomicBool = AtomicBool::new(false);
+static LAST_CATALOGUE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 const FRESH: Duration = Duration::from_secs(300);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Reads the catalogue again on an STA thread, the apartment the shell expects.
-fn scan() -> Arc<Vec<Entry>> {
-    let entries = std::thread::spawn(|| {
-        let _com = Com::sta();
-        read_catalogue()
-    })
-    .join()
-    .unwrap_or_default();
-    Arc::new(entries)
+struct RefreshGuard;
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        REFRESHING.store(false, SeqCst);
+    }
 }
 
-fn catalogue(max_age: Duration) -> Arc<Vec<Entry>> {
-    // Holding the lock while scanning lets a caller that arrives during `warm` wait for that scan.
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    match &*cache {
-        Some(cached) if cached.at.elapsed() <= max_age => cached.entries.clone(),
-        _ => {
-            let entries = scan();
-            *cache = Some(Cache { entries: entries.clone(), at: Instant::now() });
-            entries
+fn cached_snapshot() -> Option<(Arc<Vec<Entry>>, Duration)> {
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|cached| (cached.entries.clone(), cached.at.elapsed()))
+}
+
+fn set_catalogue_error(error: Option<String>) {
+    *LAST_CATALOGUE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = error;
+}
+
+/// Last error from scanning the Windows app catalogue, if any.
+pub fn catalogue_error() -> Option<String> {
+    LAST_CATALOGUE_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Reads the catalogue again on an STA thread with a timeout, outside any cache lock.
+fn scan() -> std::result::Result<Arc<Vec<Entry>>, String> {
+    let (sender, receiver) = channel();
+    std::thread::Builder::new()
+        .name("lowfly-catalogue-scan".into())
+        .spawn(move || {
+            let _com = Com::sta();
+            let _ = sender.send(read_catalogue());
+        })
+        .map_err(|e| format!("falha ao iniciar leitura do catálogo ({e})"))?;
+    match receiver.recv_timeout(SCAN_TIMEOUT) {
+        Ok(Ok(entries)) => Ok(Arc::new(entries)),
+        Ok(Err(reason)) => Err(reason),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("tempo esgotado ao ler o catálogo de aplicativos (10s)".into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("a leitura do catálogo foi interrompida".into()),
+    }
+}
+
+/// Refreshes outside `CACHE`, publishes complete snapshots atomically, and retains the last good snapshot on failure.
+fn refresh_catalogue(max_age: Duration) -> Result<Arc<Vec<Entry>>> {
+    if let Some((entries, age)) = cached_snapshot()
+        && age <= max_age
+    {
+        return Ok(entries);
+    }
+    let _scan_guard = SCAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((entries, age)) = cached_snapshot()
+        && age <= max_age
+    {
+        return Ok(entries);
+    }
+    match scan() {
+        Ok(fresh) => {
+            *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Cache { entries: fresh.clone(), at: Instant::now() });
+            set_catalogue_error(None);
+            Ok(fresh)
+        }
+        Err(reason) => {
+            set_catalogue_error(Some(reason.clone()));
+            if let Some((last_good, _)) = cached_snapshot() {
+                Ok(last_good)
+            } else {
+                Err(HandsError::Os(format!(
+                    "{ERR_CATALOGUE_UNAVAILABLE}: Não consegui ler os aplicativos instalados. ({reason})"
+                )))
+            }
         }
     }
 }
 
-/// The catalogue without waiting when there is any. An old one is renewed in the background.
-fn entries() -> Arc<Vec<Entry>> {
-    let entries = catalogue(Duration::MAX);
-    let stale = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|c| c.at.elapsed() > FRESH);
-    if stale && !REFRESHING.swap(true, SeqCst) {
-        std::thread::spawn(|| {
-            let entries = scan();
-            *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Cache { entries, at: Instant::now() });
-            REFRESHING.store(false, SeqCst);
-        });
+/// The catalogue without waiting when there is any snapshot. Stale ones refresh in the background.
+fn entries_checked() -> Result<Arc<Vec<Entry>>> {
+    if let Some((entries, age)) = cached_snapshot() {
+        if age > FRESH && !REFRESHING.swap(true, SeqCst) {
+            std::thread::spawn(|| {
+                let _guard = RefreshGuard;
+                let _ = refresh_catalogue(FRESH);
+            });
+        }
+        return Ok(entries);
     }
-    entries
+    refresh_catalogue(Duration::MAX)
+}
+
+fn entries() -> Arc<Vec<Entry>> {
+    entries_checked().unwrap_or_else(|_| Arc::new(Vec::new()))
 }
 
 /// Fills the cache in the background, so the first "open" is fast.
 pub fn warm() {
     std::thread::spawn(|| {
-        entries();
+        let _ = entries_checked();
     });
 }
 
@@ -130,9 +233,32 @@ pub fn list() -> Vec<AppEntry> {
     entries().iter().map(|entry| entry.app.clone()).collect()
 }
 
-fn read_catalogue() -> Vec<Entry> {
-    let mut all = apps_folder();
-    let mut names: HashSet<String> = all.iter().map(|entry| entry.key.clone()).collect();
+fn push_grouped_entry(all: &mut Vec<Entry>, by_key: &mut HashMap<String, usize>, candidate: Entry) {
+    if candidate.key.is_empty() {
+        return;
+    }
+    if let Some(&idx) = by_key.get(&candidate.key) {
+        all[idx].push_alternate(candidate.app, candidate.exe);
+    } else {
+        let idx = all.len();
+        by_key.insert(candidate.key.clone(), idx);
+        all.push(candidate);
+    }
+}
+
+fn read_catalogue() -> std::result::Result<Vec<Entry>, String> {
+    let mut all = Vec::new();
+    let mut by_key = HashMap::new();
+    let apps_result = apps_folder();
+    let apps_err = match apps_result {
+        Ok(apps) => {
+            for entry in apps {
+                push_grouped_entry(&mut all, &mut by_key, entry);
+            }
+            None
+        }
+        Err(reason) => Some(reason),
+    };
     for folder in [FOLDERID_Desktop, FOLDERID_PublicDesktop, FOLDERID_StartMenu, FOLDERID_CommonStartMenu] {
         let Some(root) = known_folder(&folder) else { continue };
         let depth = if folder == FOLDERID_Desktop || folder == FOLDERID_PublicDesktop { 0 } else { 4 };
@@ -140,23 +266,29 @@ fn read_catalogue() -> Vec<Entry> {
         shortcuts(&root, depth, &mut files);
         for file in files {
             let Some(name) = file.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
-            // The same app is usually in AppsFolder as well, with a better identity.
-            if names.insert(text::norm(&name)) {
-                let id = file.to_string_lossy().into_owned();
-                let target = shell_item(&id).and_then(|item| link_target(&item));
-                all.push(Entry::new(name, id, target.as_deref()));
-            }
+            let id = file.to_string_lossy().into_owned();
+            let target = shell_item(&id).and_then(|item| link_target(&item));
+            // Keep Start Menu / Desktop shortcuts as alternates instead of discarding them when AppsFolder shares the name.
+            push_grouped_entry(&mut all, &mut by_key, Entry::new(name, id, target.as_deref()));
         }
     }
-    all.retain(|entry| !entry.key.is_empty());
-    all
+    if all.is_empty() {
+        if let Some(reason) = apps_err {
+            return Err(reason);
+        }
+        return Err("nenhum aplicativo encontrado no catálogo".into());
+    }
+    Ok(all)
 }
 
-fn apps_folder() -> Vec<Entry> {
+fn apps_folder() -> std::result::Result<Vec<Entry>, String> {
     let mut out = Vec::new();
     unsafe {
-        let Ok(folder) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) else { return out };
-        let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(None::<&IBindCtx>, &BHID_EnumItems) else { return out };
+        let folder = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)
+            .map_err(|e| format!("AppsFolder indisponível ({e})"))?;
+        let items = folder
+            .BindToHandler::<_, IEnumShellItems>(None::<&IBindCtx>, &BHID_EnumItems)
+            .map_err(|e| format!("AppsFolder não pôde ser enumerado ({e})"))?;
         loop {
             let mut batch = [None];
             if items.Next(&mut batch, None).is_err() {
@@ -173,7 +305,7 @@ fn apps_folder() -> Vec<Entry> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn shell_item(path: &str) -> Option<IShellItem> {
@@ -273,16 +405,14 @@ fn best<'a>(query: &str, entries: &'a [Entry]) -> Option<&'a Entry> {
         .map(|(_, entry)| entry)
 }
 
-fn best_browser(entries: &[Entry]) -> Option<&Entry> {
-    let name = default_browser().map(|name| text::norm(&name));
-    let process = browser_process();
+fn best_browser<'a>(entries: &'a [Entry], browser_name: Option<&str>, browser_proc: Option<&str>) -> Option<&'a Entry> {
     entries
         .iter()
-        .find(|entry| Some(&entry.key) == name.as_ref())
-        .or_else(|| entries.iter().find(|entry| entry.exe.is_some() && entry.exe == process))
+        .find(|entry| browser_name.is_some_and(|name| entry.key == name))
+        .or_else(|| entries.iter().find(|entry| browser_proc.is_some_and(|proc_name| entry.exe.as_deref() == Some(proc_name))))
         // "Navegador Opera GX" starts through launcher.exe, but its windows belong to "opera".
         .or_else(|| {
-            let process = process.as_deref()?;
+            let process = browser_proc?;
             entries.iter().filter(|entry| names_process(entry, process)).min_by_key(|entry| entry.key.len())
         })
 }
@@ -297,21 +427,50 @@ fn names_process(entry: &Entry, process: &str) -> bool {
 
 /// The app that `open` would pick for this name, without opening anything.
 pub fn resolve(name: &str) -> Option<AppEntry> {
-    lookup(&text::query(name), &entries()).map(|entry| entry.app)
+    let query = text::query(name);
+    let (browser_name, browser_proc) = if text::is_browser(&query) {
+        (default_browser().map(|n| text::norm(&n)), browser_process())
+    } else {
+        (None, None)
+    };
+    lookup_with_browser(&query, &entries(), browser_name.as_deref(), browser_proc.as_deref()).map(|entry| entry.app)
 }
 
 /// Like `resolve`, but with the error `open` would give: it lists the closest names. Opens nothing.
 pub fn find(name: &str) -> Result<AppEntry> {
     let query = text::query(name);
     if query.is_empty() {
-        return Err(HandsError::NotFound("Faltou dizer o nome do aplicativo.".into()));
+        return Err(HandsError::NotFound(format!("{ERR_APP_NOT_FOUND}: Faltou dizer o nome do aplicativo.")));
     }
-    let known = entries();
-    lookup(&query, &known).map(|entry| entry.app).ok_or_else(|| not_found(name, &query, &known))
+    let known = entries_checked()?;
+    let (browser_name, browser_proc) = if text::is_browser(&query) {
+        (default_browser().map(|n| text::norm(&n)), browser_process())
+    } else {
+        (None, None)
+    };
+    lookup_with_browser(&query, &known, browser_name.as_deref(), browser_proc.as_deref())
+        .map(|entry| entry.app)
+        .ok_or_else(|| not_found(name, &query, &known))
 }
 
+#[cfg(test)]
 fn lookup(query: &str, entries: &[Entry]) -> Option<Entry> {
-    let exact = |query: &str| if text::is_browser(query) { best_browser(entries) } else { best(query, entries) };
+    lookup_with_browser(query, entries, None, None)
+}
+
+fn lookup_with_browser(
+    query: &str,
+    entries: &[Entry],
+    browser_name: Option<&str>,
+    browser_proc: Option<&str>,
+) -> Option<Entry> {
+    let exact = |query: &str| {
+        if text::is_browser(query) {
+            best_browser(entries, browser_name, browser_proc)
+        } else {
+            best(query, entries)
+        }
+    };
     exact(query)
         // Speech recognition slips: "whats up", "calculadoura".
         .or_else(|| text::heard(query).and_then(exact))
@@ -354,9 +513,16 @@ fn not_found(asked: &str, query: &str, entries: &[Entry]) -> HandsError {
     close.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.key.len().cmp(&b.1.key.len())));
     let names: Vec<&str> = close.iter().take(5).map(|(_, entry)| entry.app.name.as_str()).collect();
     if names.is_empty() {
-        return HandsError::NotFound(format!("Não achei “{}” neste computador. Pode não estar instalado.", asked.trim()));
+        return HandsError::NotFound(format!(
+            "{ERR_APP_NOT_FOUND}: Não achei “{}” neste computador. Pode não estar instalado.",
+            asked.trim()
+        ));
     }
-    HandsError::NotFound(format!("Não achei “{}”. Os nomes mais parecidos: {}.", asked.trim(), names.join(", ")))
+    HandsError::NotFound(format!(
+        "{ERR_APP_NOT_FOUND}: Não achei “{}”. Os nomes mais parecidos: {}.",
+        asked.trim(),
+        names.join(", ")
+    ))
 }
 
 /// Does this window belong to that app?
@@ -381,7 +547,8 @@ fn owns(entry: &Entry, window: &WindowInfo) -> bool {
     last || same_words || desktop::app_id(window).is_some_and(|id| id.eq_ignore_ascii_case(&entry.app.id))
 }
 
-/// Shares a long word with the name. Good enough for a window that was not there before the launch.
+/// Shares a long word with the name. Kept for reference; launch matching uses strict PID/exe/owns checks.
+#[allow(dead_code)]
 fn resembles(entry: &Entry, window: &WindowInfo) -> bool {
     let text = text::norm(&format!("{} {}", window.title, window.process));
     entry.key.split(' ').filter(|word| word.len() >= 4 && !matches!(*word, "microsoft" | "windows")).any(|word| text.split(' ').any(|t| t == word))
@@ -389,9 +556,54 @@ fn resembles(entry: &Entry, window: &WindowInfo) -> bool {
 
 // ---------------------------------------------------------------------------------------------- launching
 
+/// Structured error returned by `ShellExecuteExW`.
+#[derive(Debug, Clone)]
+struct ShellError {
+    code: u32,
+    win32: Option<u32>,
+    message: String,
+    pre_launch_rejection: bool,
+}
+
+impl ShellError {
+    fn from_win(error: windows::core::Error) -> Self {
+        let code = error.code().0 as u32;
+        let win32 = ((code & 0xFFFF_0000) == 0x8007_0000).then_some(code & 0xFFFF);
+        let pre_launch_rejection = is_pre_launch_rejection(code, win32);
+        Self { code, win32, message: error.message(), pre_launch_rejection }
+    }
+
+    fn label(&self) -> String {
+        match self.win32 {
+            Some(win32) => format!("win32={win32}, hr={:#010x}", self.code),
+            None => format!("hr={:#010x}", self.code),
+        }
+    }
+}
+
+/// Only retry an alternate shortcut when the shell definitively rejected the entry before launching a process.
+fn is_pre_launch_rejection(hr: u32, win32: Option<u32>) -> bool {
+    matches!(win32, Some(2 | 3 | 11 | 123 | 193 | 1155 | 1157)) || matches!(hr, 0x8004_01F5 | 0x8004_0154)
+}
+
+fn format_shell_error(app_name: &str, err: &ShellError) -> HandsError {
+    HandsError::Os(format!(
+        "{ERR_SHELL_REJECTED} ({}): Não consegui abrir {app_name}. Tente pelo menu Iniciar. ({})",
+        err.label(),
+        err.message
+    ))
+}
+
+fn focus_error(err: HandsError, context: &str) -> HandsError {
+    match err {
+        HandsError::Os(msg) => HandsError::Os(format!("{ERR_FOCUS_DENIED}: {context} ({msg})")),
+        other => other,
+    }
+}
+
 /// Opens a file, app or link with the shell on its own STA thread. Returns the process id, 0 when unknown.
 /// Dropping the receiver is fine: the launch goes on by itself.
-fn shell_open(target: String) -> std::sync::mpsc::Receiver<std::result::Result<u32, String>> {
+fn shell_open(target: String) -> std::sync::mpsc::Receiver<std::result::Result<u32, ShellError>> {
     let (sender, receiver) = channel();
     std::thread::spawn(move || {
         let _com = Com::sta();
@@ -405,7 +617,7 @@ fn shell_open(target: String) -> std::sync::mpsc::Receiver<std::result::Result<u
         };
         let result = unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
-            ShellExecuteExW(&mut info).map_err(|e| e.message()).map(|()| {
+            ShellExecuteExW(&mut info).map_err(ShellError::from_win).map(|()| {
                 if info.hProcess == HANDLE::default() {
                     return 0;
                 }
@@ -439,8 +651,15 @@ fn main_window(entry: &Entry, open: Vec<WindowInfo>) -> Option<WindowInfo> {
 
 fn focus_open(entry: &Entry) -> Result<Option<WindowInfo>> {
     let Some(window) = main_window(entry, desktop::list()) else { return Ok(None) };
-    desktop::focus(window.hwnd)?;
-    Ok(Some(refreshed(window)))
+    desktop::focus(window.hwnd).map_err(|e| focus_error(e, &format!("{} já está aberto, mas o foco foi recusado", entry.app.name)))?;
+    let ready = refreshed(window);
+    if !ready.foreground {
+        return Err(HandsError::Os(format!(
+            "{ERR_FOCUS_DENIED}: {} já está aberto, mas não confirmou o foco.",
+            entry.app.name
+        )));
+    }
+    Ok(Some(ready))
 }
 
 /// State after focusing: position, minimised and foreground may have changed.
@@ -453,63 +672,141 @@ pub fn open(name: &str, cancel: &Cancel) -> Result<Opened> {
     cancel.check()?;
     let query = text::query(name);
     if query.is_empty() {
-        return Err(HandsError::NotFound("Faltou dizer o nome do aplicativo.".into()));
+        return Err(HandsError::NotFound(format!("{ERR_APP_NOT_FOUND}: Faltou dizer o nome do aplicativo.")));
     }
-    let mut known = entries();
-    let mut found = lookup(&query, &known);
+    // Resolve default browser once and pass it consistently through both catalogue and open-window lookup stages.
+    let (browser_name, browser_proc) = if text::is_browser(&query) {
+        (default_browser().map(|n| text::norm(&n)), browser_process())
+    } else {
+        (None, None)
+    };
+    let mut known = entries_checked()?;
+    let mut found = lookup_with_browser(&query, &known, browser_name.as_deref(), browser_proc.as_deref());
     if found.is_none() {
         // Perhaps it was installed a moment ago.
-        known = catalogue(Duration::from_secs(15));
-        found = lookup(&query, &known);
+        known = refresh_catalogue(Duration::from_secs(15))?;
+        found = lookup_with_browser(&query, &known, browser_name.as_deref(), browser_proc.as_deref());
     }
     let Some(entry) = found else {
         // Portable programs are in no menu, but may be open.
-        let open = desktop::find(&query).into_iter().find(|w| desktop::score(&query, w, None) >= 90);
+        let open = desktop::find_with_browser(&query, browser_proc.as_deref())
+            .into_iter()
+            .find(|w| desktop::score(&query, w, browser_proc.as_deref()) >= 90);
         if let Some(window) = open {
-            desktop::focus(window.hwnd)?;
+            desktop::focus(window.hwnd).map_err(|e| focus_error(e, "A janela aberta recusou o foco"))?;
             let window = refreshed(window);
-            return Ok(Opened { name: window.title.clone(), window: Some(window), launched: false });
+            if !window.foreground {
+                return Err(HandsError::Os(format!(
+                    "{ERR_FOCUS_DENIED}: “{}” não confirmou o foco.",
+                    window.title
+                )));
+            }
+            return Ok(Opened {
+                name: window.title.clone(),
+                window: Some(window),
+                launched: false,
+                state: LaunchState::AlreadyFocused,
+            });
         }
         return Err(not_found(name, &query, &known));
     };
     cancel.check()?;
     if let Some(window) = focus_open(&entry)? {
-        return Ok(Opened { name: entry.app.name, window: Some(window), launched: false });
+        return Ok(Opened {
+            name: entry.app.name,
+            window: Some(window),
+            launched: false,
+            state: LaunchState::AlreadyFocused,
+        });
     }
     cancel.check()?;
-    let window = launch(&entry, cancel)?;
-    Ok(Opened { name: entry.app.name, window, launched: true })
+    let (window, state) = launch(&entry, cancel)?;
+    Ok(Opened { name: entry.app.name, window: Some(window), launched: true, state })
 }
 
-fn launch(entry: &Entry, cancel: &Cancel) -> Result<Option<WindowInfo>> {
-    let before: HashSet<isize> = desktop::list().iter().map(|w| w.hwnd).collect();
-    let started = shell_open(launch_target(entry));
+enum LaunchAttemptError {
+    ShellRejected(ShellError),
+    Timeout { dispatched: bool, pid: u32 },
+    Other(HandsError),
+}
+
+fn match_launched_window<'a>(entry: &Entry, pid: u32, before: &HashSet<isize>, windows: &'a [WindowInfo]) -> Option<&'a WindowInfo> {
+    let is_new = |w: &&WindowInfo| !before.contains(&w.hwnd);
+    let strong_exe = |w: &&WindowInfo| {
+        let proc_norm = text::norm(&w.process);
+        entry.exe.as_deref().is_some_and(|exe| !LAUNCHERS.contains(&exe) && exe == proc_norm)
+            || desktop::app_id(w).is_some_and(|id| id.eq_ignore_ascii_case(&entry.app.id))
+    };
+    windows
+        .iter()
+        .filter(is_new)
+        .find(|w| pid != 0 && w.pid == pid)
+        .or_else(|| windows.iter().filter(is_new).find(strong_exe))
+        .or_else(|| windows.iter().filter(is_new).find(|w| owns(entry, w)))
+        .or_else(|| windows.iter().find(|w| w.foreground && ((pid != 0 && w.pid == pid) || owns(entry, w))))
+}
+
+fn launch_one(candidate: &Entry, before: &HashSet<isize>, cancel: &Cancel) -> std::result::Result<(WindowInfo, LaunchState), LaunchAttemptError> {
+    let started = shell_open(launch_target(candidate));
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut pid = 0;
+    let mut dispatched = false;
     while Instant::now() < deadline {
-        cancel.sleep(Duration::from_millis(60))?;
+        cancel.sleep(Duration::from_millis(60)).map_err(LaunchAttemptError::Other)?;
         match started.try_recv() {
-            Ok(Ok(id)) => pid = id,
-            Ok(Err(reason)) => {
-                return Err(HandsError::Os(format!("Não consegui abrir {}. Tente pelo menu Iniciar. ({reason})", entry.app.name)));
+            Ok(Ok(id)) => {
+                pid = id;
+                dispatched = true;
             }
+            Ok(Err(err)) => return Err(LaunchAttemptError::ShellRejected(err)),
             Err(_) => {}
         }
         let windows = desktop::list();
-        let new = |w: &&WindowInfo| !before.contains(&w.hwnd);
-        let window = windows
-            .iter()
-            .filter(new)
-            .find(|w| (pid != 0 && w.pid == pid) || owns(entry, w))
-            .or_else(|| windows.iter().filter(new).find(|w| resembles(entry, w)))
-            .or_else(|| windows.iter().find(|w| w.foreground && owns(entry, w)));
-        if let Some(window) = window {
-            // The app is open. When it runs as administrator or refuses the focus, that is not a failed launch.
-            let _ = desktop::focus(window.hwnd);
-            return Ok(Some(refreshed(window.clone())));
+        if let Some(window) = match_launched_window(candidate, pid, before, &windows) {
+            desktop::focus(window.hwnd).map_err(|e| {
+                LaunchAttemptError::Other(focus_error(
+                    e,
+                    &format!("{} abriu (janela pronta), mas o foco foi recusado", candidate.app.name),
+                ))
+            })?;
+            let ready = refreshed(window.clone());
+            if !ready.foreground {
+                return Err(LaunchAttemptError::Other(HandsError::Os(format!(
+                    "{ERR_FOCUS_DENIED}: {} abriu (janela pronta), mas não recebeu o foco.",
+                    candidate.app.name
+                ))));
+            }
+            return Ok((ready, LaunchState::Focused));
         }
     }
-    Ok(None)
+    Err(LaunchAttemptError::Timeout { dispatched, pid })
+}
+
+fn launch(entry: &Entry, cancel: &Cancel) -> Result<(WindowInfo, LaunchState)> {
+    let before: HashSet<isize> = desktop::list().iter().map(|w| w.hwnd).collect();
+    let candidates = entry.candidates();
+    let last_index = candidates.len() - 1;
+    for (index, candidate) in candidates.iter().enumerate() {
+        match launch_one(candidate, &before, cancel) {
+            Ok(done) => return Ok(done),
+            Err(LaunchAttemptError::ShellRejected(err)) if err.pre_launch_rejection && index < last_index => continue,
+            Err(LaunchAttemptError::ShellRejected(err)) => return Err(format_shell_error(&entry.app.name, &err)),
+            Err(LaunchAttemptError::Timeout { dispatched: true, pid }) => {
+                return Err(HandsError::Os(format!(
+                    "{ERR_LAUNCH_TIMEOUT}: {} foi iniciado (dispatched, pid={pid}), mas nenhuma janela correspondente apareceu em 6s.",
+                    entry.app.name
+                )));
+            }
+            Err(LaunchAttemptError::Timeout { dispatched: false, .. }) => {
+                return Err(HandsError::Os(format!(
+                    "{ERR_LAUNCH_TIMEOUT}: O shell do Windows não respondeu ao abrir {} em 6s.",
+                    entry.app.name
+                )));
+            }
+            Err(LaunchAttemptError::Other(err)) => return Err(err),
+        }
+    }
+    Err(HandsError::Os(format!("{ERR_LAUNCH_TIMEOUT}: Não consegui abrir {}.", entry.app.name)))
 }
 
 // ---------------------------------------------------------------------------------------------- links
@@ -554,7 +851,11 @@ fn safe_url(url: &str) -> Result<String> {
 pub fn open_url(url: &str) -> Result<()> {
     let url = safe_url(url)?;
     match shell_open(url).recv_timeout(Duration::from_secs(6)) {
-        Ok(Err(reason)) => Err(HandsError::Os(format!("Não consegui abrir o endereço. Confira o navegador padrão. ({reason})"))),
+        Ok(Err(err)) => Err(HandsError::Os(format!(
+            "{ERR_SHELL_REJECTED} ({}): Não consegui abrir o endereço. Confira o navegador padrão. ({})",
+            err.label(),
+            err.message
+        ))),
         // Still busy after 6 s: a slow browser start, not an error.
         _ => Ok(()),
     }
@@ -664,7 +965,31 @@ mod tests {
         assert!(message.contains("Notepad++"), "{message}");
         // Nothing close: say so instead of listing strangers.
         let HandsError::NotFound(message) = not_found("o Blender", "blender", &entries()) else { panic!() };
-        assert_eq!(message, "Não achei “o Blender” neste computador. Pode não estar instalado.");
+        assert_eq!(message, "app_not_found: Não achei “o Blender” neste computador. Pode não estar instalado.");
+    }
+
+    #[test]
+    fn groups_alternate_shortcuts_and_checks_pre_launch_rejection() {
+        let mut all = Vec::new();
+        let mut by_key = HashMap::new();
+        push_grouped_entry(&mut all, &mut by_key, Entry::new("Spotify".into(), "Broken.AUMID".into(), None));
+        push_grouped_entry(
+            &mut all,
+            &mut by_key,
+            Entry::new("Spotify".into(), r"C:\Users\x\Start Menu\Spotify.lnk".into(), Some(r"C:\Users\x\Spotify.exe")),
+        );
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].candidates().len(), 2);
+        assert_eq!(all[0].exe.as_deref(), Some("spotify"));
+        assert!(is_pre_launch_rejection(0x8007_0002, Some(2)));
+        assert!(!is_pre_launch_rejection(0x8007_0005, Some(5)));
+    }
+
+    #[test]
+    fn default_browser_matching_uses_passed_process_consistently() {
+        let all = entries();
+        let found = best_browser(&all, None, Some("opera"));
+        assert_eq!(found.map(|e| e.app.name.as_str()), Some("Navegador Opera GX"));
     }
 
     #[test]

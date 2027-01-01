@@ -3,10 +3,13 @@ import type { Action, Language, Spot, ToolSpec } from "../shared/types.ts";
 
 const target = {
   type: "string",
-  description: "Exact visible text of a labeled element, copied from the screen. Omit for unlabeled visual targets when using x, y.",
+  description: "Exact visible text of a labeled element, copied from the screen. Omit for unlabeled visual targets when using x, y or SoM id.",
 };
 const x = { type: "number", description: "Horizontal centre on the latest screen image, 0 (left) to 1000 (right)." };
 const y = { type: "number", description: "Vertical centre on the latest screen image, 0 (top) to 1000 (bottom)." };
+const id = { type: "integer", description: "1-based Set-of-Mark badge id returned by look(som: true). Prefer id + frame_id when available." };
+const frame_id = { type: "integer", description: "Frame id returned by the latest look call that produced the SoM badge id." };
+const monitor = { type: "integer", description: "Optional 0-based monitor index for multi-monitor setups." };
 
 const object = (properties: Record<string, unknown>, required: string[] = []) => ({
   type: "object",
@@ -29,10 +32,14 @@ export const TOOLS: ToolSpec[] = [
   },
   {
     name: "click",
-    description: "Move the mouse and click. For labeled controls, pass the exact visible target and x, y. For unlabeled icons, canvases, SVG widgets, sliders, or game board squares, omit target and pass only x, y to avoid target_not_found.",
+    description:
+      "Move the mouse and click. When look(som: true) returned badges, prefer id + frame_id. For labeled controls, pass the exact visible target and x, y. For unlabeled icons, canvases, SVG widgets, sliders, or game board squares, omit target and pass only x, y to avoid target_not_found.",
     parameters: object(
       {
         target,
+        id,
+        frame_id,
+        monitor,
         x,
         y,
         button: { type: "string", enum: ["left", "right", "middle"] },
@@ -42,13 +49,22 @@ export const TOOLS: ToolSpec[] = [
     ),
   },
   {
+    name: "hover",
+    description:
+      "Move the mouse over an element without clicking, to reveal menus or tooltips. Prefer id + frame_id from look(som: true), exact target with x, y, or x, y alone for unlabeled targets.",
+    parameters: object({ target, id, frame_id, monitor, x, y }, []),
+  },
+  {
     name: "type_text",
     description:
-      "Type text with the keyboard. With target it first clicks that field. Without target it types where the cursor already is.",
+      "Type text with the keyboard. With id/frame_id or target it first clicks that field. Without a target it types where the cursor already is.",
     parameters: object(
       {
         text: { type: "string" },
         target,
+        id,
+        frame_id,
+        monitor,
         x,
         y,
         clear: { type: "boolean", description: "Erase what is in the field first." },
@@ -68,11 +84,15 @@ export const TOOLS: ToolSpec[] = [
   },
   {
     name: "scroll",
-    description: "Scroll the page or list under x, y (default: middle of the active window).",
+    description: "Scroll the page or list under target, id + frame_id, or x, y (default: middle of the active window).",
     parameters: object(
       {
         direction: { type: "string", enum: ["up", "down", "left", "right"] },
         amount: { type: "integer", description: "Wheel notches, 1 to 30. 5 is about half a page. Default 5." },
+        target,
+        id,
+        frame_id,
+        monitor,
         x,
         y,
       },
@@ -81,17 +101,22 @@ export const TOOLS: ToolSpec[] = [
   },
   {
     name: "drag",
-    description: "Drag with the left button held: move files, sliders, windows, or select text.",
+    description:
+      "Drag with the left button held: move files, sliders, windows, or select text. Provide both ends using from_id/to_id (+ frame_id), from_target/to_target, or explicit x, y pairs.",
     parameters: object(
       {
         from_target: target,
+        from_id: { ...id, description: "1-based SoM badge id for drag origin." },
         from_x: x,
         from_y: y,
         to_target: target,
+        to_id: { ...id, description: "1-based SoM badge id for drag destination." },
         to_x: x,
         to_y: y,
+        frame_id,
+        monitor,
       },
-      ["from_x", "from_y", "to_x", "to_y"],
+      [],
     ),
   },
   {
@@ -138,14 +163,15 @@ export const TOOLS: ToolSpec[] = [
   {
     name: "look",
     description:
-      "Get a fresh screen image plus the list of visible buttons, fields and texts with their x, y. Give x, y, width, height to zoom into a small area and read small text. Use it when a target was not found or text is too small.",
+      "Get a fresh screen image plus the list of visible buttons, fields and texts with their x, y. Give x, y, width, height to zoom into a small area and read small text. Use monitor to inspect another screen.",
     parameters: object({
       x: { type: "number", description: "Left edge of the zoom area, 0 to 1000." },
       y: { type: "number", description: "Top edge of the zoom area, 0 to 1000." },
       width: { type: "number" },
       height: { type: "number" },
+      monitor,
       grid: { type: "boolean", description: "Draw numbered 0..1000 coordinate lines on the image for precise positioning." },
-      som: { type: "boolean", description: "Overlay numbered orange Set-of-Mark badges on interactive elements and return matching id numbers. Use on dense web UIs, menus, and forms." },
+      som: { type: "boolean", description: "Overlay numbered orange Set-of-Mark badges on interactive elements and return matching id numbers and frame_id. Use on dense web UIs, menus, and forms." },
     }),
   },
   {
@@ -160,13 +186,13 @@ export const TOOLS: ToolSpec[] = [
   },
   {
     name: "point_at",
-    description: "Show the user where something is, without clicking: highlights it with a short note. Use the exact visible target and x, y for labeled controls; omit target and pass only x, y for unlabeled visual targets.",
-    parameters: object({ target, x, y, note: { type: "string", description: "At most 12 words, in the user's language." } }),
+    description: "Show the user where something is, without clicking: highlights it with a short note. Prefer id + frame_id from look(som: true), exact target with x, y, or x, y alone for unlabeled targets.",
+    parameters: object({ target, id, frame_id, monitor, x, y, note: { type: "string", description: "At most 12 words, in the user's language." } }),
   },
   {
     name: "show_guide",
     description: "Mostrar sem clicar: destaque o alvo e uma nota opcional até o usuário dispensar com X ou voz.",
-    parameters: object({ target, x, y, note: { type: "string", description: "Optional short callout in the user's language." } }, ["note"]),
+    parameters: object({ target, id, frame_id, monitor, x, y, note: { type: "string", description: "Optional short callout in the user's language." } }, []),
   },
   {
     name: "dismiss_guide",
@@ -175,8 +201,10 @@ export const TOOLS: ToolSpec[] = [
   },
   {
     name: "read_clipboard",
-    description: "Read plain text from the Windows clipboard, limited to 4000 characters.",
-    parameters: object({}),
+    description: "Read plain text from the Windows clipboard, capped at max_chars <= 4000 characters. Only call when the user explicitly asks about clipboard contents.",
+    parameters: object({
+      max_chars: { type: "integer", description: "Maximum characters to return, from 1 to 4000 (default 4000)." },
+    }),
   },
   {
     name: "write_clipboard",
@@ -205,35 +233,98 @@ const num = (value: unknown): number | undefined => {
 };
 const bool = (value: unknown): boolean => value === true || value === "true";
 const clamp = (n: number, low: number, high: number) => Math.min(high, Math.max(low, n));
+const isPresent = (value: unknown): boolean => value !== undefined && value !== null;
 
-/** Some models answer in 0..1 fractions instead of 0..1000. Both numbers must agree to be rescaled. */
-function spot(targetValue: unknown, xValue: unknown, yValue: unknown): Spot {
-  const result: Spot = {};
-  const label = str(targetValue);
-  if (label) result.target = label;
-  let px = num(xValue);
-  let py = num(yValue);
-  if (px === undefined || py === undefined) return result;
-  if (px > 0 && py > 0 && px <= 1 && py <= 1 && !(Number.isInteger(px) && Number.isInteger(py))) {
-    px *= 1000;
-    py *= 1000;
+function parseCoord(value: unknown): number | undefined | "invalid" {
+  if (!isPresent(value)) return undefined;
+  if (typeof value === "string" && !value.trim()) return "invalid";
+  const parsed = typeof value === "string" ? Number(value) : value;
+  if (typeof parsed !== "number" || !Number.isFinite(parsed)) return "invalid";
+  return parsed;
+}
+
+function parseIntOpt(value: unknown, min: number, name: string): { value?: number } | { error: string } {
+  if (!isPresent(value)) return {};
+  if (typeof value === "string" && !value.trim()) return { error: `${name} must be an integer >= ${min}` };
+  const parsed = typeof value === "string" ? Number(value) : value;
+  if (typeof parsed !== "number" || !Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < min) {
+    return { error: `${name} must be an integer >= ${min}` };
   }
-  result.x = clamp(px, 0, 1000);
-  result.y = clamp(py, 0, 1000);
+  return { value: parsed };
+}
+
+/** Validates target/SoM metadata and strict 0..1000 coordinate pairs (rejecting partial or out-of-range pairs). */
+function parseSpot(
+  raw: {
+    target?: unknown;
+    x?: unknown;
+    y?: unknown;
+    id?: unknown;
+    frameId?: unknown;
+    monitor?: unknown;
+  },
+  label: string,
+): Spot | string {
+  const result: Spot = {};
+  const text = str(raw.target);
+  if (text) result.target = text;
+
+  const badgeId = parseIntOpt(raw.id, 1, `${label} id`);
+  if ("error" in badgeId) return badgeId.error;
+  if (badgeId.value !== undefined) result.id = badgeId.value;
+
+  const frameId = parseIntOpt(raw.frameId, 0, `${label} frame_id`);
+  if ("error" in frameId) return frameId.error;
+  if (frameId.value !== undefined) result.frameId = frameId.value;
+
+  const monitorIdx = parseIntOpt(raw.monitor, 0, `${label} monitor`);
+  if ("error" in monitorIdx) return monitorIdx.error;
+  if (monitorIdx.value !== undefined) result.monitor = monitorIdx.value;
+
+  const px = parseCoord(raw.x);
+  const py = parseCoord(raw.y);
+  if (px === "invalid" || py === "invalid") {
+    return `${label} coordinates x and y must be finite numbers between 0 and 1000`;
+  }
+  if ((px === undefined) !== (py === undefined)) {
+    return `${label} requires both x and y when providing coordinates (got only ${px === undefined ? "y" : "x"})`;
+  }
+  if (px !== undefined && py !== undefined) {
+    if (px < 0 || px > 1000 || py < 0 || py > 1000) {
+      return `${label} coordinates (${px}, ${py}) are out of range; expected 0 to 1000`;
+    }
+    let nx = px;
+    let ny = py;
+    // Some models answer in 0..1 fractions instead of 0..1000. Both numbers must agree to be rescaled.
+    if (px > 0 && py > 0 && px <= 1 && py <= 1 && !(Number.isInteger(px) && Number.isInteger(py))) {
+      nx = px * 1000;
+      ny = py * 1000;
+    }
+    result.x = nx;
+    result.y = ny;
+  }
+
   return result;
 }
+
+const hasSpot = (spot: Spot): boolean => Boolean(spot.target || spot.id !== undefined || spot.x !== undefined);
 
 const oneOf = <T extends string>(value: unknown, options: readonly T[]): T | undefined => {
   const text = str(value)?.toLowerCase().replace(/[\s-]+/g, "_");
   return options.find((option) => option === text);
 };
 
-/** Returns null for tools the session handles itself (look, recall_memory, save_memory, dismiss_guide, read_clipboard, write_clipboard) and a string when the call is unusable. */
+/** Returns null for tools the session handles itself (look, recall_memory, save_memory, dismiss_guide, read_clipboard, write_clipboard, end_session) and a string when the call is unusable. */
 export function toAction(name: string, args: Record<string, unknown>): Action | string | null {
+  const frameId = args.frame_id ?? args.frameId;
   switch (name) {
     case "click": {
-      const at = spot(args.target, args.x, args.y);
-      if (!at.target && at.x === undefined) return "click needs a target or x and y";
+      const at = parseSpot(
+        { target: args.target, x: args.x, y: args.y, id: args.id, frameId, monitor: args.monitor },
+        "click",
+      );
+      if (typeof at === "string") return at;
+      if (!hasSpot(at)) return "click needs a target, id, or x and y";
       return {
         kind: "click",
         ...at,
@@ -241,12 +332,26 @@ export function toAction(name: string, args: Record<string, unknown>): Action | 
         count: bool(args.double) ? 2 : 1,
       };
     }
+    case "hover": {
+      const at = parseSpot(
+        { target: args.target, x: args.x, y: args.y, id: args.id, frameId, monitor: args.monitor },
+        "hover",
+      );
+      if (typeof at === "string") return at;
+      if (!hasSpot(at)) return "hover needs a target, id, or x and y";
+      return { kind: "hover", ...at };
+    }
     case "type_text": {
+      const at = parseSpot(
+        { target: args.target, x: args.x, y: args.y, id: args.id, frameId, monitor: args.monitor },
+        "type_text",
+      );
+      if (typeof at === "string") return at;
       const text = typeof args.text === "string" ? args.text : (str(args.text) ?? "");
       if (!text && !bool(args.clear) && !bool(args.submit)) return "type_text needs text";
       return {
         kind: "type",
-        ...spot(args.target, args.x, args.y),
+        ...at,
         text,
         clear: bool(args.clear),
         submit: bool(args.submit),
@@ -260,17 +365,44 @@ export function toAction(name: string, args: Record<string, unknown>): Action | 
     case "scroll": {
       const direction = oneOf(args.direction, ["up", "down", "left", "right"]);
       if (!direction) return "scroll needs direction up, down, left or right";
+      const at = parseSpot(
+        { target: args.target, x: args.x, y: args.y, id: args.id, frameId, monitor: args.monitor },
+        "scroll",
+      );
+      if (typeof at === "string") return at;
       return {
         kind: "scroll",
-        ...spot(undefined, args.x, args.y),
+        ...at,
         direction,
         amount: clamp(Math.round(Math.abs(num(args.amount) ?? 5)), 1, 30),
       };
     }
     case "drag": {
-      const from = spot(args.from_target, args.from_x, args.from_y);
-      const to = spot(args.to_target, args.to_x, args.to_y);
-      if ((!from.target && from.x === undefined) || (!to.target && to.x === undefined)) return "drag needs both ends";
+      const from = parseSpot(
+        {
+          target: args.from_target,
+          x: args.from_x,
+          y: args.from_y,
+          id: args.from_id,
+          frameId,
+          monitor: args.monitor,
+        },
+        "drag from",
+      );
+      if (typeof from === "string") return from;
+      const to = parseSpot(
+        {
+          target: args.to_target,
+          x: args.to_x,
+          y: args.to_y,
+          id: args.to_id,
+          frameId,
+          monitor: args.monitor,
+        },
+        "drag to",
+      );
+      if (typeof to === "string") return to;
+      if (!hasSpot(from) || !hasSpot(to)) return "drag needs both ends (target, id, or x and y)";
       return { kind: "drag", from, to };
     }
     case "open_app": {
@@ -315,14 +447,22 @@ export function toAction(name: string, args: Record<string, unknown>): Action | 
       return value === undefined ? { kind: "system", action } : { kind: "system", action, value: Math.round(value) };
     }
     case "point_at": {
-      const at = spot(args.target, args.x, args.y);
-      if (!at.target && at.x === undefined) return "point_at needs a target or x and y";
+      const at = parseSpot(
+        { target: args.target, x: args.x, y: args.y, id: args.id, frameId, monitor: args.monitor },
+        "point_at",
+      );
+      if (typeof at === "string") return at;
+      if (!hasSpot(at)) return "point_at needs a target, id, or x and y";
       const note = str(args.note);
       return note ? { kind: "highlight", ...at, note } : { kind: "highlight", ...at };
     }
     case "show_guide": {
-      const at = spot(args.target, args.x, args.y);
-      if (!at.target && at.x === undefined) return "show_guide needs a target or x and y";
+      const at = parseSpot(
+        { target: args.target, x: args.x, y: args.y, id: args.id, frameId, monitor: args.monitor },
+        "show_guide",
+      );
+      if (typeof at === "string") return at;
+      if (!hasSpot(at)) return "show_guide needs a target, id, or x and y";
       const note = str(args.note);
       return note ? { kind: "highlight", ...at, note, persist: true } : { kind: "highlight", ...at, persist: true };
     }
@@ -348,6 +488,7 @@ const PT: Copy = {
   right: "Botão direito em {0}",
   here: "Clicando",
   hover: "Indo até {0}",
+  hover_here: "Movendo o mouse",
   type: "Digitando “{0}”",
   submit: "Digitando e enviando “{0}”",
   clear: "Limpando o campo",
@@ -379,6 +520,7 @@ const PT: Copy = {
   show_desktop: "Mostrando a área de trabalho",
   task_view: "Abrindo a visão de tarefas",
   highlight: "Mostrando {0}",
+  highlight_here: "Mostrando na tela",
   wait: "Esperando carregar",
   look: "Olhando a tela",
   recall_memory: "Consultando memória",
@@ -387,6 +529,19 @@ const PT: Copy = {
   dismiss_guide: "Limpando destaque",
   read_clipboard: "Lendo área de transferência",
   write_clipboard: "Copiando texto",
+  tool_open_app: "Abrindo app",
+  tool_open_url: "Abrindo endereço",
+  tool_click: "Clicando",
+  tool_hover: "Movendo o mouse",
+  tool_type_text: "Digitando",
+  tool_press_keys: "Apertando tecla",
+  tool_scroll: "Rolando a tela",
+  tool_drag: "Arrastando",
+  tool_window: "Ajustando janela",
+  tool_system: "Comando do sistema",
+  tool_point_at: "Mostrando na tela",
+  tool_end_session: "Encerrando sessão",
+  tool_default: "Executando ação",
 };
 const EN: Copy = {
   click: "Clicking {0}",
@@ -394,6 +549,7 @@ const EN: Copy = {
   right: "Right-clicking {0}",
   here: "Clicking",
   hover: "Moving to {0}",
+  hover_here: "Moving the pointer",
   type: "Typing “{0}”",
   submit: "Typing and submitting “{0}”",
   clear: "Clearing the field",
@@ -425,6 +581,7 @@ const EN: Copy = {
   show_desktop: "Showing the desktop",
   task_view: "Opening task view",
   highlight: "Showing {0}",
+  highlight_here: "Showing on screen",
   wait: "Waiting for it to load",
   look: "Looking at the screen",
   recall_memory: "Searching memory",
@@ -433,21 +590,62 @@ const EN: Copy = {
   dismiss_guide: "Clearing highlight",
   read_clipboard: "Reading clipboard",
   write_clipboard: "Copying text",
+  tool_open_app: "Opening app",
+  tool_open_url: "Opening URL",
+  tool_click: "Clicking",
+  tool_hover: "Moving the pointer",
+  tool_type_text: "Typing",
+  tool_press_keys: "Pressing keys",
+  tool_scroll: "Scrolling",
+  tool_drag: "Dragging",
+  tool_window: "Controlling window",
+  tool_system: "System command",
+  tool_point_at: "Pointing out",
+  tool_end_session: "Ending session",
+  tool_default: "Running action",
 };
 
 const short = (text: string, max = 34) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
+const spotLabel = (spot: Spot): string | null =>
+  spot.target ? short(spot.target) : spot.id !== undefined ? `#${spot.id}` : null;
+
+/** Formats a raw tool name for cancelled/skipped HUD entries without ever returning undefined. */
+export function describeToolName(name: string, language: Language): string {
+  const copy = language === "en-US" ? EN : PT;
+  const direct = copy[name];
+  if (direct) return direct;
+  const mapped = copy[`tool_${name}`];
+  if (mapped) return mapped;
+  switch (name) {
+    case "type":
+      return copy.tool_type_text!;
+    case "key":
+    case "press":
+      return copy.tool_press_keys!;
+    case "highlight":
+      return copy.tool_point_at!;
+    default: {
+      const cleaned = name.trim().replace(/_/g, " ");
+      return cleaned || copy.tool_default!;
+    }
+  }
+}
 
 /** What the HUD shows while the hands work. */
-export function describe(action: Action | "look" | "recall_memory" | "save_memory" | "show_guide" | "dismiss_guide" | "read_clipboard" | "write_clipboard", language: Language): string {
+export function describe(action: Action | string, language: Language): string {
+  if (typeof action === "string") return describeToolName(action, language);
   const copy = language === "en-US" ? EN : PT;
-  const say = (key: string, value = "") => (copy[key] ?? key).replace("{0}", value);
-  if (action === "look" || action === "recall_memory" || action === "save_memory" || action === "show_guide" || action === "dismiss_guide" || action === "read_clipboard" || action === "write_clipboard") return say(action);
+  const say = (key: string, value = "") => (copy[key] ?? copy.tool_default ?? key).replace("{0}", value);
   switch (action.kind) {
-    case "click":
-      if (!action.target) return say("here");
-      return say(action.button === "right" ? "right" : (action.count ?? 1) > 1 ? "double" : "click", short(action.target));
-    case "hover":
-      return say("hover", short(action.target ?? ""));
+    case "click": {
+      const label = spotLabel(action);
+      if (!label) return say("here");
+      return say(action.button === "right" ? "right" : (action.count ?? 1) > 1 ? "double" : "click", label);
+    }
+    case "hover": {
+      const label = spotLabel(action);
+      return label ? say("hover", label) : say("hover_here");
+    }
     case "type":
       if (!action.text) return say("clear");
       return say(action.submit ? "submit" : "type", short(action.text));
@@ -472,8 +670,10 @@ export function describe(action: Action | "look" | "recall_memory" | "save_memor
       return say(action.action, action.title ? short(action.title) : say("window"));
     case "system":
       return say(action.action, String(action.value ?? ""));
-    case "highlight":
-      return say("highlight", short(action.target ?? ""));
+    case "highlight": {
+      const label = spotLabel(action);
+      return label ? say("highlight", label) : say("highlight_here");
+    }
     case "wait":
       return say("wait");
   }

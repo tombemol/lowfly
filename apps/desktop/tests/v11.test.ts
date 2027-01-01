@@ -94,6 +94,7 @@ test("TTS deadline ends hanging Edge synthesis and clear cancels pending audio",
     player: { enqueue() {}, enqueueEncoded: async () => { played.push("late encoded"); }, speak: () => { played.push("late local"); }, clear: () => { played.push("clear"); } },
   });
   cancelled.speak("Cancel me.");
+  await tick(0);
   cancelled.clear();
   release({ audioBase64: Buffer.from("late").toString("base64"), mime: "audio/mpeg" });
   await tick(10);

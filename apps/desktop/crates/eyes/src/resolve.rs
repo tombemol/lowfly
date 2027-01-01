@@ -2,17 +2,18 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use crate::capture::{active_monitor, monitor_for};
+use crate::capture::{active_monitor, grab_bgra, monitor_for};
 use crate::text::{ACCEPT, Label, RoleHint, label_score, normalize};
 use crate::uia::clickable;
-use crate::worker::Pool;
+use crate::worker::{OCR_POOL, UIA_POOL};
 use crate::{Elem, Hit, Monitor, Query, Rect, Resolution, ScreenItem, Source, ocr, remaining, uia, win};
 
-static UIA_POOL: Pool = Pool::new("lowfly-uia");
-static OCR_POOL: Pool = Pool::new("lowfly-ocr");
+const OCR_DELAY: Duration = Duration::from_millis(45);
+const MIN_CONFIDENCE: f32 = 0.55;
+const MIN_MARGIN: f32 = 0.04;
 
 enum Msg {
     AtPoint(Vec<Elem>, bool),
@@ -131,15 +132,25 @@ fn make_hit(scene: &Scene, elem: &Elem, rect: Rect, name: Option<String>, score:
         rect: Some(rect),
         editable: elem.editable,
         score,
+        automation_id: elem.automation_id.clone(),
     }
 }
 
+fn same_spot(a: &Rect, b: &Rect) -> bool {
+    let (acx, acy) = a.center();
+    let (bcx, bcy) = b.center();
+    a.contains(bcx, bcy) || b.contains(acx, acy)
+}
+
 /// Best labelled match over everything collected so far, with its raw text score.
+/// Excludes disabled, offscreen and off-monitor controls before scoring, and requires both
+/// a minimum combined confidence and margin over distinct competing candidates.
 fn pick(scene: &Scene, elems: &[Elem]) -> Option<(Hit, f32)> {
     let label = scene.label?;
-    let mut best: Option<(Hit, f32, f32)> = None;
+    let screen = scene.monitor.rect();
+    let mut ranked: Vec<(Hit, f32, f32, Rect)> = Vec::new();
     for elem in elems {
-        if elem.name.is_empty() {
+        if elem.name.is_empty() || !elem.enabled || elem.offscreen || elem.rect.intersect(&screen).is_none() {
             continue;
         }
         let (text, rect, phrase) = text_match(label, elem);
@@ -147,11 +158,29 @@ fn pick(scene: &Scene, elems: &[Elem]) -> Option<(Hit, f32)> {
             continue;
         }
         let total = total_score(scene, elem, text, &rect);
-        if best.as_ref().is_none_or(|(_, _, t)| total > *t) {
-            best = Some((make_hit(scene, elem, rect, phrase, total), text, total));
+        if total < MIN_CONFIDENCE {
+            continue;
+        }
+        ranked.push((make_hit(scene, elem, rect, phrase, total), text, total, rect));
+    }
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let (best_hit, best_text, best_total, best_rect) = ranked.first()?.clone();
+    if let Some((_, _, runner_total, runner_rect)) =
+        ranked.iter().skip(1).find(|(_, _, _, rect)| !same_spot(&best_rect, rect))
+        && best_total - *runner_total < MIN_MARGIN
+    {
+        let disambiguated_by_point = if let Some((px, py)) = scene.point {
+            best_text >= 0.85
+                && runner_rect.distance_to(px, py) - best_rect.distance_to(px, py)
+                    >= 4.0 * scene.monitor.scale.max(1.0)
+        } else {
+            false
+        };
+        if !disambiguated_by_point {
+            return None;
         }
     }
-    best.map(|(hit, text, _)| (hit, text))
+    Some((best_hit, best_text))
 }
 
 /// Names of clickable non-editable UIA ancestors containing the point, so nested images/labels cannot mask risky buttons
@@ -168,11 +197,19 @@ fn ancestor_names(chain: &[Elem], point: Option<(i32, i32)>) -> Vec<String> {
 /// The element under the point when it is something one would click.
 fn under_point(scene: &Scene, chain: &[Elem]) -> Option<Hit> {
     let (px, py) = scene.point?;
-    let limit = scene.monitor.rect().area() / 5;
+    let screen = scene.monitor.rect();
+    let limit = screen.area() / 5;
     chain
         .iter()
         .take(3)
-        .find(|e| (clickable(e.role) || (e.role == "image" && !e.name.is_empty())) && e.rect.contains(px, py) && e.rect.area() < limit)
+        .find(|e| {
+            e.enabled
+                && !e.offscreen
+                && e.rect.intersect(&screen).is_some()
+                && (clickable(e.role) || (e.role == "image" && !e.name.is_empty()))
+                && e.rect.contains(px, py)
+                && e.rect.area() < limit
+        })
         .map(|e| make_hit(scene, e, e.rect, None, 0.3))
 }
 
@@ -193,6 +230,7 @@ fn raw_point(point: (i32, i32)) -> Hit {
         rect: None,
         editable: false,
         score: 0.0,
+        automation_id: String::new(),
     }
 }
 
@@ -268,21 +306,63 @@ fn target_rect(point: Option<(i32, i32)>, monitor: &Monitor) -> Rect {
     window.and_then(|w| w.rect.intersect(&monitor.rect())).unwrap_or(monitor.rect())
 }
 
+fn crop_bgra(src: &[u8], area: Rect, sub: Rect) -> Option<Vec<u8>> {
+    if sub.x < area.x || sub.y < area.y || sub.right() > area.right() || sub.bottom() > area.bottom() {
+        return None;
+    }
+    let src_stride = area.width as usize * 4;
+    let dst_stride = sub.width as usize * 4;
+    let ox = (sub.x - area.x) as usize * 4;
+    let oy = (sub.y - area.y) as usize;
+    let mut out = Vec::with_capacity(dst_stride * sub.height as usize);
+    for row in 0..sub.height as usize {
+        let start = (oy + row) * src_stride + ox;
+        out.extend_from_slice(src.get(start..start + dst_stride)?);
+    }
+    Some(out)
+}
+
 fn ocr_job(point: Option<(i32, i32)>, monitor: Monitor, deadline: Instant, cancel: Arc<AtomicBool>, tx: Sender<Msg>) {
+    if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        let _ = tx.send(Msg::OcrDone);
+        return;
+    }
     win::dpi_aware();
     let area = target_rect(point, &monitor);
     let zoom = if monitor.scale < 1.4 { 1.5 } else { 1.0 };
-    let mut full = true;
-    if let Some((px, py)) = point {
-        let near = Rect::new(px - 480, py - 270, 960, 540);
-        if let Some(near) = near.intersect(&area) {
-            full = near != area;
-            let _ = tx.send(Msg::Found(ocr::recognize(near, zoom, deadline, &cancel)));
+    let near = point.and_then(|(px, py)| Rect::new(px - 480, py - 270, 960, 540).intersect(&area));
+    let need_both = near.is_some_and(|n| n != area);
+    if need_both
+        && let Some(near) = near
+        && let Ok(full_bgra) = grab_bgra(area)
+    {
+        if let Some(near_bgra) = crop_bgra(&full_bgra, area, near) {
+            let found =
+                ocr::recognize_with_pixels(near, Some((&near_bgra, near.width, near.height)), zoom, deadline, &cancel);
+            let _ = tx.send(Msg::Found(found));
         }
+        if !cancel.load(Ordering::Relaxed) && remaining(deadline) > Duration::from_millis(90) {
+            let full_zoom = if area.area() < 700_000 { zoom } else { 1.0 };
+            let found = ocr::recognize_with_pixels(
+                area,
+                Some((&full_bgra, area.width, area.height)),
+                full_zoom,
+                deadline,
+                &cancel,
+            );
+            let _ = tx.send(Msg::Found(found));
+        }
+        let _ = tx.send(Msg::OcrDone);
+        return;
+    }
+    let mut full = true;
+    if let Some(near) = near {
+        full = near != area;
+        let _ = tx.send(Msg::Found(ocr::recognize(near, zoom, deadline, &cancel)));
     }
     if full && !cancel.load(Ordering::Relaxed) && remaining(deadline) > Duration::from_millis(90) {
-        let zoom = if area.area() < 700_000 { zoom } else { 1.0 };
-        let _ = tx.send(Msg::Found(ocr::recognize(area, zoom, deadline, &cancel)));
+        let full_zoom = if area.area() < 700_000 { zoom } else { 1.0 };
+        let _ = tx.send(Msg::Found(ocr::recognize(area, full_zoom, deadline, &cancel)));
     }
     let _ = tx.send(Msg::OcrDone);
 }
@@ -297,17 +377,26 @@ fn verify_resolved_point(
     if current_point == Some((hit.x, hit.y)) && current_checked {
         return (ancestor_names(current_chain, current_point), true);
     }
+    let wait = remaining(deadline);
+    if wait.is_zero() {
+        return (Vec::new(), false);
+    }
     let (x, y) = (hit.x, hit.y);
-    let wait = remaining(deadline).max(Duration::from_millis(250));
     let (tx, rx) = channel();
-    UIA_POOL.submit(move || {
+    if !UIA_POOL.submit(move || {
         let result = uia::with(|ctx| {
-            ctx.set_timeouts(wait.as_millis() as u32);
+            ctx.set_timeouts(remaining(deadline).as_millis().clamp(1, 2000) as u32);
             ctx.at_point(x, y)
         })
         .unwrap_or_else(|| (Vec::new(), false));
         let _ = tx.send(result);
-    });
+    }) {
+        return (Vec::new(), false);
+    }
+    let wait = remaining(deadline);
+    if wait.is_zero() {
+        return (Vec::new(), false);
+    }
     match rx.recv_timeout(wait) {
         Ok((chain, complete)) => (ancestor_names(&chain, Some((x, y))), complete),
         Err(_) => (Vec::new(), false),
@@ -316,9 +405,14 @@ fn verify_resolved_point(
 
 /// Finds the pixel for a label and/or a rough point. Never takes longer than `budget`.
 pub fn resolve(query: &Query, budget: Duration) -> Resolution {
-    // Keep room for the final scoring pass, so the call itself stays inside the budget.
-    let margin = (budget / 12).clamp(Duration::from_millis(15), Duration::from_millis(60));
-    let deadline = Instant::now() + budget.saturating_sub(margin);
+    let now = Instant::now();
+    // Single absolute deadline with verification time reserved inside it (no post-deadline overrun).
+    let margin = (budget / 16).clamp(Duration::from_millis(10), Duration::from_millis(40)).min(budget);
+    let deadline = now + budget.saturating_sub(margin);
+    let verify_reserve = (budget / 5)
+        .clamp(Duration::from_millis(60), Duration::from_millis(220))
+        .min(budget / 3);
+    let search_deadline = deadline.checked_sub(verify_reserve).unwrap_or(now).max(now);
     let has_label = query.label.as_deref().is_some_and(|s| !s.trim().is_empty());
     let label = query.label.as_deref().map(Label::parse).filter(|l| !l.is_empty());
     if !has_label && query.point.is_none() {
@@ -331,23 +425,58 @@ pub fn resolve(query: &Query, budget: Duration) -> Resolution {
     let scene = Scene { label: label.as_ref(), point: query.point, editable: query.editable, monitor: &monitor };
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel::<Msg>();
+    let mut uia_done = false;
+    let mut uia_named = false;
     {
         let (q, c, t) = (query.clone(), cancel.clone(), tx.clone());
-        UIA_POOL.submit(move || uia_job(q, deadline, c, t));
+        if !UIA_POOL.submit(move || uia_job(q, search_deadline, c, t)) {
+            uia_named = true;
+            uia_done = true;
+        }
     }
-    let mut ocr_done = label.is_none();
-    if !ocr_done {
-        let (c, t, m, p) = (cancel.clone(), tx.clone(), monitor.clone(), query.point);
-        OCR_POOL.submit(move || ocr_job(p, m, deadline, c, t));
-    }
+    let ocr_needed = label.is_some();
+    let mut ocr_tx = ocr_needed.then(|| tx.clone());
+    let mut ocr_launched = false;
+    let mut ocr_done = !ocr_needed;
+    let ocr_start_at = now + OCR_DELAY;
     drop(tx);
 
     let mut chain: Vec<Elem> = Vec::new();
     let mut elems: Vec<Elem> = Vec::new();
-    let (mut uia_named, mut uia_done, mut at_point_checked) = (false, false, false);
+    let mut at_point_checked = false;
     let mut early: Option<Hit> = None;
     while !(uia_done && ocr_done) {
-        let Ok(msg) = rx.recv_timeout(remaining(deadline)) else { break };
+        if ocr_needed && !ocr_launched && (uia_done || Instant::now() >= ocr_start_at) {
+            ocr_launched = true;
+            if let Some(t) = ocr_tx.take()
+                && remaining(search_deadline) > Duration::from_millis(30)
+            {
+                let (c, m, p) = (cancel.clone(), monitor.clone(), query.point);
+                if !OCR_POOL.submit(move || ocr_job(p, m, search_deadline, c, t)) {
+                    ocr_done = true;
+                }
+            } else {
+                ocr_done = true;
+            }
+            if uia_done && ocr_done {
+                break;
+            }
+        }
+        let wait = if ocr_needed && !ocr_launched {
+            remaining(search_deadline).min(ocr_start_at.saturating_duration_since(Instant::now()))
+        } else {
+            remaining(search_deadline)
+        };
+        let msg = match rx.recv_timeout(wait) {
+            Ok(msg) => msg,
+            Err(RecvTimeoutError::Timeout) => {
+                if ocr_needed && !ocr_launched && Instant::now() < search_deadline {
+                    continue;
+                }
+                break;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         match msg {
             Msg::AtPoint(found, complete) => {
                 at_point_checked = complete;
@@ -392,6 +521,7 @@ pub fn resolve(query: &Query, budget: Duration) -> Resolution {
             break;
         }
     }
+    drop(ocr_tx);
     cancel.store(true, Ordering::Relaxed);
     if let Some(hit) = early {
         let (ancestors, checked) = verify_resolved_point(&hit, &chain, at_point_checked, scene.point, deadline);
@@ -425,6 +555,9 @@ fn to_item(elem: &Elem, monitor: &Monitor) -> ScreenItem {
         rect: elem.rect,
         editable: elem.editable,
         value: if elem.password { None } else { elem.value.clone() },
+        automation_id: elem.automation_id.clone(),
+        enabled: elem.enabled,
+        can_invoke: elem.can_invoke,
     }
 }
 
@@ -434,7 +567,8 @@ pub(crate) fn compose_screen(uia: &[Elem], ocr: &[Elem], monitor: &Monitor, max_
     let mut kept: Vec<(&Elem, String, u8)> = Vec::new();
     for e in uia {
         let Some(visible) = e.rect.intersect(&screen) else { continue };
-        if !(clickable(e.role) || e.editable)
+        if e.offscreen
+            || !(clickable(e.role) || e.editable)
             || e.rect.width < 4
             || e.rect.height < 4
             || visible.width < 4
@@ -492,15 +626,16 @@ pub(crate) fn compose_screen(uia: &[Elem], ocr: &[Elem], monitor: &Monitor, max_
         .collect()
 }
 
-/// What is on the active monitor, compact enough to hand to a language model.
-pub fn read_screen(max_items: usize, budget: Duration) -> Vec<ScreenItem> {
+/// What is on the given monitor, compact enough to hand to a language model.
+pub fn read_screen_on(monitor: &Monitor, max_items: usize, budget: Duration) -> Vec<ScreenItem> {
     let deadline = Instant::now() + budget.saturating_sub(Duration::from_millis(3));
-    let monitor = active_monitor();
+    let monitor = monitor.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel::<(Source, Option<Vec<Elem>>)>();
+    let mut open = 0;
     {
         let (c, t) = (cancel.clone(), tx.clone());
-        UIA_POOL.submit(move || {
+        if UIA_POOL.submit(move || {
             uia::with(|ctx| {
                 ctx.set_timeouts(remaining(deadline).as_millis() as u32);
                 for w in win::search_windows(None).iter().filter(|w| w.class != "Progman") {
@@ -511,19 +646,23 @@ pub fn read_screen(max_items: usize, budget: Duration) -> Vec<ScreenItem> {
                 }
             });
             let _ = t.send((Source::Uia, None));
-        });
+        }) {
+            open += 1;
+        }
     }
     {
         let (c, t, m) = (cancel.clone(), tx.clone(), monitor.clone());
-        OCR_POOL.submit(move || {
+        if OCR_POOL.submit(move || {
             win::dpi_aware();
             let area = target_rect(None, &m);
             let _ = t.send((Source::Ocr, Some(ocr::recognize(area, 1.0, deadline, &c))));
             let _ = t.send((Source::Ocr, None));
-        });
+        }) {
+            open += 1;
+        }
     }
     drop(tx);
-    let (mut uia_elems, mut ocr_lines, mut open) = (Vec::new(), Vec::new(), 2);
+    let (mut uia_elems, mut ocr_lines) = (Vec::new(), Vec::new());
     while open > 0 {
         match rx.recv_timeout(remaining(deadline)) {
             Ok((Source::Uia, Some(found))) => uia_elems.extend(found),
@@ -536,18 +675,30 @@ pub fn read_screen(max_items: usize, budget: Duration) -> Vec<ScreenItem> {
     compose_screen(&uia_elems, &ocr_lines, &monitor, max_items)
 }
 
-/// Strict focused-element lookup: returns `Err(())` if UIA times out or omits name/control-type metadata.
-pub fn focused_checked() -> Result<Option<ScreenItem>, ()> {
+/// What is on the active monitor, compact enough to hand to a language model.
+pub fn read_screen(max_items: usize, budget: Duration) -> Vec<ScreenItem> {
+    read_screen_on(&active_monitor(), max_items, budget)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FocusedLookupError;
+
+/// Strict focused-element lookup: returns an error if UIA times out or omits name/control-type metadata.
+pub fn focused_checked() -> Result<Option<ScreenItem>, FocusedLookupError> {
     let (tx, rx) = channel();
-    UIA_POOL.submit(move || {
+    if !UIA_POOL.submit(move || {
         let found = uia::with(|ctx| {
             ctx.set_timeouts(400);
-            ctx.focused_strict()
+            ctx.focused_strict().map_err(|_| FocusedLookupError)
         })
-        .unwrap_or(Err(()));
+        .unwrap_or(Err(FocusedLookupError));
         let _ = tx.send(found);
-    });
-    let maybe_elem = rx.recv_timeout(Duration::from_millis(450)).map_err(|_| ())??;
+    }) {
+        return Err(FocusedLookupError);
+    }
+    let maybe_elem = rx
+        .recv_timeout(Duration::from_millis(450))
+        .map_err(|_| FocusedLookupError)??;
     Ok(maybe_elem.map(|elem| {
         let monitor = monitor_for(&elem.rect);
         to_item(&elem, &monitor)
@@ -557,14 +708,16 @@ pub fn focused_checked() -> Result<Option<ScreenItem>, ()> {
 /// The element with keyboard focus. `value` is never returned for password fields.
 pub fn focused() -> Option<ScreenItem> {
     let (tx, rx) = channel();
-    UIA_POOL.submit(move || {
+    if !UIA_POOL.submit(move || {
         let found = uia::with(|ctx| {
             ctx.set_timeouts(400);
             ctx.focused()
         })
         .flatten();
         let _ = tx.send(found);
-    });
+    }) {
+        return None;
+    }
     let elem = rx.recv_timeout(Duration::from_millis(450)).ok().flatten()?;
     let monitor = monitor_for(&elem.rect);
     let mut item = to_item(&elem, &monitor);
@@ -585,12 +738,20 @@ mod tests {
     fn el(name: &str, role: &'static str, x: i32, y: i32, w: u32, h: u32) -> Elem {
         Elem {
             name: name.into(),
+            automation_id: String::new(),
             role,
             rect: Rect::new(x, y, w, h),
             source: Source::Uia,
             enabled: true,
+            offscreen: false,
             editable: matches!(role, "edit" | "combobox"),
             password: false,
+            can_invoke: false,
+            can_toggle: false,
+            can_scroll: false,
+            can_value: false,
+            toggle_state: None,
+            scroll_v_percent: None,
             value: None,
             words: Vec::new(),
         }
@@ -601,12 +762,20 @@ mod tests {
         let rect = words.iter().skip(1).fold(words[0].1, |a, (_, r)| a.union(r));
         Elem {
             name: words.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(" "),
+            automation_id: String::new(),
             role: "text",
             rect,
             source: Source::Ocr,
             enabled: true,
+            offscreen: false,
             editable: false,
             password: false,
+            can_invoke: false,
+            can_toggle: false,
+            can_scroll: false,
+            can_value: false,
+            toggle_state: None,
+            scroll_v_percent: None,
             value: None,
             words,
         }

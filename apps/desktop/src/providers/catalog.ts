@@ -194,18 +194,28 @@ export const CATALOG: Record<ProviderId, ProviderInfo> = {
   },
 };
 
+/** Default OpenAI model used for ChatGPT OAuth (cascade) sessions. */
+export function defaultChatGptModel(): string {
+  return CATALOG.openai.models.find((m) => m.mode === "cascade")?.id ?? "gpt-6.1-terra";
+}
+
 /** The model in use. Unknown ids (typed by hand or listed by the API) are kept. */
 export function activeModel(config: AppConfig): ModelInfo {
   const provider = CATALOG[config.provider];
-  const id = config.models[config.provider] || (config.provider === "openai" && config.openaiAuth === "chatgpt" ? "gpt-6.1-terra" : provider.defaultModel);
-  return (
-    provider.models.find((m) => m.id === id) ?? {
-      id,
-      label: id,
-      note: "",
-      mode: /live|realtime|native-audio/i.test(id) ? "realtime" : "cascade",
-    }
-  );
+  const chatgpt = config.provider === "openai" && config.openaiAuth === "chatgpt";
+  const id = chatgpt
+    ? config.openaiChatgptModel && isModelCompatibleWithAuth("openai", config.openaiChatgptModel, "chatgpt")
+      ? config.openaiChatgptModel
+      : defaultChatGptModel()
+    : config.models[config.provider] || provider.defaultModel;
+  const known = provider.models.find((m) => m.id === id);
+  if (known) return chatgpt ? { ...known, mode: "cascade" } : known;
+  return {
+    id,
+    label: id,
+    note: "",
+    mode: chatgpt ? "cascade" : /live|realtime|native-audio/i.test(id) ? "realtime" : "cascade",
+  };
 }
 
 export function activeVoice(config: AppConfig): string | null {

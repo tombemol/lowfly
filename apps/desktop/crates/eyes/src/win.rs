@@ -1,8 +1,10 @@
 //! Small Win32 helpers: threads, top-level windows.
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use std::cell::Cell;
+
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, S_FALSE, S_OK};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -21,11 +23,43 @@ pub(crate) fn dpi_aware() {
     }
 }
 
-pub(crate) fn init_thread() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+thread_local! {
+    static COM_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Balances `CoInitializeEx` with `CoUninitialize` on drop, calling `CoInitializeEx` at most once per thread.
+pub(crate) struct ComGuard {
+    owns: bool,
+}
+
+impl ComGuard {
+    pub(crate) fn init_mta() -> Self {
+        dpi_aware();
+        let owns = COM_ACTIVE.with(|active| {
+            if active.get() {
+                return false;
+            }
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            if hr == S_OK || hr == S_FALSE {
+                active.set(true);
+                true
+            } else {
+                false
+            }
+        });
+        Self { owns }
     }
-    dpi_aware();
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.owns {
+            COM_ACTIVE.with(|active| active.set(false));
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
 }
 
 pub(crate) fn rect_from(r: RECT) -> Option<Rect> {

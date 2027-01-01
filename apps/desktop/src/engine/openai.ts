@@ -1,14 +1,28 @@
 // OpenAI Realtime (GA wire format). Compatible servers use the same class with another URL.
-import type { Brain, BrainEvents, BrainOptions, ProviderId, SocketHandle, WsEvent } from "../shared/types.ts";
+import type { Brain, BrainEvents, BrainOptions, ProviderId, SocketHandle, ToolCall, WsEvent } from "../shared/types.ts";
 import { activeModel, CATALOG } from "../providers/catalog.ts";
 import { base64ToPcm, pcmToBase64 } from "./pcm.ts";
 
 type Json = Record<string, unknown>;
+type EventsExt = BrainEvents & { reconnecting?: () => void; resumed?: () => void };
 const record = (value: unknown): Json => (value && typeof value === "object" ? (value as Json) : {});
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
 
 const MAX_RECONNECTS = 3;
+const MAX_CALLED = 256;
+
+function parseStrictArgs(raw: string): Json | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Json) : null;
+}
 
 export function openAiSession(options: BrainOptions): Json {
   const textOnly = options.config.responseMode === "text";
@@ -86,6 +100,7 @@ export function openAiFailure(name: string, detail: string, status?: number | nu
 
 export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId }): Brain {
   const { events, net, provider } = options;
+  const eventsExt = events as EventsExt;
   const name = CATALOG[provider]?.name ?? "OpenAI";
   const base = (options.endpoint || CATALOG[provider]?.endpoint || "https://api.openai.com/v1")
     .replace(/^http/, "ws")
@@ -95,6 +110,8 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
   let socket: SocketHandle | null = null;
   let generation = 0;
   let ready = false;
+  let begun = false;
+  let reconnecting = false;
   let closed = false;
   let reconnects = 0;
   /** The session as this server accepts it: refused optional fields are taken out once and stay out. */
@@ -115,6 +132,19 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
   let modelText = "";
   const called = new Set<string>();
   const open = new Set<string>();
+  const pendingCalls: ToolCall[] = [];
+  const rejectedCalls: { id: string; name: string }[] = [];
+
+  const rememberCalled = (id: string): boolean => {
+    if (called.has(id)) return false;
+    called.add(id);
+    while (called.size > MAX_CALLED) {
+      const oldest = called.values().next().value;
+      if (oldest === undefined) break;
+      called.delete(oldest);
+    }
+    return true;
+  };
 
   const push = (message: Json) => {
     if (socket) socket.send(JSON.stringify(message));
@@ -151,10 +181,14 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
         return;
       case "session.updated":
         if (!ready) {
+          const wasReconnecting = reconnecting;
           ready = true;
+          begun = true;
+          reconnecting = false;
           reconnects = 0;
           if (lastFrame) showFrame(lastFrame);
           events.ready();
+          if (wasReconnecting) eventsExt.resumed?.();
         }
         return;
       case "input_audio_buffer.speech_started":
@@ -187,6 +221,8 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
       case "response.created":
         responding = true;
         modelText = "";
+        pendingCalls.length = 0;
+        rejectedCalls.length = 0;
         return;
       case "response.output_audio.delta": {
         // The rest of an answer the user talked over.
@@ -195,7 +231,7 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
         const item = text(message.item_id);
         if (speaking?.item !== item) speaking = { item, startedAt: Date.now(), ms: 0 };
         speaking.ms += pcm.length / 24;
-        events.audio(pcm);
+        (events.audio as (pcm: Int16Array, itemId?: string) => void)(pcm, item || undefined);
         return;
       }
       case "response.output_audio_transcript.delta":
@@ -210,16 +246,14 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
       case "response.output_item.done": {
         const item = record(message.item);
         const id = text(item.call_id);
-        if (text(item.type) !== "function_call" || !id || called.has(id)) return;
-        called.add(id);
-        open.add(id);
-        let args: Json = {};
-        try {
-          args = record(JSON.parse(text(item.arguments) || "{}"));
-        } catch {
-          // The tool layer answers an unusable call with a clear message.
+        const fnName = text(item.name);
+        if (text(item.type) !== "function_call" || !id || !rememberCalled(id)) return;
+        const args = parseStrictArgs(text(item.arguments));
+        if (!fnName || args === null) {
+          rejectedCalls.push({ id, name: fnName });
+          return;
         }
-        events.toolCalls([{ id, name: text(item.name), args }]);
+        pendingCalls.push({ id, name: fnName, args });
         return;
       }
       case "response.done": {
@@ -227,6 +261,8 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
         const response = record(message.response);
         usage(record(response.usage));
         const status = text(response.status);
+        const buffered = pendingCalls.splice(0);
+        const rejected = rejectedCalls.splice(0);
         if (status === "failed") {
           const problem = record(record(response.status_details).error);
           const [message_, info] = openAiFailure(name, `${text(problem.code)} ${text(problem.message)}`);
@@ -236,9 +272,31 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
             return;
           }
         }
+        if (status === "completed") {
+          for (const bad of rejected) {
+            push({
+              type: "conversation.item.create",
+              item: {
+                type: "function_call_output",
+                call_id: bad.id,
+                output: JSON.stringify({
+                  ok: false,
+                  reason_code: "malformed_arguments",
+                  detail: "Malformed tool call arguments: expected a valid JSON object.",
+                }),
+              },
+            });
+          }
+          if (buffered.length > 0) {
+            for (const call of buffered) open.add(call.id);
+            events.toolCalls(buffered);
+          } else if (rejected.length > 0) {
+            wantsResponse = true;
+          }
+        }
         if (wantsResponse) {
           wantsResponse = false;
-          respond();
+          if (!open.size) respond();
         } else if (!open.size) events.turnEnd();
         return;
       }
@@ -303,24 +361,31 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
   }
 
   function lost(detail: string, status?: number | null) {
-    const wasReady = ready;
     ready = false;
     responding = false;
     wantsResponse = false;
     speaking = null;
     socket = null;
     screens.length = 0;
+    pendingCalls.length = 0;
+    rejectedCalls.length = 0;
     if (open.size) {
       events.toolCancelled([...open]);
       open.clear();
     }
+    if (begun) options.onDisconnect?.(status ? "error" : "socket_closed");
     const [message, info] = openAiFailure(name, detail, status);
-    if (info.retryable && wasReady && reconnects < MAX_RECONNECTS) {
+    if (info.retryable && begun && reconnects < MAX_RECONNECTS) {
+      if (!reconnecting) {
+        reconnecting = true;
+        eventsExt.reconnecting?.();
+      }
       reconnects += 1;
       setTimeout(() => !closed && void dial(), 300 * 2 ** (reconnects - 1));
       return;
     }
     closed = true;
+    reconnecting = false;
     events.failed(message, { ...info, detail: `${status ?? ""} ${detail}`.trim() });
   }
 
@@ -400,7 +465,12 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
     close() {
       closed = true;
       ready = false;
+      reconnecting = false;
       generation += 1;
+      pendingCalls.length = 0;
+      rejectedCalls.length = 0;
+      open.clear();
+      called.clear();
       socket?.close();
       socket = null;
     },

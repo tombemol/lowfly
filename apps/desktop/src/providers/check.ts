@@ -24,6 +24,33 @@ function fail(message: string): CheckResult {
   return { ok: false, message, models: [] };
 }
 
+function isHttpOk(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
+function hasValidJsonBody(body: string, allowSse = false): boolean {
+  const trimmed = body.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed !== null && typeof parsed === "object";
+  } catch {
+    if (!allowSse) return false;
+  }
+  for (const line of trimmed.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") continue;
+    try {
+      const parsed: unknown = JSON.parse(payload);
+      if (parsed !== null && typeof parsed === "object") return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function baseUrl(provider: ProviderId, config: AppConfig): string {
   return (config.endpoints[provider]?.trim() || CATALOG[provider].endpoint).replace(/\/+$/, "");
 }
@@ -87,15 +114,27 @@ export async function checkProvider(net: Net, provider: ProviderId, config: AppC
     // OpenRouter lists models without a key, so the key is checked on its own endpoint first.
     if (provider === "openrouter") {
       const auth = await net.request({ url: `${base}/key`, headers: { authorization: "Bearer {{key:openrouter}}" }, timeoutMs: 15000 });
-      if (auth.status >= 400) return fail(explainHttp(provider, auth.status, auth.body).message);
+      if (!isHttpOk(auth.status)) {
+        if (auth.status >= 400) return fail(explainHttp(provider, auth.status, auth.body).message);
+        return fail(`${base} respondeu com redirecionamento ou status inesperado (HTTP ${auth.status}). Confira o endereço em Configurações.`);
+      }
+      if (!hasValidJsonBody(auth.body)) {
+        return fail(`${base} respondeu sem um JSON válido ao verificar a chave. Confira o endereço em Configurações.`);
+      }
     }
     const chatgpt = provider === "openai" && config.openaiAuth === "chatgpt";
     const res = await net.request(listRequest(provider, base, chatgpt));
-    if (res.status >= 400) {
-      if (provider === "custom" && (res.status === 404 || res.status === 405)) {
-        return fail(`Este endereço respondeu, mas não tem a lista de modelos (erro ${res.status}). Ele costuma terminar em /v1.`);
+    if (!isHttpOk(res.status)) {
+      if (res.status >= 400) {
+        if (provider === "custom" && (res.status === 404 || res.status === 405)) {
+          return fail(`Este endereço respondeu, mas não tem a lista de modelos (erro ${res.status}). Ele costuma terminar em /v1.`);
+        }
+        return fail(explainHttp(provider, res.status, res.body).message);
       }
-      return fail(explainHttp(provider, res.status, res.body).message);
+      return fail(`${base} respondeu com redirecionamento ou status inesperado (HTTP ${res.status}). Confira o endereço em Configurações.`);
+    }
+    if (!res.body.trim()) {
+      return fail(`${base} respondeu, mas não parece uma API de modelos. Confira o endereço, ele costuma terminar em /v1.`);
     }
     const listed = parseIds(provider, res.body, chatgpt);
     if (!listed) {
@@ -108,6 +147,7 @@ export async function checkProvider(net: Net, provider: ProviderId, config: AppC
       }
       return fail(`A chave funciona, mas ${info.name} não liberou nenhum modelo de conversa para ela.`);
     }
+    const stripLatest = (id: string) => (provider === "ollama" ? id.replace(/:latest$/, "") : id);
     const ids = new Set(usable.map((m) => m.id));
     // Ollama lists "qwen4:latest" for the catalog's "qwen4".
     const has = (id: string) => ids.has(id) || ids.has(`${id}:latest`);
@@ -125,7 +165,10 @@ export async function checkProvider(net: Net, provider: ProviderId, config: AppC
     const message = chatgpt ? "Conectado com sua conta ChatGPT." : info.needsKey
       ? `Chave funcionando. ${count} ${count === 1 ? "modelo disponível" : "modelos disponíveis"}.`
       : `Conectado. ${count} ${count === 1 ? "modelo disponível" : "modelos disponíveis"}.`;
-    return { ok: true, message, models: [...fromCatalog, ...others], activeListed: listed.some((m) => m.id === activeModel(config).id) };
+    const activeId = activeModel(config).id;
+    const normalizedUsableIds = new Set(usable.map((m) => stripLatest(m.id)));
+    const activeListed = Boolean(activeId) && normalizedUsableIds.has(stripLatest(activeId));
+    return { ok: true, message, models: [...fromCatalog, ...others], activeListed };
   } catch (error) {
     return fail(explainThrown(provider, error, base).message);
   }
@@ -164,7 +207,13 @@ export async function probeActiveModel(net: Net, provider: ProviderId, config: A
   }
   try {
     const response = await net.request(request);
-    if (response.status >= 400) return done(false, explainHttp(provider, response.status, response.body).message);
+    if (!isHttpOk(response.status)) {
+      if (response.status >= 400) return done(false, explainHttp(provider, response.status, response.body).message);
+      return done(false, `O servidor respondeu com redirecionamento ou status inesperado (HTTP ${response.status}).`);
+    }
+    if (!hasValidJsonBody(response.body, provider === "openai" && config.openaiAuth === "chatgpt")) {
+      return done(false, "O servidor respondeu sem um JSON válido para o modelo.");
+    }
     return done(true, "Modelo respondeu ao ping curto.");
   } catch (error) {
     return done(false, explainThrown(provider, error, base).message);

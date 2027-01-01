@@ -1,48 +1,156 @@
 import { useEffect, useState } from "react";
-import { on } from "../shared/bridge.ts";
 import { activeModel, CATALOG } from "../providers/catalog.ts";
+import { on } from "../shared/bridge.ts";
+import { BrandMark } from "../shared/BrandMark.tsx";
+import { ToastStack } from "../shared/ToastStack.tsx";
+import { MemorySection } from "./MemorySection.tsx";
 import { ModelSection } from "./ModelSection.tsx";
-import { MemorySection, ReportsSection } from "./DataSections.tsx";
 import { Onboarding } from "./Onboarding.tsx";
-import { AboutSection, AppearanceSection, ControlSection, VoiceSection } from "./Sections.tsx";
+import { OverviewSection } from "./OverviewSection.tsx";
 import { keyStatus } from "./ProviderPicker.tsx";
-import { dismissSaveError, load, missingEar, refreshInfo, useStore } from "./store.ts";
-import { Icon, Status, type IconName } from "./ui.tsx";
+import { ReportsSection } from "./ReportsSection.tsx";
+import { RoutinesSection } from "./RoutinesSection.tsx";
+import { AboutSection, AppearanceSection, ControlSection, VoiceSection } from "./Sections.tsx";
+import { dismissToast, load, missingEar, refreshInfo, useStore } from "./store.ts";
+import { Icon, type IconName } from "./ui.tsx";
 
-const TABS = [
-  { id: "modelo", name: "Modelo e chave", icon: "key", view: ModelSection, aliases: ["model", "provider", "key", "chave", "settings"] },
-  { id: "voz", name: "Voz e microfone", icon: "mic", view: VoiceSection, aliases: ["voice", "mic", "microphone", "microfone", "audio"] },
-  { id: "controle", name: "Controle", icon: "pointer", view: ControlSection, aliases: ["control", "hotkey", "atalho"] },
-  { id: "memoria", name: "Memória (Obsidian)", icon: "book", view: MemorySection, aliases: ["memory", "obsidian", "vault"] },
-  { id: "relatorios", name: "Relatórios", icon: "report", view: ReportsSection, aliases: ["reports", "report", "historico"] },
-  { id: "aparencia", name: "Aparência", icon: "display", view: AppearanceSection, aliases: ["appearance", "aparência"] },
-  { id: "sobre", name: "Sobre", icon: "info", view: AboutSection, aliases: ["about"] },
-] as const satisfies { id: string; name: string; icon: IconName; view: () => React.ReactNode; aliases: string[] }[];
-type TabId = (typeof TABS)[number]["id"];
+export type SectionId =
+  | "inicio"
+  | "modelo"
+  | "voz"
+  | "rotinas"
+  | "controle"
+  | "memoria"
+  | "relatorios"
+  | "aparencia"
+  | "sobre";
 
-function LowFlyMark() {
-  return (
-    <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-      <rect x="0.5" y="0.5" width="23" height="23" rx="6" fill="#0e131b" stroke="rgba(255,255,255,0.12)" />
-      <path d="M3.8 14.4c.2 1.5 1.2 2.6 2.8 3.1M5.8 12.8c.4 2.4 2 4.1 4.4 4.8" fill="none" stroke="#ff7a3d" strokeWidth="1.5" strokeLinecap="round" />
-      <path d="M5.2 10.8 19 5.3l-5.6 13.5-2.7-5.9-5.5-2.1Z" fill="#ff5b14" />
-      <path d="m10.7 12.9 8.3-7.6-5.6 13.5-2.7-5.9Z" fill="#d94306" />
-    </svg>
-  );
+interface TabDef {
+  id: SectionId;
+  name: string;
+  subtitle: string;
+  icon: IconName;
+  group: "principal" | "sistema";
+  aliases: readonly string[];
 }
 
-function findTab(name: string | null | undefined): TabId | null {
+const TABS: readonly TabDef[] = [
+  {
+    id: "inicio",
+    name: "Início",
+    subtitle: "Status geral, latência e atalhos rápidos do LowFly.",
+    icon: "home",
+    group: "principal",
+    aliases: ["home", "overview", "dashboard", "start"],
+  },
+  {
+    id: "modelo",
+    name: "Modelo",
+    subtitle: "Provedor, conta, chaves de API e diagnóstico do modelo ativo.",
+    icon: "key",
+    group: "principal",
+    aliases: ["ia", "ai", "model", "provider", "key", "chave", "settings"],
+  },
+  {
+    id: "voz",
+    name: "Voz & Ditado",
+    subtitle: "Microfone, voz neural, ditado rápido e personalidade.",
+    icon: "mic",
+    group: "principal",
+    aliases: ["voice", "mic", "microphone", "microfone", "audio", "dictation", "ditado"],
+  },
+  {
+    id: "rotinas",
+    name: "Rotinas & Apps",
+    subtitle: "Comandos rápidos por voz e regras por aplicativo.",
+    icon: "zap",
+    group: "principal",
+    aliases: ["routines", "routine", "apps", "rules", "regras"],
+  },
+  {
+    id: "controle",
+    name: "Controle",
+    subtitle: "Atalhos globais, segurança de ações e comportamento no Windows.",
+    icon: "pointer",
+    group: "sistema",
+    aliases: ["control", "hotkey", "atalho", "keyboard", "teclado"],
+  },
+  {
+    id: "memoria",
+    name: "Memória",
+    subtitle: "Notas locais persistentes e integração com a Vault do Obsidian.",
+    icon: "book",
+    group: "sistema",
+    aliases: ["memory", "obsidian", "vault"],
+  },
+  {
+    id: "relatorios",
+    name: "Relatórios",
+    subtitle: "Latência p50/p95, atritos detectados e histórico de sessões.",
+    icon: "chart",
+    group: "sistema",
+    aliases: ["reports", "report", "historico", "history", "perf", "performance"],
+  },
+  {
+    id: "aparencia",
+    name: "Aparência",
+    subtitle: "Tema, densidade, contraste e posição da barra flutuante.",
+    icon: "palette",
+    group: "sistema",
+    aliases: ["appearance", "aparência", "theme", "tema"],
+  },
+  {
+    id: "sobre",
+    name: "Sobre",
+    subtitle: "Versão do aplicativo, atalhos úteis e diagnóstico local.",
+    icon: "info",
+    group: "sistema",
+    aliases: ["about"],
+  },
+];
+
+function findTab(name: string | null | undefined): SectionId | null {
   const wanted = name?.trim().toLowerCase();
-  return TABS.find((tab) => tab.id === wanted || (tab.aliases as readonly string[]).includes(wanted ?? ""))?.id ?? null;
+  if (!wanted) return null;
+  return TABS.find((tab) => tab.id === wanted || tab.aliases.includes(wanted))?.id ?? null;
+}
+
+function renderSection(tab: SectionId, onNavigate: (next: SectionId) => void) {
+  switch (tab) {
+    case "inicio":
+      return <OverviewSection onNavigate={onNavigate} />;
+    case "modelo":
+      return <ModelSection />;
+    case "voz":
+      return <VoiceSection />;
+    case "rotinas":
+      return <RoutinesSection />;
+    case "controle":
+      return <ControlSection />;
+    case "memoria":
+      return <MemorySection />;
+    case "relatorios":
+      return <ReportsSection onNavigate={onNavigate} />;
+    case "aparencia":
+      return <AppearanceSection />;
+    case "sobre":
+      return <AboutSection />;
+  }
 }
 
 export function App() {
-  const { config, secrets, loadError, saveError } = useStore();
-  const [tab, setTab] = useState<TabId>(() => findTab(new URLSearchParams(location.search).get("tab")) ?? "modelo");
+  const { config, secrets, loadError, toasts } = useStore();
+  const [tab, setTab] = useState<SectionId>(
+    () => findTab(new URLSearchParams(location.search).get("tab")) ?? "inicio",
+  );
+  const forceOnboarding = new URLSearchParams(location.search).has("onboarding");
 
   useEffect(() => {
-    const off = on("settings-tab", (name) => setTab((current) => findTab(name) ?? current));
-    // The hotkey may have been taken or freed while this window was in the background.
+    const off = on("settings-tab", (name) => {
+      const target = findTab(name);
+      if (target) setTab(target);
+    });
+    // The hotkey or guard status may have changed while this window was in the background.
     const focus = () => void refreshInfo();
     window.addEventListener("focus", focus);
     return () => {
@@ -57,65 +165,115 @@ export function App() {
         <h1>Não consegui abrir as configurações</h1>
         <p className="hint">{loadError}</p>
         <button type="button" className="primary" onClick={() => void load()}>Tentar de novo</button>
+        <ToastStack items={toasts} onDismiss={dismissToast} />
       </main>
     );
   }
   if (!config || !secrets) return <main className="blank" aria-busy="true" />;
 
-  const banner = saveError && (
-    <div className="banner">
-      <Status tone="bad" live>{saveError}</Status>
-      <button type="button" className="link" onClick={dismissSaveError}>Fechar</button>
-    </div>
-  );
-  if (!config.onboarded) return <><Onboarding />{banner}</>;
+  if (!config.onboarded || forceOnboarding) {
+    return (
+      <>
+        <Onboarding />
+        <ToastStack items={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
 
-  const current = TABS.find((t) => t.id === tab)!;
-  const View = current.view;
+  const current = TABS.find((entry) => entry.id === tab) ?? TABS[0]!;
+  const principal = TABS.filter((entry) => entry.group === "principal");
+  const sistema = TABS.filter((entry) => entry.group === "sistema");
+
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className="brand"><LowFlyMark /><span>LowFly</span></div>
+        <div className="brand" title="LowFly Mission Control">
+          <BrandMark size={22} />
+          <span className="brand-name">LowFly</span>
+          <span className="brand-tag">v2</span>
+        </div>
+
         <nav aria-label="Configurações">
-          <p className="nav-group">Configurações</p>
-          {TABS.filter((t) => t.id !== "memoria" && t.id !== "relatorios").map((t) => (
-            <button key={t.id} type="button" aria-current={t.id === tab ? "page" : undefined} onClick={() => setTab(t.id)}>
-              <Icon name={t.icon} />{t.name}
+          <p className="nav-group">Principal</p>
+          {principal.map((entry) => (
+            <button
+              key={entry.id}
+              type="button"
+              aria-current={entry.id === tab ? "page" : undefined}
+              aria-label={entry.name}
+              title={entry.name}
+              onClick={() => setTab(entry.id)}
+            >
+              <Icon name={entry.icon} size={18} />
+              <span className="nav-label">{entry.name}</span>
             </button>
           ))}
-          <p className="nav-group">Dados</p>
-          {TABS.filter((t) => t.id === "memoria" || t.id === "relatorios").map((t) => (
-            <button key={t.id} type="button" aria-current={t.id === tab ? "page" : undefined} onClick={() => setTab(t.id)}>
-              <Icon name={t.icon} />{t.name}
+
+          <p className="nav-group">Sistema</p>
+          {sistema.map((entry) => (
+            <button
+              key={entry.id}
+              type="button"
+              aria-current={entry.id === tab ? "page" : undefined}
+              aria-label={entry.name}
+              title={entry.name}
+              onClick={() => setTab(entry.id)}
+            >
+              <Icon name={entry.icon} size={18} />
+              <span className="nav-label">{entry.name}</span>
             </button>
           ))}
         </nav>
-        {tab === "modelo"
-          ? <p className="sidebar-note">Tudo é salvo na hora.</p>
-          : <InUseCard onOpen={() => setTab("modelo")} />}
+
+        <LiveStatusPill onOpen={() => setTab("modelo")} />
       </aside>
+
       <main className="page" key={tab}>
-        <header className="page-head"><h1>{current.name}</h1></header>
-        <View />
+        <header className="page-head">
+          <h1>{current.name}</h1>
+          <p className="lead">{current.subtitle}</p>
+        </header>
+        {renderSection(tab, setTab)}
       </main>
-      {banner}
+
+      <ToastStack items={toasts} onDismiss={dismissToast} />
     </div>
   );
 }
 
-/** On every other tab: which model is in use, one click away from changing it. */
-function InUseCard({ onOpen }: { onOpen: () => void }) {
+/** Persistent footer pill showing active provider/model health without mutating status objects. */
+function LiveStatusPill({ onOpen }: { onOpen: () => void }) {
   const state = useStore();
-  const provider = CATALOG[state.config!.provider];
-  const status = keyStatus(state, provider);
-  if (status.tone === "ok" && missingEar(state)) Object.assign(status, { tone: "bad", text: "Falta uma chave de voz" });
-  const model = activeModel(state.config!);
+  const config = state.config!;
+  const provider = CATALOG[config.provider];
+  const baseStatus = keyStatus(state, provider);
+  const status =
+    baseStatus.tone === "ok" && missingEar(state)
+      ? { tone: "bad" as const, text: "Falta voz" }
+      : state.guard?.lastError
+        ? { tone: "bad" as const, text: "Erro no guard" }
+        : baseStatus;
+  const model = activeModel(config);
+  const label = model.label || "Sem modelo";
+  const statusText = status.tone === "ok" || !status.text ? provider.name : status.text;
+
   return (
-    <button type="button" className="in-use-card" onClick={onOpen}>
-      <span className="eyebrow">Em uso agora</span>
-      <strong>{model.label || "Falta escolher o modelo"}</strong>
-      <span className={`provider-status ${status.tone}`}><i aria-hidden="true" />{status.tone === "ok" || !status.text ? provider.name : status.text}</span>
-      <span className="in-use-change">Trocar modelo</span>
+    <button
+      type="button"
+      className="in-use-card"
+      title={`${label} — ${statusText}`}
+      aria-label={`Modelo ativo: ${label}. Status: ${statusText}. Abrir configurações de modelo.`}
+      onClick={onOpen}
+    >
+      <span className={`live-dot ${status.tone}`} aria-hidden="true" />
+      <span className="in-use-body">
+        <span className="eyebrow">Em uso agora</span>
+        <strong>{label}</strong>
+        <span className={`provider-status ${status.tone}`}>
+          <i aria-hidden="true" />
+          {statusText}
+        </span>
+      </span>
     </button>
   );
 }

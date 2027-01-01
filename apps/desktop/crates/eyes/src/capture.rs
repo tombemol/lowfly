@@ -1,17 +1,24 @@
 //! Monitor capture (GDI BitBlt of the composed desktop), downscale, JPEG, hash, settle detection.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use fast_image_resize as fir;
-use windows::Win32::Foundation::{LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
 };
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CURSOR_SHOWING, CURSORINFO, DispatchMessageW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
+    EVENT_SYSTEM_FOREGROUND, GetCursorInfo, GetMessageW, GetWindowThreadProcessId, MSG, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+};
 use windows::core::BOOL;
 
 use crate::{EyesError, Frame, Monitor, Rect, Result, win};
@@ -94,10 +101,54 @@ pub(crate) fn monitor_for(rect: &Rect) -> Monitor {
         .unwrap_or_else(fallback_monitor)
 }
 
+struct ScreenDc(HDC);
+
+impl ScreenDc {
+    fn get() -> Result<Self> {
+        let dc = unsafe { GetDC(None) };
+        if dc.is_invalid() {
+            return Err(EyesError::Capture("sem contexto gráfico".into()));
+        }
+        Ok(Self(dc))
+    }
+}
+
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseDC(None, self.0);
+        }
+    }
+}
+
+struct MemDc(HDC);
+
+impl Drop for MemDc {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+struct Bitmap(HBITMAP);
+
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(self.0.into());
+            }
+        }
+    }
+}
+
 /// A reusable top-down 32-bit DIB section selected into a memory DC.
 struct Surface {
-    mem: HDC,
-    bitmap: HBITMAP,
+    _bitmap: Bitmap,
+    mem: MemDc,
     old: HGDIOBJ,
     bits: *mut u8,
     width: u32,
@@ -107,12 +158,13 @@ struct Surface {
 impl Surface {
     fn new(width: u32, height: u32) -> Result<Self> {
         unsafe {
-            let screen = GetDC(None);
-            let mem = CreateCompatibleDC(Some(screen));
-            ReleaseDC(None, screen);
-            if mem.is_invalid() {
+            let screen = ScreenDc::get()?;
+            let mem_raw = CreateCompatibleDC(Some(screen.0));
+            drop(screen);
+            if mem_raw.is_invalid() {
                 return Err(EyesError::Capture("sem contexto gráfico".into()));
             }
+            let mem = MemDc(mem_raw);
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -126,15 +178,21 @@ impl Surface {
                 ..Default::default()
             };
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let bitmap = match CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(b) if !bits.is_null() => b,
-                _ => {
-                    let _ = DeleteDC(mem);
-                    return Err(EyesError::Capture("sem memória para a imagem".into()));
-                }
-            };
-            let old = SelectObject(mem, bitmap.into());
-            Ok(Self { mem, bitmap, old, bits: bits as *mut u8, width, height })
+            let bitmap_raw = CreateDIBSection(Some(mem.0), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                .map_err(|_| EyesError::Capture("sem memória para a imagem".into()))?;
+            if bitmap_raw.is_invalid() {
+                return Err(EyesError::Capture("sem memória para a imagem".into()));
+            }
+            // Wrap immediately so `DeleteObject` runs even if `bits` is null or `SelectObject` fails.
+            let bitmap = Bitmap(bitmap_raw);
+            if bits.is_null() {
+                return Err(EyesError::Capture("sem memória para a imagem".into()));
+            }
+            let old = SelectObject(mem.0, bitmap.0.into());
+            if old.is_invalid() {
+                return Err(EyesError::Capture("falha ao selecionar o bitmap".into()));
+            }
+            Ok(Self { _bitmap: bitmap, mem, old, bits: bits as *mut u8, width, height })
         }
     }
 
@@ -145,10 +203,11 @@ impl Surface {
 
 impl Drop for Surface {
     fn drop(&mut self) {
+        // Restore old bitmap before `self.bitmap` and `self.mem` drop in field order.
         unsafe {
-            SelectObject(self.mem, self.old);
-            let _ = DeleteObject(self.bitmap.into());
-            let _ = DeleteDC(self.mem);
+            if !self.old.is_invalid() {
+                let _ = SelectObject(self.mem.0, self.old);
+            }
         }
     }
 }
@@ -170,27 +229,32 @@ pub(crate) fn with_grab<T>(rect: Rect, f: impl FnOnce(&[u8], u32, u32) -> T) -> 
             *slot = Some(Surface::new(rect.width, rect.height)?);
         }
         let surface = slot.as_ref().ok_or(EyesError::InvalidRect)?;
-        unsafe {
-            let screen = GetDC(None);
-            let done = BitBlt(
-                surface.mem,
+        let screen = ScreenDc::get()?;
+        let done = unsafe {
+            BitBlt(
+                surface.mem.0,
                 0,
                 0,
                 rect.width as i32,
                 rect.height as i32,
-                Some(screen),
+                Some(screen.0),
                 rect.x,
                 rect.y,
                 SRCCOPY,
-            );
-            ReleaseDC(None, screen);
-            if done.is_err() {
-                *slot = None;
-                return Err(EyesError::Capture("a tela está bloqueada ou protegida".into()));
-            }
+            )
+        };
+        drop(screen);
+        if done.is_err() {
+            *slot = None;
+            return Err(EyesError::Capture("a tela está bloqueada ou protegida".into()));
         }
         Ok(f(surface.pixels(), rect.width, rect.height))
     })
+}
+
+/// Grabs a desktop rectangle into an owned BGRA buffer for reuse across crops/OCR.
+pub(crate) fn grab_bgra(rect: Rect) -> Result<Vec<u8>> {
+    with_grab(rect, |px, _, _| px.to_vec())
 }
 
 fn luma(px: &[u8]) -> u32 {
@@ -375,6 +439,7 @@ fn put_pixel(bgra: &mut [u8], width: u32, height: u32, x: i32, y: i32, color: [u
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_rect_filled(bgra: &mut [u8], width: u32, height: u32, x: i32, y: i32, w: u32, h: u32, color: [u8; 3]) {
     if w == 0 || h == 0 || width == 0 || height == 0 {
         return;
@@ -393,6 +458,7 @@ fn draw_rect_filled(bgra: &mut [u8], width: u32, height: u32, x: i32, y: i32, w:
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_rect_outline(bgra: &mut [u8], width: u32, height: u32, x: i32, y: i32, w: u32, h: u32, color: [u8; 3]) {
     if w == 0 || h == 0 {
         return;
@@ -596,7 +662,18 @@ fn frame_sig_from(bgra: &[u8], width: u32, height: u32, hash: u64) -> FrameSig {
     }
 }
 
-fn encode_with_items(
+fn scaled_dims(rect: Rect, max_width: u32) -> (u32, u32) {
+    let max_width = max_width.clamp(64, 16384);
+    if rect.width > max_width {
+        let h = (rect.height as f64 * max_width as f64 / rect.width as f64).round().max(1.0) as u32;
+        (max_width, h)
+    } else {
+        (rect.width, rect.height)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_bgra_with_sig(
     bgra: &[u8],
     rect: Rect,
     monitor: Rect,
@@ -604,16 +681,10 @@ fn encode_with_items(
     quality: u8,
     grid: bool,
     items: &[crate::ScreenItem],
+    hash: u64,
+    sig: FrameSig,
 ) -> Result<(Vec<u8>, u32, u32, u64, FrameSig)> {
-    let hash = luma_hash(bgra, rect.width, rect.height);
-    let sig = frame_sig_from(bgra, rect.width, rect.height, hash);
-    let max_width = max_width.clamp(64, 16384);
-    let (out_w, out_h) = if rect.width > max_width {
-        let h = (rect.height as f64 * max_width as f64 / rect.width as f64).round().max(1.0) as u32;
-        (max_width, h)
-    } else {
-        (rect.width, rect.height)
-    };
+    let (out_w, out_h) = scaled_dims(rect, max_width);
     let mut small = if (out_w, out_h) == (rect.width, rect.height) {
         bgra.to_vec()
     } else {
@@ -636,6 +707,53 @@ fn encode_with_items(
         .encode(&small, out_w as u16, out_h as u16, jpeg_encoder::ColorType::Bgra)
         .map_err(|e| EyesError::Encode(e.to_string()))?;
     Ok((jpeg, out_w, out_h, hash, sig))
+}
+
+fn encode_with_items(
+    bgra: &[u8],
+    rect: Rect,
+    monitor: Rect,
+    max_width: u32,
+    quality: u8,
+    grid: bool,
+    items: &[crate::ScreenItem],
+) -> Result<(Vec<u8>, u32, u32, u64, FrameSig)> {
+    let hash = luma_hash(bgra, rect.width, rect.height);
+    let sig = frame_sig_from(bgra, rect.width, rect.height, hash);
+    encode_bgra_with_sig(bgra, rect, monitor, max_width, quality, grid, items, hash, sig)
+}
+
+/// Grabs BGRA once, computes `FrameSig`, and skips resize/JPEG encoding when `if_changed && !sig_changed`.
+/// When skipped, `frame.jpeg` is empty and the returned signature is `Some(sig)`.
+pub fn capture_monitor_if_changed(
+    monitor: &Monitor,
+    last_sig: Option<&FrameSig>,
+    max_width: u32,
+    quality: u8,
+    grid: bool,
+    if_changed: bool,
+) -> Result<(Frame, Option<FrameSig>)> {
+    let rect = monitor.rect();
+    with_grab(rect, |px, w, h| {
+        let hash = luma_hash(px, w, h);
+        let sig = frame_sig_from(px, w, h, hash);
+        if if_changed && last_sig.is_some_and(|prev| !sig_changed(prev, &sig)) {
+            let (width, height) = scaled_dims(rect, max_width);
+            let frame = Frame {
+                jpeg: Vec::new(),
+                width,
+                height,
+                monitor: monitor.clone(),
+                hash,
+                sig: Some(sig.clone()),
+            };
+            return Ok((frame, Some(sig)));
+        }
+        let (jpeg, width, height, hash, sig) =
+            encode_bgra_with_sig(px, rect, rect, max_width, quality, grid, &[], hash, sig)?;
+        let frame = Frame { jpeg, width, height, monitor: monitor.clone(), hash, sig: Some(sig.clone()) };
+        Ok((frame, Some(sig)))
+    })?
 }
 
 /// Captures a whole monitor, downscales it to at most `max_width` and draws the pointer.
@@ -728,6 +846,186 @@ fn nap(total: Duration, stop: &dyn Fn() -> bool) -> bool {
         }
         std::thread::sleep(left.min(Duration::from_millis(10)));
     }
+}
+
+struct EventSignal {
+    lock: Mutex<u64>,
+    cv: Condvar,
+}
+
+static WIN_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+static OWN_PID: AtomicU32 = AtomicU32::new(0);
+static WIN_EVENT_STARTED: Once = Once::new();
+static WIN_EVENT_SIGNAL: OnceLock<EventSignal> = OnceLock::new();
+
+struct HookGuard(Vec<HWINEVENTHOOK>);
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        for hook in self.0.drain(..) {
+            if !hook.is_invalid() {
+                unsafe {
+                    let _ = UnhookWinEvent(hook);
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if !matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_FOCUS | EVENT_OBJECT_SHOW | EVENT_OBJECT_LOCATIONCHANGE
+    ) {
+        return;
+    }
+    if !hwnd.0.is_null() {
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != 0 && pid == OWN_PID.load(Ordering::Relaxed) {
+            return;
+        }
+    }
+    let seq = WIN_EVENT_SEQ.fetch_add(1, Ordering::Release).wrapping_add(1);
+    if let Some(signal) = WIN_EVENT_SIGNAL.get() {
+        let mut guard = signal.lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = seq;
+        signal.cv.notify_all();
+    }
+}
+
+fn ensure_win_event_monitor() {
+    let _ = WIN_EVENT_SIGNAL.get_or_init(|| EventSignal { lock: Mutex::new(0), cv: Condvar::new() });
+    WIN_EVENT_STARTED.call_once(|| {
+        OWN_PID.store(std::process::id(), Ordering::Relaxed);
+        let _ = std::thread::Builder::new().name("lowfly-winevent".into()).spawn(|| {
+            win::dpi_aware();
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            let events = [
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_OBJECT_FOCUS,
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_LOCATIONCHANGE,
+            ];
+            let mut hooks = HookGuard(Vec::with_capacity(events.len()));
+            for ev in events {
+                let hook = unsafe { SetWinEventHook(ev, ev, None, Some(win_event_proc), 0, 0, flags) };
+                if !hook.is_invalid() {
+                    hooks.0.push(hook);
+                }
+            }
+            if hooks.0.is_empty() {
+                return;
+            }
+            let mut msg = MSG::default();
+            loop {
+                let status = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
+                if status <= 0 {
+                    break;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+    });
+}
+
+/// Monotonic counter bumped by out-of-context WinEvent notifications from other processes.
+pub fn win_event_seq() -> u64 {
+    ensure_win_event_monitor();
+    WIN_EVENT_SEQ.load(Ordering::Acquire)
+}
+
+fn wait_for_event_or_timeout(seen_seq: u64, timeout: Duration, stop: &dyn Fn() -> bool) -> Option<u64> {
+    let end = Instant::now() + timeout;
+    let signal = WIN_EVENT_SIGNAL.get();
+    loop {
+        if stop() {
+            return None;
+        }
+        let cur = WIN_EVENT_SEQ.load(Ordering::Acquire);
+        if cur != seen_seq {
+            return Some(cur);
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Some(cur);
+        }
+        let slice = left.min(Duration::from_millis(12));
+        if let Some(sig) = signal {
+            let guard = sig.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == seen_seq {
+                let _ = sig.cv.wait_timeout(guard, slice);
+            }
+        } else {
+            std::thread::sleep(slice);
+        }
+    }
+}
+
+/// Like `wait_settled_after`, but wakes immediately when `win_event_seq()` advances before checking `sig_changed`,
+/// with fast polling fallback and early return on `!saw_change`.
+pub fn wait_settled_events(
+    monitor: &Monitor,
+    before: Option<&FrameSig>,
+    min: Duration,
+    wait_change: Duration,
+    max: Duration,
+    stop: &dyn Fn() -> bool,
+) -> bool {
+    ensure_win_event_monitor();
+    const GAP: Duration = Duration::from_millis(60);
+    let poll_gap = if wait_change >= Duration::from_millis(500) { Duration::from_millis(120) } else { GAP };
+    let start = Instant::now();
+    if let Some(before) = before
+        && !wait_change.is_zero()
+    {
+        let deadline = start + wait_change.min(max);
+        let mut saw_change = false;
+        loop {
+            if stop() {
+                return false;
+            }
+            let poll_start = Instant::now();
+            let seen_seq = WIN_EVENT_SEQ.load(Ordering::Acquire);
+            if let Ok(sig) = frame_sig(monitor)
+                && sig_changed(before, &sig)
+            {
+                saw_change = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            let wait = poll_gap.saturating_sub(poll_start.elapsed()).max(Duration::from_millis(8));
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if wait_for_event_or_timeout(seen_seq, wait.min(left), stop).is_none() {
+                return false;
+            }
+        }
+        if stop() {
+            return false;
+        }
+        if !saw_change {
+            return true;
+        }
+    }
+    wait_settled_from(monitor, start, min, max, stop)
 }
 
 /// Waits briefly for an initial visible change (relative to `before`), then waits until the
@@ -956,7 +1254,7 @@ mod tests {
         draw_badge(&mut img, w, h, w as i32 - 1, h as i32 - 1, "27");
         draw_badge(&mut img, w, h, -20, -20, "3");
         draw_badge(&mut img, w, h, w as i32 + 10, h as i32 + 10, "4");
-        assert!(img.chunks_exact(4).any(|px| px[..3] == [20, 91, 255]));
+        assert!(img.as_chunks::<4>().0.iter().any(|px| px[..3] == [20, 91, 255]));
     }
 
     #[test]

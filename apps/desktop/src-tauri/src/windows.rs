@@ -1,7 +1,7 @@
 //! The three windows. Styles and positions go through Win32 directly: tao rewrites extended styles when it
 //! changes its own flags, and SetWindowPos moves and resizes in one step (no flicker).
 use std::{
-    sync::{Mutex, OnceLock, atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering}},
+    sync::{Mutex, OnceLock, atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering}},
     time::Duration,
 };
 use tauri::{
@@ -26,7 +26,7 @@ use windows::{
     core::w,
 };
 
-use crate::{Shell, config::HudPosition, log, win32::{self, MonitorBox}};
+use crate::{Shell, config::{HudPosition, ThemeMode}, log, win32::{self, MonitorBox}};
 
 pub struct Layout {
     /// Logical size of the pill.
@@ -36,17 +36,19 @@ pub struct Layout {
     aside: AtomicBool,
     previous: AtomicIsize,
     overlay: Mutex<Option<MonitorBox>>,
+    overlay_gen: AtomicU64,
     settings_tab: Mutex<Option<String>>,
 }
 
 impl Default for Layout {
     fn default() -> Self {
         Self {
-            hud: Mutex::new((420.0, 72.0)),
+            hud: Mutex::new((460.0, 80.0)),
             typing: AtomicBool::new(false),
             aside: AtomicBool::new(false),
             previous: AtomicIsize::new(0),
             overlay: Mutex::new(None),
+            overlay_gen: AtomicU64::new(0),
             settings_tab: Mutex::new(None),
         }
     }
@@ -73,6 +75,22 @@ fn browser_args() -> String {
     args
 }
 
+fn is_trusted_origin(url: &url::Url) -> bool {
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" => {
+            if url.host_str() == Some("tauri.localhost") {
+                true
+            } else if cfg!(debug_assertions) {
+                matches!(url.host_str(), Some("127.0.0.1" | "localhost")) && url.port() == Some(1420)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 fn builder<'a>(
     app: &'a AppHandle,
     label: &str,
@@ -82,9 +100,15 @@ fn builder<'a>(
         .title("LowFly")
         .additional_browser_args(&browser_args())
         .disable_drag_drop_handler()
-        .on_permission_request(|_, kind| match kind {
-            PermissionKind::Microphone | PermissionKind::Autoplay => PermissionResponse::Allow,
-            _ => PermissionResponse::Default,
+        .on_permission_request(|webview, kind| {
+            let trusted = webview.url().is_ok_and(|url| is_trusted_origin(&url));
+            if !trusted {
+                return PermissionResponse::Deny;
+            }
+            match kind {
+                PermissionKind::Microphone | PermissionKind::Autoplay => PermissionResponse::Allow,
+                _ => PermissionResponse::Default,
+            }
         })
 }
 
@@ -106,7 +130,7 @@ fn floating<'a>(app: &'a AppHandle, label: &str, page: &str) -> WebviewWindowBui
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
-    let hud = floating(app, "hud", "hud.html").inner_size(420.0, 72.0).build()?;
+    let hud = floating(app, "hud", "hud.html").inner_size(460.0, 80.0).build()?;
     let hwnd = hud.hwnd()?;
     float_styles(hwnd, false);
     unsafe {
@@ -160,6 +184,20 @@ unsafe extern "system" fn no_activate(
     }
 }
 
+fn protect_capture(hwnd: HWND) {
+    unsafe {
+        // Tests need to photograph windows (debug builds only).
+        if cfg!(debug_assertions)
+            && std::env::var_os("LOWFLY_DEBUG_PORT").is_some()
+            && std::env::var_os("LOWFLY_CAPTURABLE").is_some()
+        {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        } else if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+            log::warn(format!("window is visible to capture: {e}"));
+        }
+    }
+}
+
 fn float_styles(hwnd: HWND, focusable: bool) {
     unsafe {
         let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -174,16 +212,8 @@ fn float_styles(hwnd: HWND, focusable: bool) {
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
             let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
         }
-        // Tests need to photograph the pill and the overlay (debug builds only).
-        if cfg!(debug_assertions)
-            && std::env::var_os("LOWFLY_DEBUG_PORT").is_some()
-            && std::env::var_os("LOWFLY_CAPTURABLE").is_some()
-        {
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
-        } else if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
-            log::warn(format!("window is visible to capture: {e}"));
-        }
     }
+    protect_capture(hwnd);
 }
 
 fn show(hwnd: HWND) {
@@ -291,11 +321,28 @@ pub fn sync_overlay(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let shell = handle.state::<Shell>();
+        let generation = shell.layout.overlay_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let Some(hwnd) = hwnd_of(&handle, "overlay") else { return };
         let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
         if !shell.active.load(Ordering::SeqCst) || !shell.config().glow {
             if visible {
-                hide(hwnd);
+                let delayed = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(180));
+                    let inner = delayed.clone();
+                    let _ = delayed.run_on_main_thread(move || {
+                        let shell = inner.state::<Shell>();
+                        if shell.layout.overlay_gen.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
+                        if shell.active.load(Ordering::SeqCst) && shell.config().glow {
+                            return;
+                        }
+                        if let Some(hwnd) = hwnd_of(&inner, "overlay") {
+                            hide(hwnd);
+                        }
+                    });
+                });
             }
             return;
         }
@@ -439,11 +486,45 @@ pub fn open_settings_soon(app: &AppHandle, tab: Option<String>) {
     });
 }
 
+fn native_theme(theme: ThemeMode) -> Option<Theme> {
+    match theme {
+        ThemeMode::Dark => Some(Theme::Dark),
+        ThemeMode::Light => Some(Theme::Light),
+        ThemeMode::System => None,
+    }
+}
+
+fn background_for(theme: Option<Theme>) -> Color {
+    match theme.unwrap_or(Theme::Dark) {
+        Theme::Light => Color(245, 246, 248, 255),
+        _ => Color(11, 13, 17, 255),
+    }
+}
+
+pub fn apply_theme(app: &AppHandle, theme: ThemeMode) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(window) = handle.get_webview_window("settings") else { return };
+        let native = native_theme(theme);
+        let _ = window.set_theme(native);
+        let effective = native.or_else(|| window.theme().ok());
+        let _ = window.set_background_color(Some(background_for(effective)));
+    });
+}
+
+#[tauri::command]
+pub fn window_set_theme(app: AppHandle, theme: ThemeMode) {
+    apply_theme(&app, theme);
+}
+
 fn show_settings(app: &AppHandle, tab: Option<String>) -> tauri::Result<()> {
     let tab = tab.filter(|t| t.len() <= TABS_MAX && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     static OPENING: Mutex<()> = Mutex::new(());
     let _one_at_a_time = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+    let theme_mode = app.state::<Shell>().config().theme;
+    let initial_theme = native_theme(theme_mode);
     if let Some(window) = app.get_webview_window("settings") {
+        apply_theme(app, theme_mode);
         present(&window)?;
         if let Some(tab) = tab {
             app.emit("settings-tab", tab)?;
@@ -457,8 +538,8 @@ fn show_settings(app: &AppHandle, tab: Option<String>) -> tauri::Result<()> {
         .inner_size(980.0, 720.0)
         .min_inner_size(720.0, 520.0)
         .center()
-        .theme(Some(Theme::Dark))
-        .background_color(Color(11, 13, 17, 255))
+        .theme(initial_theme)
+        .background_color(background_for(initial_theme))
         .on_page_load(|window, payload| {
             if payload.event() == PageLoadEvent::Finished {
                 let app = window.app_handle().clone();
@@ -474,6 +555,12 @@ fn show_settings(app: &AppHandle, tab: Option<String>) -> tauri::Result<()> {
             }
         })
         .build()?;
+    if let Ok(hwnd) = window.hwnd() {
+        protect_capture(hwnd);
+    }
+    if initial_theme.is_none() {
+        let _ = window.set_background_color(Some(background_for(window.theme().ok())));
+    }
     present(&window)
 }
 

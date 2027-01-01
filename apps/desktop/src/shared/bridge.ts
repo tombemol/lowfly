@@ -9,7 +9,9 @@ import type {
   ChatGptAuthStatus,
   ClipboardResult,
   DesktopContext,
+  DictateResult,
   Frame,
+  GuardStatus,
   HttpChunk,
   HttpRequest,
   HttpResponse,
@@ -23,8 +25,11 @@ import type {
   SessionReport,
   SessionReportInput,
   SessionReportSummary,
+  ThemeMode,
   TtsAudio,
+  TtsStreamEvent,
   VaultHit,
+  VaultNote,
   VaultSaved,
   VaultStatus,
   VaultSummary,
@@ -50,14 +55,43 @@ export const shell = {
   vaultRemember: (title: string, content: string, tags?: string[], folder?: string) =>
     invoke<VaultSaved>("vault_remember", { title, content, tags: tags ?? null, folder: folder ?? null }),
   vaultSummary: () => invoke<VaultSummary>("vault_summary"),
+  vaultRead: (relativePath: string) => invoke<VaultNote>("vault_read", { relativePath }),
+  vaultUpdate: (relativePath: string, title: string, content: string, tags?: string[]) =>
+    invoke<VaultSaved>("vault_update", { relativePath, title, content, tags: tags ?? null }),
+  vaultDelete: (relativePath: string) => invoke<void>("vault_delete", { relativePath }),
+  vaultPin: (relativePath: string, pinned: boolean) => invoke<AppConfig>("vault_pin", { relativePath, pinned }),
+  vaultUseDefault: () => invoke<VaultStatus>("vault_use_default"),
   reportSave: (input: SessionReportInput) => invoke<SessionReportSummary>("report_save", { input }),
   reportList: (limit = 50) => invoke<SessionReportSummary[]>("report_list", { limit }),
   reportRead: (id: string) => invoke<SessionReport>("report_read", { id }),
   openReportsDir: () => invoke<void>("open_reports_dir"),
   ttsEdgeSpeak: (text: string, voice: string, language: string, rate?: string) =>
     invoke<TtsAudio>("tts_edge_speak", { text, voice, language, rate: rate ?? null }),
+  ttsEdgeStream: (
+    streamId: string,
+    text: string,
+    voice: string,
+    language: string,
+    rate: string | undefined,
+    onEvent: (event: TtsStreamEvent) => void,
+  ) => {
+    const channel = new Channel<TtsStreamEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>("tts_edge_stream", {
+      streamId,
+      text,
+      voice,
+      language,
+      rate: rate ?? null,
+      onEvent: channel,
+    });
+  },
+  ttsEdgeCancel: (streamId: string) => invoke<void>("tts_edge_cancel", { streamId }),
   clipboardRead: (maxChars = 4000) => invoke<ClipboardResult>("clipboard_read", { maxChars }),
   clipboardWrite: (text: string) => invoke<void>("clipboard_write", { text }),
+  dictateInsert: (text: string, paste: boolean, expectedHwnd: number | null) =>
+    invoke<DictateResult>("dictate_insert", { text, paste, expectedHwnd }),
+  foregroundHwnd: () => invoke<number>("foreground_hwnd"),
   observe: (opts: ObserveOptions = {}) => invoke<Frame>("observe", { opts }),
   act: (action: Action) => invoke<ActResult>("act", { action }),
   actCancel: () => invoke<void>("act_cancel"),
@@ -67,6 +101,8 @@ export const shell = {
   hudResize: (width: number, height: number) => invoke<void>("hud_resize", { width, height }),
   hudTyping: (on: boolean) => invoke<void>("hud_typing", { on }),
   openSettings: (tab?: string) => invoke<void>("open_settings", { tab: tab ?? null }),
+  windowSetTheme: (theme: ThemeMode) => invoke<void>("window_set_theme", { theme }),
+  guardStatus: () => invoke<GuardStatus>("guard_status"),
   quit: () => invoke<void>("quit_app"),
   appInfo: () => invoke<AppInfo>("app_info"),
   openExternal: (url: string) => invoke<void>("open_external", { url }),
@@ -76,6 +112,12 @@ export const shell = {
 
 export interface ShellEvents {
   "hotkey-toggle": null;
+  "ptt-down": null;
+  "ptt-up": null;
+  "dictation-toggle": null;
+  "palette-toggle": null;
+  "hotkey-error": string | null;
+  "app-exit": null;
   "panic-stop": null;
   /** Esc once, pressed in any window. */
   escape: null;
@@ -101,7 +143,11 @@ export const sendOverlay = (event: OverlayEvent) => emit("overlay", event);
 export const net: Net = {
   async socket(url, init, onEvent) {
     const channel = new Channel<WsEvent>();
-    channel.onmessage = onEvent;
+    let closed = false;
+    channel.onmessage = (event) => {
+      if (event.type === "closed" || event.type === "error") closed = true;
+      onEvent(event);
+    };
     const id = await invoke<number>("ws_open", {
       url,
       headers: init.headers ?? {},
@@ -109,8 +155,19 @@ export const net: Net = {
       onEvent: channel,
     });
     return {
-      send: (text) => void invoke("ws_send", { id, text }).catch(() => {}),
-      close: () => void invoke("ws_close", { id }).catch(() => {}),
+      send: (text) => {
+        void invoke<void>("ws_send", { id, text }).catch((error: unknown) => {
+          if (closed) return;
+          closed = true;
+          const message = error instanceof Error ? error.message : String(error);
+          void shell.log("warn", `ws_send failed: ${message}`);
+          onEvent({ type: "error", message, status: null });
+        });
+      },
+      close: () => {
+        closed = true;
+        void invoke("ws_close", { id }).catch(() => {});
+      },
     };
   },
   request: (req: HttpRequest) => invoke<HttpResponse>("http_request", { req }),
