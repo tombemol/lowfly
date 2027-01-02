@@ -856,6 +856,25 @@ details[open] > summary .icon { transform: rotate(90deg); }
 
 /* ---------------------------------------------------------------- about and first run */
 
+.update-installer-note { color: var(--lf-text-dim); font-size: 13px; line-height: 1.5; }
+.update-notes-title { margin: 18px 0 8px; font-size: 15px; }
+.update-notes {
+  max-height: min(42vh, 360px);
+  overflow: auto;
+  padding: 14px 16px;
+  border: 1px solid var(--lf-line);
+  border-radius: var(--lf-radius-m);
+  background: var(--lf-ink-2);
+  color: var(--lf-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.update-progress { margin-top: 12px; color: var(--lf-signal); }
+.update-error { margin-top: 12px; color: var(--lf-danger); }
+.update-release-link { margin-top: 12px; }
+
 .phrases { display: grid; gap: 6px; margin-bottom: 18px; font-size: 16px; }
 .shortcut-line { display: flex; align-items: center; gap: 10px; color: var(--lf-text-dim); }
 .shortcut-line + .shortcut-line { margin-top: 10px; }

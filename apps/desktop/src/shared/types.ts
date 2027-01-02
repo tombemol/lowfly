@@ -200,6 +200,19 @@ export interface AppInfo {
   hotkeyError?: string | null;
 }
 
+export interface UpdateInfo {
+  version: string;
+  notes: string;
+  releaseUrl: string;
+  installerName: string;
+  installerSize: number;
+}
+
+export interface UpdateCheck {
+  currentVersion: string;
+  update: UpdateInfo | null;
+}
+
 export interface TtsAudio {
   audioBase64: string;
   mime: "audio/mpeg" | "audio/pcm";

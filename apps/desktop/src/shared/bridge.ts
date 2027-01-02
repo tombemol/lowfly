@@ -28,6 +28,7 @@ import type {
   ThemeMode,
   TtsAudio,
   TtsStreamEvent,
+  UpdateCheck,
   UiaSnapshot,
   VaultHit,
   VaultNote,
@@ -118,6 +119,9 @@ export const shell = {
   guardStatus: () => invoke<GuardStatus>("guard_status"),
   quit: () => invoke<void>("quit_app"),
   appInfo: () => invoke<AppInfo>("app_info"),
+  updateCheck: (manual = false) => invoke<UpdateCheck>("check_for_update", { manual }),
+  updateDismiss: (version: string) => invoke<void>("dismiss_update", { version }),
+  updateInstall: (version: string) => invoke<void>("install_update", { version }),
   openExternal: (url: string) => invoke<void>("open_external", { url }),
   log: (level: "info" | "warn" | "error", message: string) =>
     inTauri ? invoke<void>("log_line", { level, message }).catch(() => {}) : Promise.resolve(),

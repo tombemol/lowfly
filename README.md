@@ -1,13 +1,13 @@
 <div align="center">
 
-# LowFly 2.2
+# LowFly 2.3
 
 ### Controle o Windows pela voz, em português
 
 Você fala ou digita. O LowFly vê a tela, usa o mouse e o teclado e mostra o que fez. Ele é gratuito, tem código aberto e funciona com o modelo de IA que você escolher, inclusive com a sua conta ChatGPT.
 
-[![Baixar LowFly 2.2.0 (Windows x64)](https://img.shields.io/badge/Baixar%20Instalador-LowFly%20v2.2.0%20(.exe)-FF5B14?style=for-the-badge&logo=windows)](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_2.2.0_x64-setup.exe)
-[![Ver Releases](https://img.shields.io/badge/GitHub%20Releases-v2.2.0-181717?style=for-the-badge&logo=github)](https://github.com/tombemol/lowfly/releases/latest)
+[![Baixar LowFly 2.3.0 (Windows x64)](https://img.shields.io/badge/Baixar%20Instalador-LowFly%20v2.3.0%20(.exe)-FF5B14?style=for-the-badge&logo=windows)](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_2.3.0_x64-setup.exe)
+[![Ver Releases](https://img.shields.io/badge/GitHub%20Releases-v2.3.0-181717?style=for-the-badge&logo=github)](https://github.com/tombemol/lowfly/releases/latest)
 
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?logo=windows)](https://github.com/tombemol/lowfly/releases/latest)
 [![Rust + Tauri + React](https://img.shields.io/badge/Rust%20%2B%20Tauri%20%2B%20TypeScript-3178C6)](apps/desktop/)
@@ -22,10 +22,10 @@ Você fala ou digita. O LowFly vê a tela, usa o mouse e o teclado e mostra o qu
 
 | Arquivo | Tipo | Link direto |
 | --- | --- | --- |
-| **`LowFly_2.2.0_x64-setup.exe`** | Instalador (recomendado) | **[Baixar instalador](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_2.2.0_x64-setup.exe)** |
+| **`LowFly_2.3.0_x64-setup.exe`** | Instalador (recomendado) | **[Baixar instalador](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_2.3.0_x64-setup.exe)** |
 | **`lowfly-desktop.exe`** | Executável portátil, sem instalar | **[Baixar executável](https://github.com/tombemol/lowfly/releases/latest/download/lowfly-desktop.exe)** |
 
-> **Aviso do Windows SmartScreen:** o LowFly não tem certificado pago de assinatura de código. Por isso o Windows pode mostrar *"O Windows protegeu o computador"* na primeira vez. Clique em **Mais informações → Executar assim mesmo**. Para conferir o arquivo antes, compare o SHA-256 da página da [versão 2.2.0](https://github.com/tombemol/lowfly/releases/tag/v2.2.0) com o que o comando `Get-FileHash` mostra no PowerShell.
+> **Aviso do Windows SmartScreen:** o LowFly não tem certificado pago de assinatura de código. Por isso o Windows pode mostrar *"O Windows protegeu o computador"* na primeira vez. Clique em **Mais informações → Executar assim mesmo**. Para conferir o arquivo antes, compare o SHA-256 da página da [versão 2.3.0](https://github.com/tombemol/lowfly/releases/tag/v2.3.0) com o que o comando `Get-FileHash` mostra no PowerShell.
 
 ---
 
@@ -42,6 +42,7 @@ Você fala ou digita. O LowFly vê a tela, usa o mouse e o teclado e mostra o qu
 - **Relatório de cada sessão.** Duração, ações, tempos, custo estimado e problemas, sem a sua fala e sem imagens.
 - **Mostra sem clicar.** Peça *"me mostra onde fica..."* e ele destaca o lugar na tela.
 - **Responde do seu jeito.** Voz + texto, só voz ou só texto. A personalidade pode ser Parceiro, Bem-humorado ou Direto.
+- **Atualizações com notas da versão.** O LowFly avisa quando há uma release nova e só abre o instalador depois que você escolhe atualizar. O arquivo é conferido por SHA-256; **Somente local** desliga a checagem.
 
 ---
 
@@ -91,7 +92,7 @@ Os modelos funcionam de dois jeitos:
 ## Tutoriais passo a passo
 
 ### 1. Instalar e abrir pela primeira vez
-1. Baixe e execute **[`LowFly_2.2.0_x64-setup.exe`](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_2.2.0_x64-setup.exe)**.
+1. Baixe e execute **[`LowFly_2.3.0_x64-setup.exe`](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_2.3.0_x64-setup.exe)**.
 2. Abra o **LowFly** pelo Menu Iniciar. O ícone fica perto do relógio.
 3. Siga as três telas de boas-vindas: **Provedor e conexão**, **Voz e microfone** e **Primeiro comando**. Os tutoriais 2 e 3 ajudam na primeira.
 4. Aperte **`Ctrl+Espaço`** em qualquer lugar do Windows e diga *"Abre a calculadora"*. Depois experimente:
@@ -171,6 +172,7 @@ Mais detalhes em [`apps/desktop/README.md`](apps/desktop/README.md) e [`apps/des
 
 ## Histórico de mudanças
 
+- **2.3.0:** aviso automático quando há uma versão nova; patch notes dentro do app; instalador oficial baixado e conferido por SHA-256 antes de abrir; opção para procurar atualizações manualmente.
 - **2.2.0:** mais pedidos resolvidos sem IA; "para" interrompe a tarefa também na Cascata; correção de pedidos que ficavam sem resposta no OpenAI Realtime; Whisper local mais rápido em frases curtas; mais avisos antes de ações arriscadas; relatórios mostram quem resolveu cada pedido.
 - **2.1.0:** perfis do GitHub abrem pelo endereço principal; novo estado "Não confirmado" quando o LowFly não consegue conferir a página aberta.
 - **2.0.0:** segurar para falar, ditado com estilos, rotinas, regras por aplicativo, paleta de comandos, temas e **Somente local**.

@@ -2,14 +2,16 @@
 
 Aplicativo em **Tauri 2, Rust, React e TypeScript** que controla o Windows por voz ou texto. Esta página é para quem quer compilar ou entender o código. Para conhecer o projeto, escolher um modelo e ver os tutoriais, comece pelo [README principal](../../README.md).
 
-[![Baixar Instalador v2.2.0](https://img.shields.io/badge/Baixar%20Instalador-LowFly%20v2.2.0-FF5B14?logo=windows)](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_2.2.0_x64-setup.exe)
-[![Releases](https://img.shields.io/badge/Releases-v2.2.0-181717?logo=github)](https://github.com/tombemol/lowfly/releases/latest)
+[![Baixar Instalador v2.3.0](https://img.shields.io/badge/Baixar%20Instalador-LowFly%20v2.3.0-FF5B14?logo=windows)](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_2.3.0_x64-setup.exe)
+[![Releases](https://img.shields.io/badge/Releases-v2.3.0-181717?logo=github)](https://github.com/tombemol/lowfly/releases/latest)
 [![Licença MIT](https://img.shields.io/badge/licença-MIT-blue)](../../LICENSE)
 
 ## Download rápido (Windows 10 e 11, 64 bits)
 
-- **Instalador (recomendado):** [`LowFly_2.2.0_x64-setup.exe`](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_2.2.0_x64-setup.exe)
+- **Instalador (recomendado):** [`LowFly_2.3.0_x64-setup.exe`](https://github.com/tombemol/lowfly/releases/latest/download/LowFly_2.3.0_x64-setup.exe)
 - **Executável portátil:** [`lowfly-desktop.exe`](https://github.com/tombemol/lowfly/releases/latest/download/lowfly-desktop.exe)
+
+O aplicativo verifica novas versões automaticamente e mostra as notas da release em **Sobre**. Você também pode procurar atualizações nessa tela. A checagem fica desligada com **Somente local**.
 
 ## Como o aplicativo é dividido
 
@@ -36,7 +38,7 @@ npm run check       # confere os tipos do TypeScript
 npm test            # testes do motor, sem internet
 npm run test:rust   # testes do aplicativo em Rust (src-tauri)
 npm run app         # abre o LowFly em modo de desenvolvimento
-npm run app:build   # gera lowfly-desktop.exe e LowFly_2.2.0_x64-setup.exe
+npm run app:build   # gera lowfly-desktop.exe e LowFly_2.3.0_x64-setup.exe
 ```
 
 Cada crate tem os próprios testes:

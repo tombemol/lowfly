@@ -16,6 +16,7 @@ mod run;
 mod secrets;
 mod tray;
 mod tts;
+mod updates;
 mod vault;
 mod win32;
 mod windows;
@@ -173,6 +174,7 @@ fn setup(app: &AppHandle, toggle: bool) -> tauri::Result<()> {
     }
     tray::create(app)?;
     windows::create(app)?;
+    updates::start_monitor(app.clone());
     hotkey::apply_all(app, &config);
     hotkey::watch(app);
     if config.autostart
@@ -290,6 +292,9 @@ pub fn run() {
             engine_state,
             open_external,
             app_info,
+            updates::check_for_update,
+            updates::dismiss_update,
+            updates::install_update,
             quit_app,
         ])
         .on_window_event(|window, event| {

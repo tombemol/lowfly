@@ -443,7 +443,7 @@ export const mock: Backend = {
   },
   secretStatus: async () => ({ ...secrets }),
   appInfo: async () => ({
-    version: "2.0.0",
+    version: "2.3.0",
     os: "Windows 11",
     elevated: false,
     configPath: "C:\\Users\\voce\\AppData\\Roaming\\LowFly\\config.json",

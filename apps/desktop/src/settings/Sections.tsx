@@ -22,6 +22,7 @@ import { HotkeyRecorder } from "./HotkeyRecorder.tsx";
 import { MicTest } from "./MicTest.tsx";
 import { VoicePicker } from "./ModelSection.tsx";
 import { openExternal, pushToast, update, useStore } from "./store.ts";
+import { requestUpdateCheck } from "./UpdatePromptHost.tsx";
 import { Choices, Icon, Keys, Row, Segmented, Select, Status, Toggle } from "./ui.tsx";
 
 const RESPONSE_MODE_NOTES: Record<ResponseMode, string> = {
@@ -783,6 +784,9 @@ export function AboutSection() {
           Com “Somente local”, em Voz & Ditado, o LowFly só se conecta a este computador.
         </p>
         <div className="action-row">
+          <button type="button" className="with-icon" onClick={requestUpdateCheck}>
+            Procurar atualizações
+          </button>
           <button type="button" className="with-icon" onClick={() => openExternal("https://github.com/tombemol/lowfly")}>
             Código no GitHub <Icon name="external" size={16} />
           </button>

@@ -1,6 +1,6 @@
 # Segurança e privacidade do LowFly
 
-Esta página descreve o aplicativo LowFly para Windows, versão 2.2.0. O motor antigo, em `apps/lowfly`, funciona de outro jeito e está descrito em [ARCHITECTURE.md](ARCHITECTURE.md).
+Esta página descreve o aplicativo LowFly para Windows. O motor antigo, em `apps/lowfly`, funciona de outro jeito e está descrito em [ARCHITECTURE.md](ARCHITECTURE.md).
 
 O LowFly vê a sua tela e usa o mouse e o teclado por você. Ele alcança tudo o que a sua conta do Windows alcança, e o modelo de IA pode errar. Fique por perto enquanto ele trabalha. Para parar tudo, aperte **`Esc` duas vezes**.
 
@@ -26,6 +26,8 @@ O LowFly vê a sua tela e usa o mouse e o teclado por você. Ele alcança tudo o
 ### Somente local
 
 Em **Configurações → Voz & Ditado**, a opção "Somente local — bloqueia nuvem" impede o LowFly de se conectar a qualquer endereço fora deste computador. Nesse modo ele só funciona com o Ollama ou um servidor neste computador, com o Whisper local e com a voz do Windows.
+
+Fora desse modo, o LowFly consulta a API pública do GitHub ao iniciar e a cada seis horas para procurar uma versão mais recente. A consulta não envia dados de uso. O instalador só é baixado quando você escolhe **Baixar e instalar**; antes de abrir, o LowFly confere o SHA-256 publicado pelo GitHub. A opção **Somente local** também desliga essa consulta.
 
 Duas coisas ficam de fora:
 
