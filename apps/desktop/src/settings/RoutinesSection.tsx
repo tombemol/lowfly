@@ -14,6 +14,8 @@ type SystemAction =
   | "volume_down"
   | "mute"
   | "unmute"
+  | "play"
+  | "pause"
   | "play_pause"
   | "next_track"
   | "previous_track"
@@ -52,7 +54,9 @@ const SYSTEM_ACTION_OPTIONS: { value: SystemAction; label: string }[] = [
   { value: "volume_down", label: "Diminuir volume" },
   { value: "mute", label: "Silenciar" },
   { value: "unmute", label: "Ativar som" },
-  { value: "play_pause", label: "Reproduzir / pausar mídia" },
+  { value: "play", label: "Reproduzir mídia" },
+  { value: "pause", label: "Pausar mídia" },
+  { value: "play_pause", label: "Alternar reproduzir / pausar" },
   { value: "next_track", label: "Próxima faixa" },
   { value: "previous_track", label: "Faixa anterior" },
   { value: "show_desktop", label: "Mostrar área de trabalho" },
@@ -310,7 +314,7 @@ function RoutineDialog({ open, initial, onSave, onClose }: RoutineDialogProps) {
       open={open}
       onClose={onClose}
       title={initial ? "Editar rotina de voz" : "Nova rotina de voz"}
-      subtitle="Executa passos diretos em menos de 5 ms, sem gastar tokens de IA."
+      subtitle="Executa os passos neste computador, sem gastar tokens de IA."
       width="lg"
       footer={
         <>

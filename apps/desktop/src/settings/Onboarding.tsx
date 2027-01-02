@@ -67,8 +67,9 @@ const STARTER_ROUTINES: VoiceRoutine[] = [
     trigger: "pausar e baixar",
     enabled: true,
     steps: [
-      { kind: "system", action: "play_pause" },
       { kind: "system", action: "volume_set", value: 25 },
+      // Last: it fails when Windows knows of no player, and a routine ends at the step that fails.
+      { kind: "system", action: "pause" },
     ],
   },
 ];

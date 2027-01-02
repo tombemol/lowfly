@@ -2,24 +2,16 @@
 param(
   [switch]$TextOnly,
   [switch]$Release,
+  [ValidateSet('auto','vulkan','cpu')][string]$WhisperBackend = 'auto',
   [string]$ConfigPath
 )
 
 $ErrorActionPreference = 'Stop'
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$defaultRuntimeDir = Join-Path $HOME '.config\lowfly\runtime'
-$legacyRuntimeDir = Join-Path $HOME '.config\deskdive\runtime'
-if (-not [string]::IsNullOrWhiteSpace($env:LOWFLY_RUNTIME_DIR)) {
-  $runtimeDir = [IO.Path]::GetFullPath($env:LOWFLY_RUNTIME_DIR)
-} elseif (Test-Path -LiteralPath 'E:\lowfly-runtime' -PathType Container) {
-  $runtimeDir = 'E:\lowfly-runtime'
-} elseif (-not (Test-Path -LiteralPath $defaultRuntimeDir -PathType Container) -and (Test-Path -LiteralPath $legacyRuntimeDir -PathType Container)) {
-  $runtimeDir = $legacyRuntimeDir
-} else {
-  $runtimeDir = $defaultRuntimeDir
-}
-$defaultConfigPath = Join-Path $HOME '.config\lowfly\lowfly.toml'
-$legacyConfigPath = Join-Path $HOME '.config\deskdive\deskdive.toml'
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'local-voice-runtime.ps1')
+$runtimeDir = Get-LowFlyRuntimeDir
+$defaultConfigPath = Join-Path $env:USERPROFILE '.config\lowfly\lowfly.toml'
+$legacyConfigPath = Join-Path $env:USERPROFILE '.config\deskdive\deskdive.toml'
 if (-not $ConfigPath) {
   if (Test-Path -LiteralPath $defaultConfigPath -PathType Leaf) {
     $ConfigPath = $defaultConfigPath
@@ -29,6 +21,7 @@ if (-not $ConfigPath) {
     $ConfigPath = $defaultConfigPath
   }
 }
+$ConfigPath = [IO.Path]::Combine($PWD.ProviderPath, $ConfigPath)
 if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
   throw "Configuracao nao encontrada: $ConfigPath. Execute scripts\configure-lowfly.ps1 primeiro."
 }
@@ -137,6 +130,7 @@ function Wait-ForHealth([string]$Endpoint, [System.Diagnostics.Process]$Process,
 
 function Start-Worker([string]$Executable, [string[]]$Arguments, [string]$Endpoint, [int]$Port, [string]$Label, [int]$TimeoutSeconds) {
   if (Test-Health $Endpoint) {
+    if (-not (Test-OwnListener $Port)) { throw "A porta $Port e de um programa de outra conta do Windows. Feche-o ou troque a porta." }
     Write-Host "$Label ja esta respondendo; vou reutilizar o processo existente."
     return $null
   }
@@ -144,20 +138,24 @@ function Start-Worker([string]$Executable, [string[]]$Arguments, [string]$Endpoi
     throw "A porta $Port esta ocupada, mas /health nao respondeu. Libere a porta ou corrija o endpoint."
   }
   if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) { throw "$Label nao encontrado: $Executable" }
+  Assert-LowFlyRuntimeDir $runtimeDir
   $logDir = Join-Path $runtimeDir 'logs'
-  New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+  [IO.Directory]::CreateDirectory($logDir) | Out-Null
   $logName = $Label.ToLowerInvariant().Replace(' ', '-')
   $stdout = Join-Path $logDir "$logName.out.log"
   $stderr = Join-Path $logDir "$logName.err.log"
   $argumentLine = (@($Arguments | ForEach-Object { '"' + $_.Replace('"', '\"') + '"' }) -join ' ')
   $process = Start-Process -FilePath $Executable -ArgumentList $argumentLine -WorkingDirectory (Split-Path -Parent $Executable) -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+  $null = $process.Handle # Windows PowerShell 5 leaves ExitCode empty unless the handle was read.
   Write-Host "Iniciado $Label (PID $($process.Id)) em 127.0.0.1:$Port; logs em $logDir."
+  $ready = $false
   try {
     Wait-ForHealth $Endpoint $process $TimeoutSeconds $Label
+    $ready = $true
     return $process
-  } catch {
-    if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
-    throw
+  } finally {
+    # finally, not catch: Ctrl+C skips catch and would leave the server running.
+    if (-not $ready -and -not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
   }
 }
 
@@ -167,7 +165,7 @@ try {
   if (-not $TextOnly) {
     $speech = Get-ProviderForRoute $config.Providers $config.Routes 'speech'
     if ($speech -and $speech.kind -eq 'openai-transcribe' -and (Test-LoopbackEndpoint $speech.endpoint)) {
-      $whisperExe = Join-Path $runtimeDir 'whisper\whisper-server.exe'
+      $whisperExe = Get-LowFlyWhisperServer $runtimeDir $WhisperBackend
       $modelsDir = Join-Path $runtimeDir 'models'
       $availableModels = @(Get-ChildItem -LiteralPath $modelsDir -Filter 'ggml-*.bin' -File -ErrorAction SilentlyContinue)
       $model = $null
@@ -179,8 +177,15 @@ try {
       if (-not $model) { throw "Modelo Whisper ausente em $modelsDir. Execute scripts\setup-local-voice.ps1 -AcceptDownloads -RuntimeDir '$runtimeDir'." }
       $port = Get-EndpointPort $speech.endpoint 8080
       $whisperThreads = [Math]::Min(8, [Math]::Max(4, [Environment]::ProcessorCount - 2))
-      $whisperArgs = @('--host', '127.0.0.1', '--port', [string]$port, '--inference-path', '/v1/audio/transcriptions', '-l', 'pt', '-t', [string]$whisperThreads, '-m', $model.FullName)
-      $started = Start-Worker $whisperExe $whisperArgs $speech.endpoint $port 'whisper-server' 45
+      $whisperArgs = @('--host', '127.0.0.1', '--port', [string]$port, '--inference-path', '/v1/audio/transcriptions', '-l', 'pt', '-t', [string]$whisperThreads, '-m', "..\models\$($model.Name)")
+      # The model path is relative to the server folder: whisper.cpp misreads accented user names.
+      try {
+        $started = Start-Worker $whisperExe $whisperArgs $speech.endpoint $port 'whisper-server' 45
+      } catch {
+        if ($WhisperBackend -ne 'auto' -or $whisperExe -notlike '*\whisper-vulkan\*') { throw }
+        Write-Warning 'Vulkan unavailable. Retrying whisper-server on CPU.'
+        $started = Start-Worker (Get-LowFlyWhisperServer $runtimeDir 'cpu') $whisperArgs $speech.endpoint $port 'whisper-server-cpu' 45
+      }
       if ($started) { $ownedProcesses.Add($started) }
     }
   }

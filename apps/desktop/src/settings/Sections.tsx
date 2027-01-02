@@ -48,14 +48,14 @@ const PERSONALITIES: { value: Personality; label: string; note: string }[] = [
 ];
 
 const CAPTURE_MODES: { value: CaptureMode; label: string; note: string }[] = [
-  { value: "vad", label: "Contínuo (VAD)", note: "Escuta automaticamente quando você fala acima do limiar." },
+  { value: "vad", label: "Contínuo (VAD)", note: "Escuta o tempo todo e percebe sozinho quando você fala." },
   { value: "ptt", label: "Segurar para falar (PTT)", note: "Só ouve enquanto você segura o atalho dedicado." },
 ];
 
 const DICTATION_STYLES: { value: DictationStyle; label: string; note: string }[] = [
-  { value: "message", label: "Mensagem (natural)", note: "Ajusta pontuação e maiúsculas para conversas rápidas." },
+  { value: "message", label: "Mensagem (natural)", note: "Arruma os espaços e põe maiúscula no começo das frases." },
   { value: "literal", label: "Literal", note: "Mantém exatamente o que foi dito, sem reescrever." },
-  { value: "email", label: "E-mail", note: "Organiza saudação, parágrafos e despedida automaticamente." },
+  { value: "email", label: "E-mail", note: "Pula uma linha depois da saudação e antes da despedida." },
 ];
 
 const TTS_RATE_MIN = -25;
@@ -134,7 +134,7 @@ export function VoiceSection() {
         <VoicePicker />
         <Row
           label="Velocidade da voz"
-          hint="Ajusta o ritmo da voz neural (padrão +6%)."
+          hint="Só muda a voz neural (padrão +6%). Não muda a voz do Gemini Live, do GPT Realtime nem a do Windows."
           htmlFor={rateId}
         >
           <div style={{ display: "grid", gap: 4, width: 220, maxWidth: "100%" }}>
@@ -196,6 +196,12 @@ export function VoiceSection() {
             onChange={(captureMode) => void update({ captureMode })}
           />
         </Row>
+        <Toggle
+          label="Perceber quando você terminou de falar"
+          hint="Um modelo neste computador (Smart Turn) avalia se a frase acabou. Ainda não vale para Gemini Live, GPT Realtime e Segurar para falar. Precisa de arquivos que não vêm no instalador (setup-local-voice.ps1 -DecisionOnly, no GitHub); sem eles, o LowFly espera só o silêncio."
+          checked={config!.semanticEou}
+          onChange={(semanticEou) => void update({ semanticEou })}
+        />
         <Row
           label="Atalho Segurar para falar (PTT)"
           hint={
@@ -261,16 +267,24 @@ const SPEEDS: { value: Speed; label: string; note: string }[] = [
 ];
 
 const CONFIRMS: { value: ConfirmPolicy; label: string; note: string }[] = [
-  { value: "never", label: "Nunca", note: "Faz tudo direto, até enviar mensagem, apagar de vez e pagar." },
+  { value: "never", label: "Nunca", note: "Faz tudo direto, até enviar mensagem, apagar de vez e pagar. Só pergunta antes de ler o que você copiou." },
   {
     value: "countdown",
     label: "Contagem de 3 segundos",
-    note: "Antes de enviar mensagem ou apagar de vez, espera 3 segundos. Se você não cancelar, ele segue. Pagamento sempre espera o seu sim.",
+    note: "Antes de enviar mensagem ou apagar de vez, espera 3 segundos e segue, se você não cancelar. Em pagamento, comando (terminal, Executar ou Explorer), link longo, passo arriscado de rotina falada, ou se você falar nesse tempo, ele espera o seu sim.",
   },
-  { value: "ask", label: "Sempre perguntar", note: "Só envia mensagem, apaga de vez ou paga depois do seu sim. O resto faz direto." },
+  { value: "ask", label: "Sempre perguntar", note: "Só envia mensagem, apaga de vez, paga, abre link longo ou roda comando no terminal, no Executar ou no Explorer depois do seu sim." },
 ];
 
 const IDLE = [5, 10, 20, 30, 60];
+
+/** The monitor runs only during a session, so without an error "not hooked" is just LowFly being off. */
+export function GuardState({ guard }: { guard: GuardStatus | null }) {
+  if (guard === null) return <Status tone="busy">Verificando…</Status>;
+  if (guard.hooked) return <Status tone="ok">Ativo</Status>;
+  if (guard.lastError) return <Status tone="bad">{`Inativo: ${guard.lastError}`}</Status>;
+  return <Status tone="idle">Liga junto com o LowFly</Status>;
+}
 
 export function ControlSection() {
   const { config } = useStore();
@@ -362,17 +376,9 @@ export function ControlSection() {
         />
         <Row
           label="Monitor de mouse e teclado (Guard)"
-          hint="A pausa automática ao mover o mouse ou digitar fica sempre ativa enquanto o monitor estiver conectado."
+          hint="Com o LowFly ligado, ele espera quando você mexe no mouse ou digita."
         >
-          {!inTauri ? (
-            <Status tone="idle">Disponível no app Windows</Status>
-          ) : guard === null ? (
-            <Status tone="busy">Verificando…</Status>
-          ) : guard.hooked ? (
-            <Status tone="ok">Ativo e conectado</Status>
-          ) : (
-            <Status tone="bad">{guard.lastError ? `Inativo: ${guard.lastError}` : "Inativo"}</Status>
-          )}
+          {inTauri ? <GuardState guard={guard} /> : <Status tone="idle">Disponível no app Windows</Status>}
         </Row>
       </section>
 
@@ -772,9 +778,9 @@ export function AboutSection() {
       <section className="block">
         <div className="block-head"><h2>Privacidade</h2></div>
         <p className="hint" style={{ maxWidth: "70ch" }}>
-          Suas chaves de API ficam guardadas no cofre de credenciais do Windows e nunca são expostas à interface.
+          Suas chaves de API ficam neste computador, criptografadas pelo Windows para a sua conta. A tela só mostra os 4 últimos caracteres.
           A memória persistente é salva em arquivos Markdown locais na sua Vault do Obsidian.
-          Ative “Somente local” em Voz e microfone para impedir qualquer envio à nuvem.
+          Com “Somente local”, em Voz & Ditado, o LowFly só se conecta a este computador.
         </p>
         <div className="action-row">
           <button type="button" className="with-icon" onClick={() => openExternal("https://github.com/tombemol/lowfly")}>

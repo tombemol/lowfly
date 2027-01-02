@@ -2,7 +2,9 @@
 // local VAD -> speech to text -> chat model with tools and screenshots -> sentences for the Windows voices.
 import type { Brain, BrainOptions, ProviderId, ResponseMode, ToolCall, ToolResult } from "../../shared/types.ts";
 import { CATALOG, estimateUsd } from "../../providers/catalog.ts";
-import { Cancelled, createLlm, LlmError, trimHistory, type Msg } from "./llm.ts";
+import { matchLocalCommand } from "../reflex.ts";
+import { Cancelled, compactHistory, createLlm, LlmError, smallContext, type Msg } from "./llm.ts";
+import { createHistoryArchive } from "./history-archive.ts";
 import { createStt, SttError } from "./stt.ts";
 import { createVad } from "./vad.ts";
 
@@ -71,17 +73,24 @@ export function createSentences(emit: (sentence: string) => void): { push(delta:
   };
 }
 
-/** Silence that may be the end of a command: the transcription and the answer start here, unseen. */
-const PAUSE_MS = 340;
-/** Silence that is the end for a complete utterance. */
+/** Quiet this long may be the end of a command: the transcription starts. */
+const PAUSE_MS = 200;
+/** Quiet this long probably is: the answer starts too, unseen. */
+const ANSWER_MS = 340;
+/** Quiet this long is the end... */
 const END_MS = 520;
-/** Extended silence when speculative text ends with a conjunction or preposition. */
+/** ...or this long, when the words or the classifier say that the sentence goes on. */
 const EXTENDED_END_MS = 1150;
+/** The optional end-of-utterance classifier calls short sentences finished too easily: below 700 ms of speech (plus the lead-in and the pause) the silence decides. */
+const EOU_MIN_SAMPLES = 16 * (700 + 420 + PAUSE_MS);
+/** Cuts 3% of unfinished sentences. At 0.72 it was 40%. */
+const EOU_SURE = 0.9;
 /** Windows voices at our rate, a little faster than real so a reply is never taken for an echo. */
 const SPOKEN_MS_PER_CHAR = 52;
 
 const TRAILING_CONNECTORS = new Set([
-  "e", "ou", "mas", "que", "para", "por", "com", "no", "na", "do", "da", "de",
+  "e", "ou", "mas", "que", "para", "pra", "pro", "por", "pelo", "pela", "com", "de", "em",
+  "o", "a", "os", "as", "à", "às", "no", "na", "nos", "nas", "do", "da", "dos", "das", "ao", "aos", "num", "numa",
   "and", "or", "but", "to", "with", "of",
   "y", "pero", "con",
 ]);
@@ -109,15 +118,19 @@ const words = (text: string): string[] =>
     .toLowerCase()
     .match(/[\p{L}\p{N}]+/gu) ?? [];
 
+/** The last word as it was written: "o que é", "Ctrl+A", "coluna A" and "youtube.com" are complete. */
 export const hasTrailingConnector = (text: string): boolean => {
-  const last = words(text).at(-1);
-  return last !== undefined && TRAILING_CONNECTORS.has(last);
+  const last = /(^|\s)(\p{L}+)[^\p{L}\p{N}]*$/u.exec(text.trim().normalize("NFC"));
+  return !!last && TRAILING_CONNECTORS.has(last.index === 0 ? last[2]!.toLowerCase() : last[2]!);
 };
 
 /** Full commands in one or two words. They do not wait for the end of the pause. */
 const URGENT =
   /^(nao|para|pare|parar|chega|cancela|cancelar|cancele|espera|perai|deixa|stop|wait|cancel|no|sim|pode|confirmo|confirma|yes|si|alto)( (nao|para|pare|cancela|tudo|isso|ai|agora|por favor|sim|pode|now|it))*$/;
 export const isUrgent = (text: string) => URGENT.test(words(text).join(" "));
+
+/** Our voice stops as soon as sound comes in. With the lead-in and the tail, what lasts longer than this is the user. */
+const ECHO_SAMPLES = 16 * 1300;
 
 /** The microphone heard our own voice: three words or more, nearly all of them in the order we said them. */
 export function isEcho(heard: string, spoken: string): boolean {
@@ -150,16 +163,17 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
   const vadThresholdDb = options.vadThresholdDb ?? (config as typeof config & { vadThresholdDb?: number }).vadThresholdDb;
 
   const history: Msg[] = [];
+  const archive = createHistoryArchive();
   let frame: string | null = null;
   let frameFresh = false;
   let running: { cancel(): void } | null = null;
-  let pending: { gen: number; calls: ToolCall[]; ids: Set<string> } | null = null;
+  let pending: { gen: number; calls: ToolCall[]; ids: Set<string>; stop?: string } | null = null;
   let generation = 0;
   let closed = false;
   let transcribing: Promise<void> = Promise.resolve();
   /** Utterances whose words are not known yet. */
   let waiting = 0;
-  /** Barge-in stopped an answer: if it was only noise, the answer starts over. */
+  /** The user talked over an answer, or over the step that comes next: if it was only noise, it starts over. */
   let cut = false;
   let misses = 0;
   /** What the voices are saying, to tell our own echo from the user. */
@@ -168,16 +182,24 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
   let heardFrom = 0;
   let llmStartedAt = 0;
   let llmMetricReported = false;
+  let warmedAt = -Infinity;
 
   /** The command so far, transcribed during a pause that may not be the end. */
   interface Early {
     job: Promise<string>;
+    samples: number;
     startedAt: number;
     sttMs: number | null;
     text: string;
     /** Set when the answer already started. Nothing of it is seen until the pause becomes the end. */
     turn: Msg | null;
     frame: boolean;
+    /** Quiet for long enough to start the answer. */
+    due: boolean;
+    /** The sentence goes on, or is surely over. */
+    open: boolean;
+    sure: boolean;
+    eouMs?: number;
   }
   let early: Early | null = null;
   let held: (() => void)[] | null = null;
@@ -191,6 +213,15 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
     spokenUntil = Math.max(now, spokenUntil) + Math.max(3000, sentence.length * SPOKEN_MS_PER_CHAR);
     events.speak?.(sentence);
   });
+
+  const isOurVoice = (text: string, samples: number, from: number) => samples < ECHO_SAMPLES && from <= spokenUntil && isEcho(text, spoken);
+
+  /** Idle connections close after 90 s and take up to 0.4 s to open again; Ollama drops an idle model after 5 minutes. Both can happen while the user still speaks. */
+  function warmUp(): void {
+    if (Date.now() - warmedAt < 60_000) return;
+    warmedAt = Date.now();
+    void Promise.allSettled([llm.warmUp(), stt.warmUp()]);
+  }
 
   function hush(): void {
     sentences.clear();
@@ -223,9 +254,49 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
     return stopped;
   }
 
+  /** With push to talk the key ends the command. A pause only starts the answer ahead of time. */
+  function endAfter(silenceMs: number): void {
+    vad.setSilenceMs(config.captureMode === "ptt" ? Infinity : silenceMs);
+  }
+
+  function expectMore(mine: Early): void {
+    mine.open = true;
+    endAfter(EXTENDED_END_MS);
+  }
+
+  /** Something new is known about the pause: end it, or start the answer ahead of time. */
+  function weigh(mine: Early): void {
+    if (closed || early !== mine || !mine.text || mine.open) return;
+    if (mine.sure) return vad.end();
+    if (!mine.due || mine.turn || waiting || running || pending || isOurVoice(mine.text, mine.samples, heardFrom)) return;
+    if (options.canLocalReflex?.(mine.text)) return;
+    held = [];
+    Object.assign(mine, begin(mine.text));
+  }
+
+  function discardSpeculation(mine: Early): void {
+    if (!mine.turn) return;
+    generation++;
+    running?.cancel();
+    running = null;
+    held = null;
+    const at = history.lastIndexOf(mine.turn);
+    if (at >= 0) history.splice(at);
+    if (mine.frame) frameFresh = true;
+    mine.turn = null;
+    mine.frame = false;
+  }
+
   function runModel(): void {
     if (closed) return;
-    trimHistory(history);
+    compactHistory(history, archive, smallContext(provider));
+    const last = history.at(-1);
+    const retry = last?.role === "tools" && last.results.some(({ output }) => {
+      // A stale call was never tried: another one in the same answer had already changed the screen.
+      if (output.ok === false) return output.reason_code !== "observation_stale";
+      const verification = output.verification as { postcondition?: string; visibleEffect?: string } | undefined;
+      return verification?.visibleEffect === "unchanged" && verification.postcondition !== "met";
+    });
     const mine = ++generation;
     llmStartedAt = performance.now();
     llmMetricReported = false;
@@ -242,7 +313,7 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
         events.modelText(soFar, false);
         sentences.push(delta);
       });
-    });
+    }, { mode: retry ? "reflect" : "fast" });
     running = job;
     job.done.then(
       (result) => {
@@ -288,16 +359,7 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
 
   /** The pause was not the end: forget the answer that started ahead of time. */
   function forgetEarly(): void {
-    const turn = early?.turn;
-    if (early && turn) {
-      generation++;
-      running?.cancel();
-      running = null;
-      held = null;
-      const at = history.lastIndexOf(turn);
-      if (at >= 0) history.splice(at);
-      if (early.frame) frameFresh = true;
-    }
+    if (early) discardSpeculation(early);
     early = null;
   }
 
@@ -310,7 +372,8 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
   }
 
   function startTurn(text: string): void {
-    forgetEarly();
+    // A hidden answer gives way. The transcription of the words after this text goes on.
+    if (early) discardSpeculation(early);
     cut = false;
     const calls = pending?.calls ?? null;
     const answering = running !== null;
@@ -327,27 +390,38 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
   /** What to do with the words of a finished utterance. */
   function heard(text: string, pcm: Int16Array, from: number, sttStartedAt: number, measuredMs?: number | null): void {
     options.onVoiceMetric?.("voice_stt_final", measuredMs ?? performance.now() - sttStartedAt);
-    const echo = from < spokenUntil && isEcho(text, spoken);
-    if (text && !echo) {
+    if (text && !isOurVoice(text, pcm.length, from)) {
       misses = 0;
       vad.accepted();
       events.userText(text, true);
-      if (options.onLocalReflex?.(text)) {
-        forgetEarly();
-        cut = false;
-        events.turnEnd();
-        return;
-      }
-      startTurn(text);
+      if (options.onLocalReflex?.(text)) doneLocally(text);
+      else startTurn(text);
       return;
     }
     if (!text) vad.rejected(pcm);
     nothingSaid(false);
   }
 
+  /** The session did it without the model. What the words cut goes on after it, unless they were "para". */
+  function doneLocally(text: string): void {
+    const last = history.at(-1);
+    if (matchLocalCommand(text, config)?.kind === "cancel") {
+      cut = false;
+      if (pending) pending.stop = text;
+      else {
+        if (last && last.role !== "assistant") halt("Interrompido pelo usuário.");
+        // Without these words the next request would bring the stopped one back.
+        history.push({ role: "user", text, image: null });
+      }
+    }
+    if (cut && last && last.role !== "assistant") return nothingSaid();
+    cut = false;
+    events.turnEnd();
+  }
+
   /** Noise or a lost transcription: go on with what was happening. */
   function nothingSaid(emitTurnEnd = true): void {
-    if (running || pending) return;
+    if (running || pending || vad.speaking) return;
     const last = history.at(-1);
     if (cut && last && last.role !== "assistant") {
       cut = false;
@@ -359,8 +433,12 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
     {
       speaking(on) {
         if (closed) return;
-        vad.setSilenceMs(END_MS);
-        if (on) heardFrom = Date.now();
+        if (on) {
+          heardFrom = Date.now();
+          warmUp();
+          options.onSpeechOnset?.();
+        }
+        endAfter(END_MS);
         events.userSpeaking(on);
         // Barge-in: stop talking the moment the user really speaks, even if the model
         // already finished streaming text while neural audio is still playing.
@@ -377,52 +455,51 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
       },
       pause(pcm) {
         if (closed) return;
-        const startedAt = performance.now();
-        const mine: Early = { job: stt.transcribe(pcm), startedAt, sttMs: null, text: "", turn: null, frame: false };
+        const mine: Early = { job: stt.transcribe(pcm), samples: pcm.length, startedAt: performance.now(), sttMs: null, text: "", turn: null, frame: false, due: false, open: false, sure: false };
         early = mine;
         mine.job.then(
           (text) => {
-            mine.sttMs = performance.now() - startedAt;
-            if (closed || early !== mine || !text) return;
+            mine.sttMs = performance.now() - mine.startedAt;
+            if (closed || early !== mine) return;
             mine.text = text;
-            if (isUrgent(text)) {
-              vad.end();
-              return;
-            }
-            if (hasTrailingConnector(text)) {
-              vad.setSilenceMs(EXTENDED_END_MS);
-              return;
-            }
-            vad.setSilenceMs(END_MS);
-            if (!waiting && !running && !pending && !(heardFrom < spokenUntil && isEcho(text, spoken))) {
-              held = [];
-              Object.assign(mine, begin(text));
-            }
+            if (isUrgent(text)) vad.end();
+            else if (hasTrailingConnector(text)) expectMore(mine);
+            else weigh(mine);
           },
-          () => {
-            mine.sttMs = performance.now() - startedAt;
-          }, // utterance() reports it, or asks again.
+          () => {}, // utterance() reports it, or asks again.
+        );
+        options.eouClassifier?.(pcm).then(
+          (result) => {
+            if (closed || early !== mine || !result) return;
+            mine.eouMs = result.ms;
+            if (result.probability < 0.35) expectMore(mine);
+            else mine.sure = result.probability >= EOU_SURE && pcm.length >= EOU_MIN_SAMPLES;
+            weigh(mine);
+          },
+          () => {}, // The silence decides.
         );
       },
       resume() {
-        vad.setSilenceMs(END_MS);
+        endAfter(END_MS);
         forgetEarly();
+        options.onSpeechOnset?.();
       },
-      utterance(pcm) {
-        vad.setSilenceMs(END_MS);
+      utterance(pcm, silenceMs = 0) {
+        endAfter(END_MS);
         const mine = early;
         const from = heardFrom;
         const deliveredAt = performance.now();
+        options.onEouCommitted?.(silenceMs, mine?.eouMs);
         if (mine?.turn) {
           const sttMs = mine.sttMs ?? Math.max(0, performance.now() - mine.startedAt);
           options.onVoiceMetric?.("voice_stt_final", sttMs);
+          events.userText(mine.text, true);
+          if (closed || early !== mine) return;
           if (options.onLocalReflex?.(mine.text)) {
             forgetEarly();
             misses = 0;
-            cut = false;
             vad.accepted();
-            events.userText(mine.text, true);
-            events.turnEnd();
+            doneLocally(mine.text);
             return;
           }
           // The answer is on its way or ready: let it out.
@@ -432,7 +509,6 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
           misses = 0;
           cut = false;
           vad.accepted();
-          events.userText(mine.text, true);
           for (const effect of effects) if (!closed) effect();
           return;
         }
@@ -472,6 +548,9 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
 
   return {
     inputRate: 16000,
+    recallSessionHistory(query) {
+      return closed ? [] : archive.recall(query.slice(0, 200), 5);
+    },
     async connect(): Promise<void> {
       if (!endpoint) {
         events.failed("Informe o endereço do servidor em Configurações, por exemplo http://127.0.0.1:1234/v1.", { retryable: false, fix: "settings" });
@@ -481,26 +560,25 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
         events.failed("Escolha um modelo em Configurações.", { retryable: false, fix: "settings" });
         return;
       }
+      warmUp();
       events.ready();
     },
     sendAudio(pcm: Int16Array): void {
-      if (!closed) vad.push(pcm);
+      if (closed) return;
+      vad.push(pcm);
+      if (early && !early.due && vad.quietMs >= ANSWER_MS) {
+        early.due = true;
+        weigh(early);
+      }
     },
     sendFrame(jpeg: string): void {
       frame = jpeg;
       frameFresh = true;
     },
     sendText(text: string): void {
+      // The session wrote this text and already tried it as a local command: trying again here would loop on a failure.
       const clean = text.trim();
-      if (closed || !clean) return;
-      events.userText(clean, true);
-      if (options.onLocalReflex?.(clean)) {
-        forgetEarly();
-        cut = false;
-        events.turnEnd();
-        return;
-      }
-      startTurn(clean);
+      if (!closed && clean) startTurn(clean);
     },
     sendToolResults(results: ToolResult[]): void {
       // Only accept results matching the exact active generation and complete pending ID set.
@@ -517,14 +595,23 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
       const ordered = active.calls.map((c) => stripResultImage(byId.get(c.id)!));
       pending = null;
       history.push({ role: "tools", results: ordered, image: takeFrame() });
-      runModel();
+      if (active.stop) history.push({ role: "user", text: active.stop, image: null });
+      // The user is talking over the task: their words decide the next step.
+      if (vad.speaking || waiting) cut = true;
+      else runModel();
     },
     commitPtt(): void {
       if (!closed) vad.end();
     },
     interrupt(): void {
       forgetEarly();
-      halt("Interrompido pelo usuário.");
+      const calls = pending?.calls;
+      const stopped = halt("Interrompido pelo usuário.");
+      if (calls) events.toolCancelled(calls.map((call) => call.id));
+      hush();
+      events.interrupted();
+      cut = false;
+      if (stopped) runModel();
     },
     setResponseMode(mode: ResponseMode): void {
       responseMode = mode;
@@ -539,6 +626,9 @@ export function createCascadeBrain(options: CascadeOptions): Brain & { commitPtt
       halt("Sessão encerrada.");
       closed = true;
       vad.reset();
+      history.length = 0;
+      archive.clear();
+      frame = null;
     },
   };
 }

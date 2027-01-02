@@ -98,14 +98,16 @@ function Countdown({ request }: { request: ConfirmRequest }) {
 /** Confirmation card with reduced-motion-safe countdown ring and target details. */
 export function ConfirmCard({
   request,
+  muted,
   leaving,
   onAnswer,
 }: {
   request: ConfirmRequest;
+  muted: boolean;
   leaving: boolean;
   onAnswer: (ok: boolean) => void;
 }) {
-  const auto = request.autoAt !== null;
+  const auto = request.autoAt !== null && request.kind !== "pay" && request.kind !== "other";
   const titleId = useId();
   return (
     <section
@@ -134,7 +136,7 @@ export function ConfirmCard({
         </div>
       </div>
       <div className="card-actions">
-        {auto ? null : <span className="card-hint">ou responda falando</span>}
+        {auto || muted ? null : <span className="card-hint">ou diga “sim” ou “não”</span>}
         <button type="button" className="button" onClick={() => onAnswer(false)}>
           {auto ? "Cancelar" : "Não"}
           {auto ? <kbd>Esc</kbd> : null}
@@ -147,7 +149,7 @@ export function ConfirmCard({
   );
 }
 
-/** Recovery banner when dictation could not paste or focus moved to another window. */
+/** Recovery banner when dictation could not paste, the focus moved, or the session ended first. */
 export function DictationDraftCard({
   draft,
   onRetry,
@@ -189,7 +191,7 @@ export function DictationDraftCard({
         <div className="card-copy">
           <h2>Rascunho do ditado</h2>
           <p className="draft-text">{draft}</p>
-          <span className="draft-hint">O foco mudou antes da inserção.</span>
+          <span className="draft-hint">Não consegui inserir o texto inteiro, então ele ficou aqui.</span>
         </div>
       </div>
       <div className="card-actions">

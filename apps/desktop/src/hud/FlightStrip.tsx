@@ -1,7 +1,7 @@
 import type { ReactNode, RefObject } from "react";
 import { BrandMark } from "../shared/BrandMark.tsx";
 import { formatMs } from "../shared/format.ts";
-import type { Engine, EngineSnapshot, Phase } from "../shared/types.ts";
+import type { CaptureMode, Engine, EngineSnapshot, Phase } from "../shared/types.ts";
 import { Meters, PhaseLed } from "./Meters.tsx";
 
 const LABELS: Record<Phase, string> = {
@@ -176,6 +176,7 @@ export interface FlightStripProps {
   snap: EngineSnapshot;
   hotkey: string;
   paletteHotkey: string;
+  captureMode: CaptureMode;
   typing: boolean;
   draft: string;
   onDraftChange: (value: string) => void;
@@ -195,6 +196,7 @@ export function FlightStrip({
   snap,
   hotkey,
   paletteHotkey,
+  captureMode,
   typing,
   draft,
   onDraftChange,
@@ -215,14 +217,23 @@ export function FlightStrip({
   const hasActionMs =
     typeof snap.lastActionMs === "number" && Number.isFinite(snap.lastActionMs);
 
+  const counting =
+    Boolean(snap.confirm?.autoAt) &&
+    snap.confirm?.kind !== "pay" &&
+    snap.confirm?.kind !== "other";
+
   const label =
     phase === "acting"
       ? (snap.action ?? LABELS.acting)
-      : phase === "listening" && snap.muted
-        ? "Mic desligado"
-        : phase === "off" && dictating
-          ? "Ditando…"
-          : LABELS[phase];
+      : phase === "confirming" && counting
+        ? "Vou continuar"
+        : phase === "listening" && snap.muted
+          ? "Mic desligado"
+          : phase === "listening" && captureMode === "ptt" && !pttActive
+            ? "Segure para falar"
+            : phase === "off" && dictating
+              ? "Ditando…"
+              : LABELS[phase];
 
   const idleMinimal =
     phase === "off" && !dictating && !reconnecting && !pttActive;

@@ -221,7 +221,7 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-fn modifiers_down() -> u32 {
+pub(crate) fn modifiers_down() -> u32 {
     let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0;
     let mut bits = 0;
     for (bit, pressed) in [(CTRL, down(VK_CONTROL)), (ALT, down(VK_MENU)), (SHIFT, down(VK_SHIFT)), (WIN, down(VK_LWIN) || down(VK_RWIN))] {

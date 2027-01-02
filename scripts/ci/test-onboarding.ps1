@@ -4,7 +4,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $scriptsRoot = Join-Path $root 'scripts'
 $scriptFiles = @(Get-ChildItem -LiteralPath $scriptsRoot -Filter '*.ps1' -File -Recurse | Sort-Object FullName)
 if ($scriptFiles.Count -eq 0) { throw 'No PowerShell scripts were found under scripts/.' }

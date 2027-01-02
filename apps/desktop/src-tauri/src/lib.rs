@@ -3,6 +3,7 @@
 mod act;
 mod clipboard;
 mod config;
+mod decide;
 mod hotkey;
 mod log;
 mod net;
@@ -268,9 +269,13 @@ pub fn run() {
             net::http_stream,
             net::http_cancel,
             observe::observe,
+            observe::snapshot_uia,
+            decide::prepare_eou,
+            decide::classify_eou,
             observe::read_screen,
             observe::desktop_context,
             act::act,
+            act::act_and_observe,
             act::act_cancel,
             clipboard::clipboard_read,
             clipboard::clipboard_write,

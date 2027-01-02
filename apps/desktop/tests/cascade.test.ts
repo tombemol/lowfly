@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createActionLoop } from "../src/engine/action-loop.ts";
 import { createCascadeBrain, createSentences } from "../src/engine/cascade/index.ts";
-import { createSse, OLD_SCREEN, serverDelayMs, trimHistory, type Msg } from "../src/engine/cascade/llm.ts";
+import { createSse, OLD_SCREEN, serverDelayMs, type Msg } from "../src/engine/cascade/llm.ts";
 import { cleanTranscript, createStt, wavBytes } from "../src/engine/cascade/stt.ts";
 import { createVad } from "../src/engine/cascade/vad.ts";
 import { DEFAULT_CONFIG } from "../src/shared/types.ts";
@@ -19,6 +20,7 @@ function fakeNet(handler: (req: HttpRequest, n: number) => Reply) {
       throw new Error("no sockets in cascade");
     },
     async request(req): Promise<HttpResponse> {
+      if (req.method === "GET") return { status: 404, headers: {}, body: "" }; // only opens the connection
       requests.push(req);
       const reply = handler(req, requests.length);
       if (reply instanceof Error) throw reply.message;
@@ -172,6 +174,20 @@ test("vad: adapts to a louder room and cuts at 30 s", () => {
   assert.ok(ms > 29500 && ms <= 30000, `got ${ms}`);
 });
 
+test("vad: speech that comes back just before the end of the pause is not cut in two", () => {
+  const log: string[] = [];
+  const vad = createVad(
+    { speaking: (on) => log.push(`speaking:${on}`), utterance: () => log.push("utterance"), resume: () => log.push("resume") },
+    { pauseMs: 340, silenceMs: 520 },
+  );
+  feed(vad, noise(400, 30));
+  feed(vad, tone(600, 6000));
+  feed(vad, noise(500, 30));
+  feed(vad, tone(300, 6000));
+  feed(vad, noise(520, 30));
+  assert.deepEqual(log, ["speaking:true", "resume", "speaking:false", "utterance"]);
+});
+
 // ---------------------------------------------------------------- pieces
 
 test("sse: events split anywhere, CRLF, [DONE]", () => {
@@ -187,51 +203,6 @@ test("sentences: one event per finished sentence", () => {
   for (const piece of ["Abri o Chro", "me. A versão é 3.", "5 agora! Quer", " mais algo"]) s.push(piece);
   s.flush();
   assert.deepEqual(got, ["Abri o Chrome.", "A versão é 3.5 agora!", "Quer mais algo"]);
-});
-
-test("history: two newest screenshots, bounded, calls stay with results", () => {
-  const history: Msg[] = [];
-  for (let turn = 0; turn < 12; turn++) {
-    history.push({ role: "user", text: `pedido ${turn}`, image: `img-u${turn}` });
-    history.push({ role: "assistant", text: "", calls: [{ id: `c${turn}`, name: "click", args: {} }] });
-    history.push({ role: "tools", results: [{ id: `c${turn}`, name: "click", output: { ok: true } }], image: `img-t${turn}` });
-    history.push({ role: "assistant", text: "feito", calls: [] });
-  }
-  trimHistory(history);
-  assert.ok(history.length <= 30);
-  assert.equal(history[0]?.role, "user");
-  const images = history.flatMap((m) => (m.role !== "assistant" && m.image ? [m.image] : []));
-  assert.deepEqual(images, ["img-u11", "img-t11"]);
-  history.forEach((m, i) => {
-    if (m.role === "tools") assert.equal(history[i - 1]?.role, "assistant");
-    if (m.role === "assistant" && m.calls.length) assert.equal(history[i + 1]?.role, "tools");
-  });
-  // Screens leave in batches: up to four stay untouched, the fifth cuts back to two and marks what was written before.
-  const few: Msg[] = [{ role: "user", text: "pedido", image: "i0" }];
-  for (let i = 1; i <= 3; i++) {
-    few.push({ role: "assistant", text: "", calls: [{ id: `f${i}`, name: "click", args: {} }] });
-    few.push({ role: "tools", results: [{ id: `f${i}`, name: "click", output: {} }], image: `i${i}` });
-  }
-  trimHistory(few);
-  assert.equal(few.filter((m) => m.role !== "assistant" && m.image).length, 4);
-  assert.ok(few.every((m) => m.role !== "assistant" || !m.edited));
-  few.push({ role: "assistant", text: "", calls: [{ id: "f4", name: "click", args: {} }] });
-  few.push({ role: "tools", results: [{ id: "f4", name: "click", output: {} }], image: "i4" });
-  trimHistory(few);
-  assert.deepEqual(few.flatMap((m) => (m.role !== "assistant" && m.image ? [m.image] : [])), ["i3", "i4"]);
-  assert.ok(few.every((m) => m.role !== "assistant" || m.edited === true));
-  assert.ok(few[0]?.role === "user" && few[0].stale === true);
-  // One endless turn: the request stays, the oldest steps go.
-  const long: Msg[] = [{ role: "user", text: "tarefa longa", image: null }];
-  for (let i = 0; i < 40; i++) {
-    long.push({ role: "assistant", text: "", calls: [{ id: `k${i}`, name: "click", args: {} }] });
-    long.push({ role: "tools", results: [{ id: `k${i}`, name: "click", output: {} }], image: null });
-  }
-  trimHistory(long);
-  assert.ok(long.length <= 31);
-  assert.equal(long[0]?.role, "user");
-  assert.equal(long[1]?.role, "assistant");
-  assert.equal(long[long.length - 1]?.role, "tools");
 });
 
 test("server delay is read from the error body", () => {
@@ -262,7 +233,7 @@ test("openai wire: parallel tool calls in split chunks, results, image, usage", 
   ], true);
   const { net, requests } = fakeNet((_req, n) => ({ chunks: shred(n === 1 ? first : second) }));
   const r = recorder();
-  const b = brain("openai", "gpt-6.1-terra", net, r.events);
+  const b = brain("openai", "gpt-6-luna", net, r.events);
   await b.connect();
   b.sendFrame("FRAME1");
   b.sendText("abre a biblioteca");
@@ -292,7 +263,7 @@ test("openai wire: parallel tool calls in split chunks, results, image, usage", 
   assert.equal(req2.messages[5].content[1].image_url.url, "data:image/jpeg;base64,FRAME2");
   assert.deepEqual(r.log.filter((l) => l.startsWith("speak:")), ["speak:Vou abrir.", "speak:Pronto.", "speak:Abri a Biblioteca."]);
   assert.equal(r.usage.length, 2);
-  assert.ok(Math.abs((r.usage[0]?.usd ?? 0) - (1000 * 1 + 20 * 5) / 1e6) < 1e-12);
+  assert.ok(Math.abs((r.usage[0]?.usd ?? 0) - (1000 * 0.1 + 20 * 0.5) / 1e6) < 1e-12);
   assert.equal(r.failures.length, 0);
 });
 
@@ -459,6 +430,92 @@ test("barge-in cancels the stream; a new request cancels pending tools; recent s
   assert.match(toolMsgs[0].content, /cancelled/);
 });
 
+test("an interrupted Cascade request is asked again until it has an answer", async () => {
+  const { net, requests, cancelled } = fakeNet((_req, n) =>
+    n === 1
+      ? { hold: true }
+      : { chunks: [sse([{ choices: [{ index: 0, delta: { content: "Retomada." } }] }], true)] },
+  );
+  const r = recorder();
+  const b = brain("openai", "gpt-6-luna", net, r.events);
+  b.sendText("oi");
+  await until(() => requests.length === 1, "the first request");
+
+  b.interrupt();
+
+  await until(() => requests.length === 2, "the resumed request");
+  await until(() => r.log.includes("turnEnd"), "the resumed answer");
+  assert.equal(cancelled(), 1);
+  const users = JSON.parse(requests[1]?.body ?? "{}").messages.filter((m: { role: string }) => m.role === "user");
+  assert.deepEqual(users.map((m: { content: string }) => m.content), ["oi"]);
+  assert.ok(r.log.includes("model:Retomada."));
+});
+
+test("a dropped connection retries the follow-up that contains the tool result", async () => {
+  const call = sse([{ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "net_call", function: { name: "click", arguments: "{}" } }] } }] }], true);
+  const { net, requests } = fakeNet((_req, n) => {
+    if (n === 1) return { chunks: [call] };
+    if (n === 2) return new Error("error sending request: connection reset");
+    return { chunks: [sse([{ choices: [{ index: 0, delta: { content: "Continuei." } }] }], true)] };
+  });
+  const r = recorder();
+  const b = brain("openai", "gpt-6-luna", net, r.events);
+  b.sendText("faz a tarefa");
+  await until(() => r.calls.length === 1, "the tool call");
+  b.sendToolResults([{ id: "net_call", name: "click", output: { ok: true } }]);
+
+  await until(() => requests.length >= 3 || r.failures.length > 0, "the retry or failure");
+
+  assert.equal(requests.length, 3, "the disconnected follow-up gets exactly one retry");
+  await until(() => r.log.includes("turnEnd"), "the follow-up answer");
+  const messages = JSON.parse(requests[2]?.body ?? "{}").messages;
+  assert.deepEqual(messages.map((m: { role: string }) => m.role), ["system", "user", "assistant", "tool"]);
+  assert.ok(r.log.includes("model:Continuei."));
+  assert.equal(r.failures.length, 0);
+});
+
+test("a model on the user's own computer gets at most four screens: its context is small", async () => {
+  for (const [provider, most] of [["ollama", 4], ["custom", 4], ["openai", 8]] as const) {
+    const { net, requests } = fakeNet(() => ({ body: sse([{ choices: [{ index: 0, delta: { content: "Feito." } }] }], true) }));
+    const r = recorder();
+    const b = brain(provider, "some-model", net, r.events, { endpoints: { ...DEFAULT_CONFIG.endpoints, custom: "http://127.0.0.1:1234/v1" } });
+    for (let i = 1; i <= 12; i++) {
+      b.sendFrame(`FRAME${i}`);
+      b.sendText(`pedido ${i}`);
+      await until(() => r.log.filter((line) => line === "turnEnd").length === i, `answer ${i}`);
+    }
+    assert.equal(Math.max(...requests.map((q) => q.body?.match(/FRAME/g)?.length ?? 0)), most, provider);
+  }
+});
+
+test("only a step that failed asks the model to think harder", async () => {
+  /** What the session reports when the screen looks the same after the action. */
+  const same = (name: string, ok = true, evidence: string[] = []) => ({ ok, verification: createActionLoop().buildVerification({ ok, detail: "", changed: false, evidence }, "1", "1", name) });
+  const cases: [string, Record<string, unknown>, boolean][] = [
+    ["click", same("click"), true],
+    ["click", { ok: false, reason_code: "loop_blocked" }, true],
+    ["click", { ok: false, reason_code: "observation_stale" }, false], // skipped: the call before it changed the screen
+    ["open_url", same("open_url", true, ["browser_url_verified"]), false],
+    ["wait", same("wait"), false],
+    ["system", same("system"), false], // the volume
+    ["point_at", same("point_at"), false],
+    ["point_at", same("point_at", false), true],
+  ];
+  const effort = (req?: HttpRequest) => JSON.parse(req?.body ?? "{}").reasoning?.effort;
+  for (const [name, output, harder] of cases) {
+    const { net, requests } = fakeNet((_req, n) => ({
+      chunks: [sse([{ choices: [{ index: 0, delta: n === 1 ? { tool_calls: [{ index: 0, id: "x1", function: { name, arguments: "{}" } }] } : { content: "Pronto." } }] }], true)],
+    }));
+    const r = recorder();
+    const b = brain("openrouter", "openai/gpt-6.1-terra", net, r.events);
+    b.sendText("faz isso");
+    await until(() => r.calls.length === 1, "tool call");
+    b.sendToolResults([{ id: "x1", name, output }]);
+    await until(() => requests.length === 2, "next step");
+    assert.equal(effort(requests[1]) !== effort(requests[0]), harder, `${name} ${JSON.stringify(output)}`);
+  }
+});
+
 test("errors are Portuguese with the right fix; typing works without any STT", async () => {
   const cases: [number, string, RegExp, string | null][] = [
     [401, '{"error":{"message":"Incorrect API key provided"}}', /chave de OpenAI não foi aceita/, "settings"],
@@ -500,6 +557,12 @@ test("stt auto: active provider first, then groq, openai, gemini, local; remembe
   await stt.transcribe(tone(500, 5000));
   assert.equal(requests.length, 4, "the working engine is remembered");
   assert.equal(stt.engine, "gemini");
+
+  const refused = fakeNet((req) => (req.url.includes("groq") ? { status: 401 } : { body: "{}" }));
+  const login = createStt({ net: refused.net, config: { ...DEFAULT_CONFIG, provider: "openai", openaiAuth: "chatgpt" }, provider: "openai", language: "pt-BR" });
+  await login.transcribe(tone(500, 5000));
+  await login.transcribe(tone(500, 5000));
+  assert.deepEqual(refused.requests.map((q) => new URL(q.url).host.split(".").at(-2)), ["groq", "googleapis", "googleapis"], "a refused key is not tried for every command");
 
   const own = fakeNet(() => ({ body: '{"text":" Legendas pela comunidade Amara.org "}' }));
   const openai = createStt({ net: own.net, config: { ...DEFAULT_CONFIG, provider: "openai" }, provider: "openai", language: "pt-BR" });

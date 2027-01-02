@@ -537,10 +537,8 @@ mod native_mouse_tests {
                     }
                 }
                 if !state.is_null()
-                    && x >= TARGET.left
-                    && x < TARGET.right
-                    && y >= TARGET.top
-                    && y < TARGET.bottom
+                    && (TARGET.left..TARGET.right).contains(&x)
+                    && (TARGET.top..TARGET.bottom).contains(&y)
                 {
                     unsafe {
                         (*state).clicked.store(true, Ordering::Release);

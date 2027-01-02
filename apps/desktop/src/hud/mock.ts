@@ -4,7 +4,7 @@
 //   ?dictating=1  ?draft=1  ?history=1  ?palette=1  ?typing=1  ?guide=1
 //   ?reconnecting=1  ?report=1  ?report=1&friction=1  ?report-error=1
 //   ?mode=both|voice|text  ?theme=dark|light  ?ptt=1  ?aec=0  ?guard-error=1
-//   ?muted=1  ?long=1  ?kind=send|delete|pay  ?confirm=ask  ?fix=settings|retry|microphone
+//   ?muted=1  ?long=1  ?kind=send|delete|pay|other  ?confirm=ask  ?fix=settings|retry|microphone
 //   ?demo=1  ?silent=1
 import type {
   ConfirmRequest,
@@ -51,6 +51,16 @@ function confirmFor(auto: boolean, kind: ConfirmRequest["kind"], long: boolean):
       kind,
       title: "Pagar R$ 249,90 na Steam",
       detail: "Forza Horizon 5, no cartão com final 4821.",
+      autoAt: null,
+      totalMs: 0,
+    };
+  }
+  if (kind === "other") {
+    return {
+      id: "mock-other",
+      kind,
+      title: "Posso continuar?",
+      detail: "Executar comando no Terminal",
       autoAt: null,
       totalMs: 0,
     };
@@ -102,7 +112,6 @@ function createSampleHistory(): SessionTurnEntry[] {
           label: "Aumentar volume para 70%",
           status: "ok",
           detail: "Controle de mídia atualizado",
-          evidence: ["uia", "focus"],
         },
       ],
       modelText: "Pronto, trouxe o Spotify para frente e subi o volume para 70%.",
@@ -116,7 +125,6 @@ function createSampleHistory(): SessionTurnEntry[] {
           label: "Destacar “Exportar Markdown”",
           status: "unchanged",
           detail: "Elemento destacado sem clicar",
-          evidence: ["uia"],
         },
       ],
       modelText: "Destaquei o botão “Exportar Markdown” no canto superior direito.",
@@ -130,7 +138,6 @@ function createSampleHistory(): SessionTurnEntry[] {
           label: "Fechar aba “Grafana — staging”",
           status: "failed",
           detail: "Janela mudou antes do clique",
-          evidence: ["focus"],
         },
       ],
       modelText: "Não consegui fechar porque o Chrome trocou de aba antes do clique.",

@@ -12,6 +12,17 @@ const ACTION_STATUS_LABEL: Record<SessionTurnAction["status"], string> = {
   cancelled: "Cancelado",
 };
 
+/** The tags come from run.rs. One without words here is not shown. */
+const EVIDENCE_LABEL: Record<string, string> = {
+  frame_diff: "a tela mudou",
+  window_changed: "a janela mudou",
+  focus_changed: "o campo mudou",
+  toggle_changed: "a opção mudou",
+  scroll_changed: "a página rolou",
+  uia_value_changed: "o texto mudou",
+  browser_url_verified: "o endereço abriu",
+};
+
 function formatEntryTime(atMs: number): { label: string; title: string } {
   if (atMs >= 1_000_000_000_000) {
     const formatted = formatDateTimePtBr(atMs);
@@ -45,14 +56,17 @@ async function copyTextSafe(text: string): Promise<boolean> {
 
 export interface HistoryDrawerProps {
   history: SessionTurnEntry[];
+  /** Without a session nothing is still to be done: an action left open was cut off. */
+  running: boolean;
   onRetry: (userText: string) => void;
   onClear: () => void;
   onClose: () => void;
 }
 
-/** Expandable in-session timeline ("Ouvi → Fiz → Resultado") with evidence tags, copy, retry, and clear. */
+/** Expandable in-session timeline ("Ouvi → Ações → Resposta") with evidence tags, copy, retry, and clear. */
 export function HistoryDrawer({
   history,
+  running,
   onRetry,
   onClear,
   onClose,
@@ -121,6 +135,11 @@ export function HistoryDrawer({
             {history.map((entry) => {
               const time = formatEntryTime(entry.atMs);
               const isCopied = copiedId === entry.id;
+              const actions = entry.actions.map((action): SessionTurnAction => ({
+                ...action,
+                status: action.status === "pending" && !running ? "unverified" : action.status,
+                evidence: action.evidence?.flatMap((tag) => EVIDENCE_LABEL[tag] ?? []),
+              }));
               return (
                 <li className="history-entry" key={entry.id}>
                   <div className="history-entry-top">
@@ -146,11 +165,11 @@ export function HistoryDrawer({
                     </div>
                   ) : null}
 
-                  {entry.actions.length > 0 ? (
+                  {actions.length > 0 ? (
                     <div className="history-row">
-                      <span className="history-label">Fiz</span>
+                      <span className="history-label">Ações</span>
                       <div className="history-actions">
-                        {entry.actions.map((action, index) => (
+                        {actions.map((action, index) => (
                           <div
                             className={`history-action is-${action.status}`}
                             key={`${entry.id}-act-${index}`}

@@ -44,6 +44,12 @@ pub enum DiagnosticEventKind {
     VoiceLlmFirstToken,
     VoiceTtsFirstAudio,
     VoiceFirstPlayed,
+    VoiceToAction,
+    LocalCommand,
+    ModelRequest,
+    EouCommitted,
+    EouInference,
+    UiaPrefetched,
     SessionEnded,
 }
 
@@ -85,6 +91,14 @@ pub struct SessionReportTotals {
     pub output_tokens: u64,
     pub estimated_usd: Option<f64>,
     pub dropped_events: u32,
+    #[serde(default)]
+    pub local_commands: u32,
+    #[serde(default)]
+    pub local_fallbacks: u32,
+    #[serde(default)]
+    pub model_requests: u32,
+    #[serde(default)]
+    pub loop_blocked: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -159,6 +173,59 @@ fn diagnostic(code: &str, severity: &str, count: u32, message: &str) -> SessionD
     }
 }
 
+/// The command went out and nobody saw the result. It may well be done, so it is not a failure.
+fn unanswered(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "partly_done" => "a ação parou no meio",
+        "invoke_uncertain" => "o programa não confirmou o clique",
+        "launch_timeout" => "o programa demorou para abrir",
+        "window_minimized_to_tray" => "a janela foi para perto do relógio em vez de fechar",
+        "window_save_dialog" => "a janela fez uma pergunta antes de fechar",
+        "window_close_timeout" => "a janela demorou para fechar",
+        "window_state_timeout" | "window_snap_timeout" => "o Windows não confirmou a mudança da janela",
+        _ => return None,
+    })
+}
+
+/// Nothing was done. A code without words here stays out of the text.
+fn refused(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "target_not_found" => "o item não foi encontrado na tela",
+        "stale_frame" => "a tela mudou antes da ação",
+        "focus_changed" => "outra janela estava na frente",
+        "elevated_target" => "a janela está aberta como administrador",
+        "not_editable" => "não havia campo de texto selecionado",
+        "focus_unverified" => "o Windows não informou em qual campo escrever",
+        "guard_unavailable" => "o monitor de mouse e teclado estava desligado",
+        "app_not_found" => "o programa não foi encontrado neste computador",
+        "catalogue_unavailable" => "o Windows não mostrou a lista de programas",
+        "focus_denied" => "o Windows não trouxe a janela para a frente",
+        "shell_rejected" => "o Windows não abriu o programa ou o link",
+        _ => return None,
+    })
+}
+
+/// " Motivo: …" for the events of one kind, or nothing when no cause is known.
+fn why(events: &[DiagnosticEvent], kind: DiagnosticEventKind, words: fn(&str) -> Option<&'static str>) -> String {
+    let mut causes = Vec::new();
+    for cause in events.iter().filter(|e| e.kind == kind).filter_map(|e| words(e.reason_code.as_deref()?)) {
+        if !causes.contains(&cause) {
+            causes.push(cause);
+        }
+    }
+    if causes.is_empty() { String::new() } else { format!(" Motivo: {}.", causes.join("; ")) }
+}
+
+/// The page counts every action without a good answer as failed, also the ones whose result nobody knows.
+fn settle(input: &mut SessionReportInput) {
+    for event in &mut input.events {
+        if event.kind == DiagnosticEventKind::ActionFailed && event.reason_code.as_deref().and_then(unanswered).is_some() {
+            event.kind = DiagnosticEventKind::ActionUnverified;
+            input.totals.action_failures = input.totals.action_failures.saturating_sub(1);
+        }
+    }
+}
+
 pub fn diagnose(input: &SessionReportInput) -> Vec<SessionDiagnostic> {
     let mut out = Vec::new();
     let ready_ms = input
@@ -168,10 +235,13 @@ pub fn diagnose(input: &SessionReportInput) -> Vec<SessionDiagnostic> {
         .map(|e| e.at_ms);
     let failures = event_count(&input.events, DiagnosticEventKind::ProviderFailed);
     let mic_failures = event_count(&input.events, DiagnosticEventKind::MicFailed);
-    let disconnects = input.totals.disconnects.max(event_count(
-        &input.events,
-        DiagnosticEventKind::SocketClosed,
-    ));
+    // A provider renews a long connection by itself. Only a drop says something about the network.
+    let drops = input
+        .events
+        .iter()
+        .filter(|e| e.kind == DiagnosticEventKind::SocketClosed)
+        .filter(|e| !matches!(e.code.as_deref(), Some("planned_renewal" | "go_away")))
+        .count() as u32;
     if let Some(ms) = ready_ms.filter(|ms| *ms >= 5_000) {
         out.push(diagnostic("connection_delay", "warning", 1, &format!("A conexão levou {:.1} s para ficar pronta. Verifique a rede e a disponibilidade do provedor.", ms as f64 / 1000.0)));
     }
@@ -181,12 +251,12 @@ pub fn diagnose(input: &SessionReportInput) -> Vec<SessionDiagnostic> {
     if mic_failures > 0 {
         out.push(diagnostic("microphone_failure", "error", mic_failures, "O microfone não pôde ser iniciado. Confira o dispositivo selecionado e as permissões de áudio."));
     }
-    if disconnects >= 2 {
+    if drops >= 2 {
         out.push(diagnostic(
             "frequent_disconnects",
             "warning",
-            disconnects,
-            "A conexão caiu ou foi reconectada várias vezes. Confira a estabilidade da rede e o tamanho da sessão.",
+            drops,
+            "A conexão caiu várias vezes. Confira a estabilidade da rede.",
         ));
     }
     let action_durations: Vec<u64> = input
@@ -196,7 +266,8 @@ pub fn diagnose(input: &SessionReportInput) -> Vec<SessionDiagnostic> {
             e.kind == DiagnosticEventKind::ActionSucceeded
                 || e.kind == DiagnosticEventKind::ActionFailed
         })
-        .filter(|e| e.code.as_deref() != Some("wait"))
+        // These take as long as the program or the page needs.
+        .filter(|e| !matches!(e.code.as_deref(), Some("wait" | "open_app" | "open_url")))
         .filter_map(|e| e.duration_ms)
         .collect();
     let slow = action_durations.iter().filter(|&&d| d >= 2_500).count() as u32;
@@ -206,58 +277,41 @@ pub fn diagnose(input: &SessionReportInput) -> Vec<SessionDiagnostic> {
         action_durations.iter().sum::<u64>() / action_durations.len() as u64
     };
     if slow > 0 || average >= 1_200 {
-        out.push(diagnostic(
-            "slow_actions",
-            "warning",
-            slow.max(1),
-            &format!(
-                "As ações levaram em média {:.1} s. Alvos mais claros na tela podem ajudar.",
-                average as f64 / 1000.0
-            ),
-        ));
+        let fact = if slow > 0 { "Uma ou mais ações levaram mais de 2,5 s." } else { "As ações levaram em média mais de 1 s." };
+        let message = format!("{fact} Dizer o nome do item como ele aparece na tela pode ajudar.");
+        out.push(diagnostic("slow_actions", "warning", slow.max(1), &message));
     }
     let actions = input.totals.actions;
     if input.totals.point_fallbacks >= 2
         && actions > 0
         && (input.totals.point_fallbacks as f64 / actions as f64) >= 0.40
     {
-        out.push(diagnostic("point_fallback_rate", "warning", input.totals.point_fallbacks, "Muitas ações com rótulo caíram em coordenadas da tela. Descreva o alvo com mais precisão ou use look com SoM."));
+        out.push(diagnostic("point_fallback_rate", "warning", input.totals.point_fallbacks, "Muitas vezes o LowFly não achou o item pelo nome e clicou pela posição na tela. Diga o nome como ele aparece na tela."));
     }
     if input.totals.unchanged_actions >= 2 {
-        out.push(diagnostic("unchanged_actions", "warning", input.totals.unchanged_actions, "Várias ações não produziram uma mudança visível. Confira se o alvo e o estado da janela estão corretos (ou use look com zoom/SoM)."));
+        out.push(diagnostic("unchanged_actions", "warning", input.totals.unchanged_actions, "Várias ações não mudaram nada visível na tela. Confira se a janela certa estava na frente."));
     }
-    let failure_count = input
-        .totals
-        .action_failures
-        .max(event_count(&input.events, DiagnosticEventKind::ActionFailed));
+    // A repetition that LowFly stopped was never tried.
+    let failed = input
+        .events
+        .iter()
+        .filter(|e| e.kind == DiagnosticEventKind::ActionFailed && e.reason_code.as_deref() != Some("loop_blocked"))
+        .count() as u32;
+    let failure_count = input.totals.action_failures.max(failed);
+    let cause = why(&input.events, DiagnosticEventKind::ActionFailed, refused);
     if actions >= 3 && (failure_count as f64 / actions as f64) >= 0.25 {
-        out.push(diagnostic(
-            "action_failure_rate",
-            "warning",
-            failure_count,
-            "Uma parte considerável das ações falhou. Tente dividir o pedido em etapas menores.",
-        ));
+        let advice = if cause.is_empty() { " Tente dividir o pedido em etapas menores." } else { &cause };
+        let message = format!("Uma parte considerável das ações falhou.{advice}");
+        out.push(diagnostic("action_failure_rate", "warning", failure_count, &message));
     } else if failure_count > 0 {
-        let mut unique_reasons = Vec::new();
-        for reason_code in input
-            .events
-            .iter()
-            .filter(|e| e.kind == DiagnosticEventKind::ActionFailed)
-            .filter_map(|e| e.reason_code.as_deref().and_then(safe_code))
-        {
-            if !unique_reasons.contains(&reason_code) {
-                unique_reasons.push(reason_code);
-            }
-        }
-        let message = if unique_reasons.is_empty() {
-            "Houve falha isolada em uma ou mais ações durante a sessão.".into()
-        } else {
-            format!(
-                "Houve falha isolada em uma ou mais ações (motivo: {}).",
-                unique_reasons.join(", ")
-            )
-        };
+        let message = format!("Houve falha isolada em uma ou mais ações.{cause}");
         out.push(diagnostic("action_failure", "warning", failure_count, &message));
+    }
+    let unconfirmed = input.events.iter().filter_map(|e| unanswered(e.reason_code.as_deref()?)).count() as u32;
+    if unconfirmed > 0 {
+        let cause = why(&input.events, DiagnosticEventKind::ActionUnverified, unanswered);
+        let message = format!("Uma ou mais ações ficaram sem confirmação de que deram certo.{cause}");
+        out.push(diagnostic("action_unconfirmed", "info", unconfirmed, &message));
     }
     if input.totals.action_cancellations >= 2 {
         out.push(diagnostic(
@@ -271,10 +325,11 @@ pub fn diagnose(input: &SessionReportInput) -> Vec<SessionDiagnostic> {
         out.push(diagnostic("repeated_user_takeover", "info", input.totals.takeovers, "Você retomou o controle várias vezes; aguarde a ação terminar ou faça pedidos menores."));
     }
     if input.totals.confirmation_rejections >= 2 {
-        out.push(diagnostic("confirmation_rejections", "info", input.totals.confirmation_rejections, "Várias confirmações foram recusadas. Revise o pedido para deixar claro o resultado esperado."));
+        out.push(diagnostic("confirmation_rejections", "info", input.totals.confirmation_rejections, "Várias confirmações foram recusadas ou ficaram sem resposta. Revise o pedido para deixar claro o resultado esperado."));
     }
     let duration = input.ended_at.saturating_sub(input.started_at);
-    if duration < 10_000 || ready_ms.is_none() {
+    let worked = input.totals.turns + input.totals.actions + input.totals.local_commands > 0;
+    if ready_ms.is_none() || (duration < 10_000 && !worked) {
         out.push(diagnostic(
             "short_session",
             "info",
@@ -328,6 +383,39 @@ fn reason(reason: &SessionEndReason) -> &'static str {
     }
 }
 
+fn plural(count: u32, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+fn reason_label(reason: &SessionEndReason) -> &'static str {
+    match reason {
+        SessionEndReason::UserStop => "Parada pelo usuário",
+        SessionEndReason::IdleTimeout => "Tempo ocioso",
+        SessionEndReason::PanicStop => "Parada de emergência",
+        SessionEndReason::ConnectionFailed => "Falha de conexão",
+        SessionEndReason::MicrophoneFailed => "Falha no microfone",
+        SessionEndReason::Reconfigured => "Reconfigurado",
+        SessionEndReason::AppExit => "App fechado",
+    }
+}
+
+fn latency_rows(events: &[DiagnosticEvent], stages: &[(&str, DiagnosticEventKind)]) -> String {
+    let mut rows = String::new();
+    for (label, kind) in stages {
+        let mut samples: Vec<_> = events.iter()
+            .filter(|e| e.kind == *kind)
+            .filter_map(|e| e.duration_ms)
+            .collect();
+        if samples.is_empty() {
+            continue;
+        }
+        samples.sort_unstable();
+        let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+        rows.push_str(&format!("| {label} | {} | {} ms | {} ms |\n", samples.len(), percentile(50), percentile(95)));
+    }
+    rows
+}
+
 pub fn render_markdown(
     input: &SessionReportInput,
     summary: &SessionReportSummary,
@@ -343,11 +431,12 @@ pub fn render_markdown(
         .map(|v| format!("${v:.4}"))
         .unwrap_or_else(|| "Não disponível".into());
     let mut md = format!(
-        "---\ntags: [lowfly, relatorio]\ntitle: Relatório de sessão {id}\nstartedAt: {start}\nendedAt: {finish}\nendReason: {end}\n---\n\n# Relatório de sessão\n\n> Resumo local da sessão. A linha do tempo contém apenas eventos técnicos; nenhum texto falado ou digitado é incluído.\n\n## Resumo\n\n| Métrica | Valor |\n|---|---:|\n| Início | {start} |\n| Fim | {finish} |\n| Duração | {duration:.1} s |\n| Encerramento | `{end}` |\n| Provedor / modelo | {provider} / {model} |\n| Versão / sistema | {version} / {os} |\n| Turnos | {turns} |\n| Ações (falhas / canceladas) | {actions} ({fails} / {cancelled}) |\n| Alternativas por ponto | {points} |\n| Cliques por coordenada | {coord_clicks} |\n| Ações sem mudança | {unchanged} |\n| Confirmações (recusadas) | {confirms} ({rejects}) |\n| Retomadas de controle | {takeovers} |\n| Desconexões | {disconnects} |\n| Memórias (consultas / salvas) | {memory_recalls} / {memory_saves} |\n| Tokens (entrada / saída) | {itokens} / {otokens} |\n| Custo estimado | {cost} |\n| Eventos descartados | {dropped} |\n",
+        "---\ntags: [lowfly, relatorio]\ntitle: Relatório de sessão {id}\nstartedAt: {start}\nendedAt: {finish}\nendReason: {end}\n---\n\n# Relatório de sessão\n\n> Resumo local da sessão. A linha do tempo contém apenas eventos técnicos; nenhum texto falado ou digitado é incluído.\n\n## Resumo\n\n| Métrica | Valor |\n|---|---:|\n| Início | {start} |\n| Fim | {finish} |\n| Duração | {duration:.1} s |\n| Encerramento | {end_label} |\n| Provedor / modelo | {provider} / {model} |\n| Versão / sistema | {version} / {os} |\n| Turnos | {turns} |\n| Ações (falhas / canceladas) | {actions} ({fails} / {cancelled}) |\n| Alternativas por ponto | {points} |\n| Cliques por coordenada | {coord_clicks} |\n| Ações sem mudança | {unchanged} |\n| Confirmações (recusadas ou sem resposta) | {confirms} ({rejects}) |\n| Retomadas de controle | {takeovers} |\n| Reconexões | {disconnects} |\n| Memórias (consultas / salvas) | {memory_recalls} / {memory_saves} |\n| Tokens (entrada / saída) | {itokens} / {otokens} |\n| Custo estimado | {cost} |\n| Eventos descartados | {dropped} |\n",
         id = summary.id,
         start = started_at,
         finish = ended_at,
         end = reason(&input.end_reason),
+        end_label = reason_label(&input.end_reason),
         provider = provider_label(&input.provider),
         model = md_escape(&input.model),
         version = md_escape(&input.app_version),
@@ -375,37 +464,55 @@ pub fn render_markdown(
         md.push_str("Nenhum atrito recorrente foi detectado nesta sessão.\n");
     }
     for d in diagnostics {
+        let severity = match d.severity.as_str() {
+            "error" => "Erro",
+            "warning" => "Atenção",
+            _ => "Aviso",
+        };
         md.push_str(&format!(
-            "- **{}** ({}, {} ocorrência(s)): {}\n",
-            d.code, d.severity, d.count, d.message
+            "- **{severity}** ({}): {}\n",
+            plural(d.count, "ocorrência", "ocorrências"),
+            d.message
         ));
     }
     let stage_summary = [
-        ("STT final", DiagnosticEventKind::VoiceSttFinal),
-        ("1º token LLM", DiagnosticEventKind::VoiceLlmFirstToken),
-        ("1º áudio TTS", DiagnosticEventKind::VoiceTtsFirstAudio),
-        ("1ª amostra tocada", DiagnosticEventKind::VoiceFirstPlayed),
+        ("Transcrição pronta", DiagnosticEventKind::VoiceSttFinal),
+        ("Primeira resposta do modelo", DiagnosticEventKind::VoiceLlmFirstToken),
+        ("Primeiro áudio da voz", DiagnosticEventKind::VoiceTtsFirstAudio),
+        ("Primeiro som tocado", DiagnosticEventKind::VoiceFirstPlayed),
+        ("Do fim da fala até a primeira ação", DiagnosticEventKind::VoiceToAction),
     ];
-    let mut voice_rows = Vec::new();
-    for (label, kind) in stage_summary {
-        let mut samples: Vec<u64> = events
-            .iter()
-            .filter(|e| e.kind == kind)
-            .filter_map(|e| e.duration_ms)
-            .collect();
-        if !samples.is_empty() {
-            samples.sort_unstable();
-            let p50 = samples[samples.len() / 2];
-            let p95_idx = ((samples.len() * 95) / 100).min(samples.len() - 1);
-            let p95 = samples[p95_idx];
-            voice_rows.push(format!("| {label} | {} | {p50} ms | {p95} ms |\n", samples.len()));
-        }
-    }
+    let voice_rows = latency_rows(events, &stage_summary);
     if !voice_rows.is_empty() {
-        md.push_str("\n## Latência de voz (p50 / p95)\n\n| Etapa | Amostras | p50 | p95 |\n|---|---:|---:|---:|\n");
-        for row in voice_rows {
-            md.push_str(&row);
-        }
+        md.push_str("\n## Latência de voz\n\nMetade das vezes levou até o p50; 95% das vezes, até o p95.\n\n| Etapa | Amostras | p50 | p95 |\n|---|---:|---:|---:|\n");
+        md.push_str(&voice_rows);
+    }
+    let t = &input.totals;
+    let routed: String = [
+        ("No computador", t.local_commands),
+        ("Enviados ao modelo", t.model_requests),
+        ("Desses, tentados antes no computador", t.local_fallbacks),
+    ]
+    .iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(label, count)| format!("- {label}: {}\n", plural(*count, "pedido", "pedidos")))
+    .collect();
+    if !routed.is_empty() {
+        md.push_str("\n## Quem resolveu cada pedido\n\n");
+        md.push_str(&routed);
+    }
+    if t.loop_blocked > 0 {
+        md.push_str(&format!("\nRepetições bloqueadas: {}\n", t.loop_blocked));
+    }
+    let local_rows = latency_rows(events, &[
+        ("Reconhecimento do comando", DiagnosticEventKind::LocalCommand),
+        ("Silêncio até fechar a fala", DiagnosticEventKind::EouCommitted),
+        ("Detector de fim de fala", DiagnosticEventKind::EouInference),
+        ("Leitura antecipada da janela", DiagnosticEventKind::UiaPrefetched),
+    ]);
+    if !local_rows.is_empty() {
+        md.push_str("\n## Tempos no computador\n\n| Etapa | Amostras | p50 | p95 |\n|---|---:|---:|---:|\n");
+        md.push_str(&local_rows);
     }
     md.push_str("\n## Linha do tempo técnica\n\n| Tempo | Evento | Código | Origem | Duração | Mudou a tela |\n|---:|---|---|---|---:|---|\n");
     for e in events {
@@ -497,19 +604,25 @@ fn event_name(k: &DiagnosticEventKind) -> &'static str {
         DiagnosticEventKind::ModelTurnEnded => "turno encerrado",
         DiagnosticEventKind::ActionStarted => "ação iniciada",
         DiagnosticEventKind::ActionSucceeded => "ação concluída",
-        DiagnosticEventKind::ActionUnverified => "ação sem mudança",
+        DiagnosticEventKind::ActionUnverified => "ação sem confirmação",
         DiagnosticEventKind::ActionFailed => "ação falhou",
         DiagnosticEventKind::ActionCancelled => "ação cancelada",
         DiagnosticEventKind::ConfirmationRequested => "confirmação solicitada",
         DiagnosticEventKind::ConfirmationApproved => "confirmação aprovada",
-        DiagnosticEventKind::ConfirmationRejected => "confirmação recusada",
+        DiagnosticEventKind::ConfirmationRejected => "confirmação recusada ou sem resposta",
         DiagnosticEventKind::UserTakeover => "controle retomado",
         DiagnosticEventKind::MemoryRecalled => "memória consultada",
         DiagnosticEventKind::MemorySaved => "memória salva",
-        DiagnosticEventKind::VoiceSttFinal => "STT finalizado",
-        DiagnosticEventKind::VoiceLlmFirstToken => "1º token LLM",
-        DiagnosticEventKind::VoiceTtsFirstAudio => "1º áudio TTS",
-        DiagnosticEventKind::VoiceFirstPlayed => "1ª amostra tocada",
+        DiagnosticEventKind::VoiceSttFinal => "transcrição pronta",
+        DiagnosticEventKind::VoiceLlmFirstToken => "primeira resposta do modelo",
+        DiagnosticEventKind::VoiceTtsFirstAudio => "primeiro áudio da voz",
+        DiagnosticEventKind::VoiceFirstPlayed => "primeiro som tocado",
+        DiagnosticEventKind::VoiceToAction => "do fim da fala até a primeira ação",
+        DiagnosticEventKind::LocalCommand => "comando reconhecido no computador",
+        DiagnosticEventKind::ModelRequest => "pedido enviado ao modelo",
+        DiagnosticEventKind::EouCommitted => "silêncio até fechar a fala",
+        DiagnosticEventKind::EouInference => "detector de fim de fala",
+        DiagnosticEventKind::UiaPrefetched => "janela lida antecipadamente",
         DiagnosticEventKind::SessionEnded => "sessão encerrada",
     }
 }
@@ -567,11 +680,12 @@ fn atomic_write(path: &std::path::Path, text: &str) -> Result<(), String> {
     })
 }
 
-fn build(input: SessionReportInput, dir: &std::path::Path) -> Result<SessionReport, String> {
+fn build(mut input: SessionReportInput, dir: &std::path::Path) -> Result<SessionReport, String> {
     let id = make_id(&input);
     if !valid_id(&id) {
         return Err("Identificador de sessão inválido.".into());
     }
+    settle(&mut input);
     let events = safe_events(&input.events);
     let diagnostics = diagnose(&input);
     let summary = SessionReportSummary {
@@ -760,6 +874,10 @@ mod tests {
                 output_tokens: 20,
                 estimated_usd: Some(0.01),
                 dropped_events: 0,
+                local_commands: 0,
+                local_fallbacks: 0,
+                model_requests: 0,
+                loop_blocked: 0,
             },
             events: vec![
                 DiagnosticEvent {
@@ -783,6 +901,111 @@ mod tests {
             ],
         }
     }
+    fn event(kind: DiagnosticEventKind, code: &str, reason_code: Option<&str>) -> DiagnosticEvent {
+        DiagnosticEvent {
+            at_ms: 10_000,
+            kind,
+            code: Some(code.into()),
+            reason_code: reason_code.map(str::to_owned),
+            source: None,
+            changed: Some(false),
+            duration_ms: Some(500),
+        }
+    }
+    fn message(diagnostics: &[SessionDiagnostic], code: &str) -> Option<String> {
+        diagnostics.iter().find(|d| d.code == code).map(|d| d.message.clone())
+    }
+    #[test]
+    fn legacy_totals_default_to_zero() {
+        let mut legacy = serde_json::to_value(fixture()).unwrap();
+        for key in ["localCommands", "localFallbacks", "modelRequests"] {
+            legacy["totals"].as_object_mut().unwrap().remove(key).unwrap();
+        }
+        let input: SessionReportInput = serde_json::from_value(legacy).unwrap();
+        assert_eq!(input.totals, fixture().totals);
+    }
+
+    #[test]
+    fn routing_metrics_use_nearest_rank_without_command_text() {
+        let mut input = fixture();
+        let event = input.events[0].clone();
+        input.totals.local_commands = 3;
+        for ms in [7, 30, 2] {
+            input.events.push(DiagnosticEvent {
+                kind: DiagnosticEventKind::LocalCommand,
+                duration_ms: Some(ms),
+                ..event.clone()
+            });
+        }
+        let dir = std::env::temp_dir().join(format!("lowfly-routing-{}", std::process::id()));
+        let report = build(input, &dir).unwrap();
+        assert!(report.markdown.contains("## Quem resolveu cada pedido"));
+        assert!(report.markdown.contains("| Reconhecimento do comando | 3 | 7 ms | 30 ms |"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn loop_blocks_are_kept() {
+        let mut value = serde_json::to_value(fixture()).unwrap();
+        value["totals"]["loopBlocked"] = 2.into();
+        let input: SessionReportInput = serde_json::from_value(value).unwrap();
+        assert_eq!(serde_json::to_value(input).unwrap()["totals"]["loopBlocked"], 2);
+    }
+
+    #[test]
+    fn routing_section_is_plain_portuguese_without_zeros() {
+        let dir = std::env::temp_dir().join(format!("lowfly-plain-{}", std::process::id()));
+        let mut input = fixture();
+        input.totals.local_commands = 1;
+        input.totals.model_requests = 4;
+        let markdown = build(input.clone(), &dir).unwrap().markdown;
+        assert!(markdown.contains("- No computador: 1 pedido\n- Enviados ao modelo: 4 pedidos\n\n"));
+        input.totals.local_fallbacks = 2;
+        let markdown = build(input.clone(), &dir).unwrap().markdown;
+        assert!(markdown.contains("- Enviados ao modelo: 4 pedidos\n- Desses, tentados antes no computador: 2 pedidos\n"));
+        assert!(markdown.contains("| Encerramento | Parada pelo usuário |"));
+
+        input.totals.local_commands = 0;
+        input.totals.local_fallbacks = 0;
+        input.totals.model_requests = 0;
+        input.events.push(DiagnosticEvent {
+            kind: DiagnosticEventKind::EouInference,
+            duration_ms: Some(12),
+            ..input.events[0].clone()
+        });
+        let markdown = build(input, &dir).unwrap().markdown;
+        assert!(!markdown.contains("Quem resolveu"));
+        assert!(markdown.contains("## Tempos no computador"));
+        assert!(markdown.contains("| Detector de fim de fala | 1 | 12 ms | 12 ms |"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn diagnostics_use_plain_words_and_plurals() {
+        let input = fixture();
+        let dir = std::env::temp_dir().join(format!("lowfly-plural-{}", std::process::id()));
+        let report = build(input.clone(), &dir).unwrap();
+        let lines = |count| {
+            render_markdown(&input, &report.summary, &[diagnostic("slow_actions", "warning", count, "Lento.")], &[])
+        };
+        assert!(lines(1).contains("- **Atenção** (1 ocorrência): Lento."));
+        assert!(lines(3).contains("- **Atenção** (3 ocorrências): Lento."));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn percentiles_for_zero_one_and_two_samples() {
+        let stage = [("x", DiagnosticEventKind::LocalCommand)];
+        let sample = |ms| DiagnosticEvent {
+            kind: DiagnosticEventKind::LocalCommand,
+            duration_ms: Some(ms),
+            ..fixture().events[0].clone()
+        };
+        assert_eq!(latency_rows(&[], &stage), "");
+        assert_eq!(latency_rows(&[sample(5)], &stage), "| x | 1 | 5 ms | 5 ms |\n");
+        assert_eq!(latency_rows(&[sample(900), sample(100)], &stage), "| x | 2 | 100 ms | 900 ms |\n");
+    }
+
     #[test]
     fn validates_ids() {
         assert!(valid_id("20261227-211500_abc-123"));
@@ -791,7 +1014,10 @@ mod tests {
     }
     #[test]
     fn makes_diagnostics() {
-        let d = diagnose(&fixture());
+        let mut input = fixture();
+        input.events.push(event(DiagnosticEventKind::SocketClosed, "socket_closed", None));
+        input.events.push(event(DiagnosticEventKind::SocketClosed, "error", None));
+        let d = diagnose(&input);
         let codes: Vec<_> = d.iter().map(|v| v.code.as_str()).collect();
         assert!(codes.contains(&"connection_delay"));
         assert!(codes.contains(&"frequent_disconnects"));
@@ -822,23 +1048,79 @@ mod tests {
             .any(|diagnostic| diagnostic.code == "slow_actions"));
     }
     #[test]
-    fn isolated_action_failure_surfaces_reason_code() {
+    fn opening_a_program_or_a_page_is_not_a_slow_action() {
         let mut input = fixture();
-        input.totals.actions = 10;
-        input.totals.action_failures = 1;
-        input.events.push(DiagnosticEvent {
-            at_ms: 10_000,
-            kind: DiagnosticEventKind::ActionFailed,
-            code: Some("click".into()),
-            reason_code: Some("target_not_found".into()),
-            source: Some("uia".into()),
-            changed: Some(false),
-            duration_ms: Some(500),
-        });
-        let diag = diagnose(&input);
-        let failure = diag.iter().find(|d| d.code == "action_failure").unwrap();
-        assert_eq!(failure.count, 1);
-        assert!(failure.message.contains("target_not_found"));
+        input.events = vec![event(DiagnosticEventKind::ActionSucceeded, "open_app", None)];
+        input.events[0].duration_ms = Some(3000);
+        assert_eq!(message(&diagnose(&input), "slow_actions"), None);
+    }
+    #[test]
+    fn one_slow_action_is_not_hidden_behind_a_quick_average() {
+        let mut input = fixture();
+        input.events = vec![event(DiagnosticEventKind::ActionSucceeded, "click", None); 21];
+        for (i, event) in input.events.iter_mut().enumerate() {
+            event.duration_ms = Some(if i == 7 { 2600 } else { 200 });
+        }
+        let text = message(&diagnose(&input), "slow_actions").unwrap();
+        assert!(text.starts_with("Uma ou mais ações levaram mais de 2,5 s."), "{text}");
+    }
+    #[test]
+    fn a_failure_is_explained_in_words() {
+        let mut input = fixture();
+        for reason in ["target_not_found", "target_not_found", "elevated_target", "from_a_newer_version"] {
+            input.events.push(event(DiagnosticEventKind::ActionFailed, "click", Some(reason)));
+        }
+        let why = " Motivo: o item não foi encontrado na tela; a janela está aberta como administrador.";
+        for (actions, code) in [(40, "action_failure"), (4, "action_failure_rate")] {
+            input.totals.actions = actions;
+            let text = message(&diagnose(&input), code).unwrap();
+            assert!(text.ends_with(why), "{text}");
+        }
+    }
+    #[test]
+    fn an_action_nobody_saw_finish_is_not_a_failure() {
+        let dir = std::env::temp_dir().join(format!("lowfly-unknown-{}", std::process::id()));
+        let mut input = fixture();
+        input.totals.actions = 2;
+        input.totals.action_failures = 2;
+        for reason in ["window_save_dialog", "app_not_found"] {
+            input.events.push(event(DiagnosticEventKind::ActionFailed, "window", Some(reason)));
+        }
+        let report = build(input, &dir).unwrap();
+        assert_eq!(report.totals.action_failures, 1);
+        let failed = message(&report.diagnostics, "action_failure").unwrap();
+        assert!(failed.ends_with("Motivo: o programa não foi encontrado neste computador."), "{failed}");
+        let unknown = message(&report.diagnostics, "action_unconfirmed").unwrap();
+        assert!(unknown.ends_with("sem confirmação de que deram certo. Motivo: a janela fez uma pergunta antes de fechar."), "{unknown}");
+        assert!(report.markdown.contains("| `ação sem confirmação` | `window (window_save_dialog)` |"));
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_blocked_repetition_is_not_a_failed_action() {
+        let mut input = fixture();
+        input.totals.action_failures = 0;
+        for _ in 0..3 {
+            input.events.push(event(DiagnosticEventKind::ActionFailed, "loop_blocked", Some("loop_blocked")));
+        }
+        assert!(!diagnose(&input).iter().any(|d| d.code.starts_with("action_failure")));
+    }
+    #[test]
+    fn a_connection_renewed_on_purpose_is_not_a_drop() {
+        let mut input = fixture();
+        input.totals.disconnects = 3;
+        input.events.push(event(DiagnosticEventKind::SocketClosed, "planned_renewal", None));
+        input.events.push(event(DiagnosticEventKind::SocketClosed, "go_away", None));
+        input.events.push(event(DiagnosticEventKind::SocketClosed, "socket_closed", None));
+        assert_eq!(message(&diagnose(&input), "frequent_disconnects"), None);
+    }
+    #[test]
+    fn a_quick_session_that_worked_is_no_problem() {
+        let mut input = fixture();
+        input.ended_at = input.started_at + 9_000;
+        assert_eq!(message(&diagnose(&input), "short_session"), None);
+        input.totals.turns = 0;
+        input.totals.actions = 0;
+        assert!(message(&diagnose(&input), "short_session").is_some());
     }
     #[test]
     fn mirror_respects_flags_and_broad_folders() {

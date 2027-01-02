@@ -347,8 +347,7 @@ async fn toggle_panel_opens_in_tray_only_and_press_click_does_not_double_toggle(
     assert!(h.chrome.open && h.windows.panel);
 }
 
-#[test]
-fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
+fn run_wake_harness(panel_draw_delay: Duration, poison_before_drop: bool) {
     use std::sync::{Condvar, Mutex};
 
     struct WakeState {
@@ -360,6 +359,7 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
 
     struct WakeSurfaces {
         state: Arc<(Mutex<WakeState>, Condvar)>,
+        panel_draw_delay: Duration,
     }
 
     impl Surfaces for WakeSurfaces {
@@ -370,25 +370,27 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
             let state = self.state.clone();
             Some(Arc::new(move || {
                 let (lock, cvar) = &*state;
-                lock.lock().unwrap().woken = true;
+                lock.lock().unwrap_or_else(|e| e.into_inner()).woken = true;
                 cvar.notify_all();
             }))
         }
         fn wait(&mut self, timeout: Option<Duration>) -> ResultOf<()> {
             let (lock, cvar) = &*self.state;
-            let mut guard = lock.lock().unwrap();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.waits += 1;
             cvar.notify_all();
             while !guard.woken {
                 match timeout {
                     Some(d) => {
-                        let (next, res) = cvar.wait_timeout(guard, d).unwrap();
+                        let (next, res) = cvar
+                            .wait_timeout(guard, d)
+                            .unwrap_or_else(|e| e.into_inner());
                         guard = next;
                         if res.timed_out() {
                             break;
                         }
                     }
-                    None => guard = cvar.wait(guard).unwrap(),
+                    None => guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner()),
                 }
             }
             guard.woken = false;
@@ -396,7 +398,7 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
         }
         fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
             let (lock, _) = &*self.state;
-            lock.lock().unwrap().wake_cb = Some(wake);
+            lock.lock().unwrap_or_else(|e| e.into_inner()).wake_cb = Some(wake);
         }
         fn supports_confirmation(&self) -> bool {
             false
@@ -415,8 +417,11 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
         }
         fn draw_update(&mut self, u: DrawUpdate<'_>) -> ResultOf<()> {
             if u.panel.is_some() {
+                if !self.panel_draw_delay.is_zero() {
+                    std::thread::sleep(self.panel_draw_delay);
+                }
                 let (lock, cvar) = &*self.state;
-                lock.lock().unwrap().panels += 1;
+                lock.lock().unwrap_or_else(|e| e.into_inner()).panels += 1;
                 cvar.notify_all();
             }
             Ok(())
@@ -446,7 +451,12 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
     ));
     let clone = state.clone();
     let overlay = NativeOverlay::start(
-        move || Ok(WakeSurfaces { state: clone }),
+        move || {
+            Ok(WakeSurfaces {
+                state: clone,
+                panel_draw_delay,
+            })
+        },
         HudOptions::default(),
     )
     .unwrap();
@@ -455,7 +465,7 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
     {
         let (lock, cvar) = &*state;
         let mut guard = lock.lock().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3) + panel_draw_delay;
         while guard.waits == 0 {
             let (next, res) = cvar
                 .wait_timeout(
@@ -471,11 +481,15 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
             cb();
         }
     }
+    if poison_before_drop {
+        let _guard = state.0.lock().unwrap();
+        panic!("simulated assertion failure while holding WakeState lock");
+    }
     overlay.toggle_quick_panel();
     {
         let (lock, cvar) = &*state;
         let mut guard = lock.lock().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3) + panel_draw_delay;
         while guard.panels == 0 {
             let (next, res) = cvar
                 .wait_timeout(
@@ -488,6 +502,20 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
         }
     }
     drop(overlay);
+}
+
+#[test]
+fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
+    run_wake_harness(Duration::ZERO, false);
+}
+
+#[test]
+fn waker_survives_2core_render_stall_and_poisoned_drop_cleanly() {
+    run_wake_harness(Duration::from_millis(2100), false);
+    let poisoned = std::panic::catch_unwind(|| {
+        run_wake_harness(Duration::ZERO, true);
+    });
+    assert!(poisoned.is_err());
 }
 
 #[tokio::test(start_paused = true)]

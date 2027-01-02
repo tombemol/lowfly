@@ -10,8 +10,8 @@ Descreva de forma objetiva o que foi alterado e por quê.
 ## Verificações executadas
 
 - [ ] `.\scripts\ci\check-docs.ps1`
-- [ ] `.\.venv\Scripts\python.exe -m unittest discover -s apps/desktop/engine -p 'test_*.py' -v`
 - [ ] `npm --prefix apps/desktop run build`
+- [ ] `npm --prefix apps/desktop test`
 - [ ] `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked`
 - [ ] `cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings`
 - [ ] `python .\scripts\ci\test-demo.py` (quando aplicável)

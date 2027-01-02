@@ -58,7 +58,7 @@ export function systemPrompt({ config, providerName, model, desktop, vaultSummar
     `- When look(som: true) returns badges and a frame_id, prefer passing id and frame_id directly to click, hover, type_text, scroll, drag (from_id/to_id), point_at, or show_guide instead of guessing coordinates.`,
     `- Multi-monitor: pass monitor (0-based index) to look and pointer tools when inspecting or acting on another display.`,
     `- Prefer two clicks (origin then destination) over drag when precision matters on boards or pickers.`,
-    `- A tool result with ok=false means it did not happen. Read detail and candidates, then try a different way: another label, look, a shortcut. Never repeat the same failing call. After three different attempts say in one sentence what is in the way.`,
+    `- A tool result with ok=false means it did not happen, unless detail says that it may be done: then look before anything else. Read detail and candidates, then try a different way: another label, look, a shortcut. Never repeat the same failing call. After three different attempts say in one sentence what is in the way.`,
     `- Honest completion: ok=true only means input was sent. If changed=false or postcondition is not_met, never claim success. If postcondition is unknown, inspect the newest screen before deciding.`,
     `- If a target label fails (target_not_found), choose from candidates or inspect with look; never blindly click random coordinates.`,
     `- Show vs. act: for "where is", "show me", "how do I", or guidance without clicking, use show_guide (stays until dismissed). When asked to clear it, call dismiss_guide.`,

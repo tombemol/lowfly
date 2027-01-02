@@ -42,6 +42,7 @@ export async function openMic(
   rate: number,
   onChunk: (pcm: Int16Array, loudness: number) => void,
   onLost: () => void,
+  onAecChange?: (active: boolean | undefined) => void,
 ): Promise<Mic> {
   const wanted = (id: string | null): MediaStreamConstraints => ({
     audio: {
@@ -59,7 +60,7 @@ export async function openMic(
     const name = error instanceof DOMException ? error.name : "";
     // The chosen microphone was unplugged: fall back to the Windows default.
     if (deviceId && (name === "OverconstrainedError" || name === "NotFoundError")) {
-      return openMic(null, rate, onChunk, onLost);
+      return openMic(null, rate, onChunk, onLost, onAecChange);
     }
     if (name === "NotFoundError") throw new MicError("Nenhum microfone encontrado. Conecte um e tente de novo.");
     if (name === "NotAllowedError")
@@ -102,14 +103,43 @@ export async function openMic(
   }
 
   let open = true;
-  const aecSetting = typeof track?.getSettings === "function" ? track.getSettings().echoCancellation : undefined;
-  const aecActive = typeof aecSetting === "boolean" ? aecSetting : undefined;
-  if (track) track.onended = () => open && onLost();
+  const readAecActive = (): boolean | undefined => {
+    if (!open || track?.readyState === "ended") return undefined;
+    const value: unknown = typeof track?.getSettings === "function" ? track.getSettings().echoCancellation : undefined;
+    if (typeof value === "boolean") return value;
+    if (typeof value !== "string") return undefined;
+    switch (value.trim().toLowerCase()) {
+      case "all":
+      case "remote-only":
+        return true;
+      case "none":
+        return false;
+      default:
+        return undefined;
+    }
+  };
+  let aecActive = readAecActive();
+  const refreshAec = () => {
+    const next = readAecActive();
+    if (next === aecActive) return;
+    aecActive = next;
+    onAecChange?.(next);
+  };
+  navigator.mediaDevices.addEventListener("devicechange", refreshAec);
+  if (track) track.onended = () => {
+    if (!open) return;
+    refreshAec();
+    onLost();
+  };
   return {
-    aecActive,
+    get aecActive() {
+      return aecActive;
+    },
     close() {
       if (!open) return;
       open = false;
+      navigator.mediaDevices.removeEventListener("devicechange", refreshAec);
+      refreshAec();
       if (track) track.onended = null;
       if (node) {
         node.port.onmessage = null;

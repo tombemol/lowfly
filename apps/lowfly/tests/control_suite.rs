@@ -7520,10 +7520,12 @@ async fn browser_tab_selects_natively_and_reports_uncertain_when_tabs_stay_uncha
     use deskdive::desktop::BrowserTabInfo;
     use std::collections::VecDeque;
 
+    type SelectedCall = (String, Option<usize>, Option<String>);
+
     struct BrowserUiaDesktop {
         io: Arc<Harness>,
         tab_snapshots: Mutex<VecDeque<Vec<BrowserTabInfo>>>,
-        selected_calls: Mutex<Vec<(String, Option<usize>, Option<String>)>>,
+        selected_calls: Mutex<Vec<SelectedCall>>,
     }
 
     impl DesktopBackend for BrowserUiaDesktop {

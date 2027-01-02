@@ -1,12 +1,14 @@
 {
   "name": "lowfly-desktop",
   "private": true,
-  "version": "2.1.0",
+  "version": "2.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "check": "tsc --noEmit",
+    "bench:tiers": "node tests/live/bench-tiers.ts",
+    "bench:whisper": "node tests/live/bench-whisper.ts",
     "test": "node --test \"tests/*.test.ts\"",
     "tauri": "tauri",
     "app": "tauri dev",

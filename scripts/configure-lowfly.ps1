@@ -12,17 +12,19 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$configDir = Join-Path $HOME '.config\lowfly'
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$configDir = Join-Path $env:USERPROFILE '.config\lowfly'
 if (-not $ConfigPath) { $ConfigPath = Join-Path $configDir 'lowfly.toml' }
+$ConfigPath = [IO.Path]::Combine($PWD.ProviderPath, $ConfigPath)
 
 function Get-ApiPreset([string]$Name) {
   switch ($Name) {
-    'deepseek' { return [pscustomobject]@{ Kind = 'deepseek-chat'; Model = 'deepseek-chat'; Endpoint = 'https://api.deepseek.com'; KeyEnv = 'DEEPSEEK_API_KEY'; Label = 'DeepSeek' } }
-    'openai' { return [pscustomobject]@{ Kind = 'openai-compat'; Model = 'gpt-4o-mini'; Endpoint = 'https://api.openai.com/v1'; KeyEnv = 'OPENAI_API_KEY'; Label = 'OpenAI API' } }
-    'anthropic' { return [pscustomobject]@{ Kind = 'anthropic'; Model = 'claude-3-5-haiku-latest'; Endpoint = 'https://api.anthropic.com/v1'; KeyEnv = 'ANTHROPIC_API_KEY'; Label = 'Anthropic' } }
-    'gemini-http' { return [pscustomobject]@{ Kind = 'gemini-http'; Model = 'gemini-2.5-flash'; Endpoint = 'https://generativelanguage.googleapis.com'; KeyEnv = 'GEMINI_API_KEY'; Label = 'Gemini HTTP' } }
-    'openrouter' { return [pscustomobject]@{ Kind = 'openai-compat'; Model = 'openai/gpt-4o-mini'; Endpoint = 'https://openrouter.ai/api/v1'; KeyEnv = 'OPENROUTER_API_KEY'; Label = 'OpenRouter' } }
+    'deepseek' { return [pscustomobject]@{ Kind = 'deepseek-chat'; Model = 'deepseek-flash'; Endpoint = 'https://api.deepseek.com'; KeyEnv = 'DEEPSEEK_API_KEY'; Label = 'DeepSeek' } }
+    # On Chat Completions this model only accepts tools with reasoning turned off.
+    'openai' { return [pscustomobject]@{ Kind = 'openai-compat'; Model = 'gpt-6-luna'; Endpoint = 'https://api.openai.com/v1'; KeyEnv = 'OPENAI_API_KEY'; Label = 'OpenAI API'; Extra = "`nreasoning_effort = `"none`"" } }
+    'anthropic' { return [pscustomobject]@{ Kind = 'anthropic'; Model = 'claude-haiku-5-5'; Endpoint = 'https://api.anthropic.com/v1'; KeyEnv = 'ANTHROPIC_API_KEY'; Label = 'Anthropic' } }
+    'gemini-http' { return [pscustomobject]@{ Kind = 'gemini-http'; Model = 'gemini-3.5-flash-lite'; Endpoint = 'https://generativelanguage.googleapis.com'; KeyEnv = 'GEMINI_API_KEY'; Label = 'Gemini HTTP' } }
+    'openrouter' { return [pscustomobject]@{ Kind = 'openai-compat'; Model = 'openai/gpt-6-luna'; Endpoint = 'https://openrouter.ai/api/v1'; KeyEnv = 'OPENROUTER_API_KEY'; Label = 'OpenRouter' } }
     default { throw "Unsupported API preset: $Name" }
   }
 }
@@ -72,7 +74,7 @@ function Save-ApiKey([string]$Name, [Security.SecureString]$SecureKey) {
       throw 'A chave precisa ser uma linha sem aspas duplas.'
     }
 
-    New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+    [IO.Directory]::CreateDirectory($configDir) | Out-Null
     $envPath = Join-Path $configDir 'env'
     $lines = @()
     if (Test-Path -LiteralPath $envPath -PathType Leaf) {
@@ -113,7 +115,7 @@ version = 1
 kind = "$($Api.Kind)"
 endpoint = "$($Api.Endpoint)"
 model = "$($Api.Model)"
-api_key_env = "$($Api.KeyEnv)"
+api_key_env = "$($Api.KeyEnv)"$($Api.Extra)
 
 [providers.whisper]
 kind = "openai-transcribe"
@@ -221,12 +223,7 @@ switch ($Preset) {
       }
     }
     $api = Get-ApiPreset $ApiProvider
-    if ($ApiProvider -eq 'deepseek') {
-      $templatePath = Join-Path $repoRoot 'apps\lowfly\examples\api-plus-local-voice.toml'
-      $configText = [IO.File]::ReadAllText($templatePath)
-    } else {
-      $configText = New-ApiWhisperConfig $api
-    }
+    $configText = New-ApiWhisperConfig $api
     $keyEnv = $api.KeyEnv
   }
   'local-rx580' {
@@ -267,7 +264,7 @@ if ($keyEnv -and -not $NoApiKeyPrompt) {
 }
 
 $configParent = Split-Path -Parent $ConfigPath
-if ($configParent) { New-Item -ItemType Directory -Path $configParent -Force | Out-Null }
+if ($configParent) { [IO.Directory]::CreateDirectory($configParent) | Out-Null }
 $tempConfig = "$ConfigPath.$([guid]::NewGuid().ToString('N')).tmp"
 try {
   [IO.File]::WriteAllText($tempConfig, $configText.TrimStart("`r", "`n") + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))

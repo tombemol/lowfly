@@ -81,9 +81,9 @@ function reader(onFrame: (opcode: number, payload: Buffer) => void) {
 // ---------- Strict validation of client events ----------
 
 class Refused extends Error {
-  code: string;
+  code: string | null;
   param: string | null;
-  constructor(code: string, message: string, param: string | null = null) {
+  constructor(code: string | null, message: string, param: string | null = null) {
     super(message);
     this.code = code;
     this.param = param;
@@ -264,6 +264,8 @@ export interface Turn {
   fail?: "rate_limit_exceeded" | "insufficient_quota" | "server_error";
   /** Audio chunks of 100 ms each. More chunks leave time to interrupt. */
   chunks?: number;
+  /** Time between the last item and response.done. */
+  tailMs?: number;
 }
 
 export interface FakeOptions {
@@ -286,6 +288,9 @@ interface Connection {
   audioBytes: number;
   session: Json;
   vad: Json | null;
+  /** The item of the speech the voice detection hears, and the silence since its last sound. */
+  speech: string;
+  quietMs: number;
   alive: boolean;
 }
 
@@ -300,11 +305,15 @@ export interface FakeOpenAi {
   /** Queue what the model does on the next responses. */
   plan(...turns: Turn[]): void;
   /** The user says something: VAD events, transcription, then the model answers when the session says so. */
-  hear(words: string): Promise<void>;
+  hear(words: string, speechMs?: number): Promise<void>;
+  /** What the next turns of real microphone audio will be written down as. */
+  says(...words: string[]): void;
   /** Only the start of speech, as when the user talks over the answer. */
   bargeIn(): void;
   /** Resolves when no response is running. */
   idle(): Promise<void>;
+  /** Refuses the next response.create although nothing runs, as developers report from the live API. */
+  refuseCreate(): void;
   /** Send any server event to the live connection. */
   emit(event: Json): void;
   /** The connection dies without a close frame. */
@@ -324,9 +333,11 @@ export async function startFakeOpenAi(options: FakeOptions = {}): Promise<FakeOp
   const received: Json[] = [];
   const errors: Json[] = [];
   const turns: Turn[] = [];
+  const spoken: string[] = [];
   const sockets = new Set<Duplex>();
   let live: Connection | null = null;
   let connections = 0;
+  let refusals = 0;
   let serial = 0;
   const id = (prefix: string) => `${prefix}_${(++serial).toString(36).padStart(6, "0")}`;
 
@@ -348,6 +359,54 @@ export async function startFakeOpenAi(options: FakeOptions = {}): Promise<FakeOp
     c.order.push(itemId);
     send(c, { type: "conversation.item.added", previous_item_id: previous, item });
     send(c, { type: "conversation.item.done", previous_item_id: previous, item });
+  };
+
+  const commit = (c: Connection, item: string) => {
+    send(c, { type: "input_audio_buffer.committed", previous_item_id: c.order.at(-1) ?? null, item_id: item });
+    c.audioBytes = 0;
+    addItem(c, { id: item, object: "realtime.item", type: "message", status: "completed", role: "user", content: [{ type: "input_audio", transcript: null }] });
+  };
+
+  const transcribe = async (c: Connection, item: string, words: string) => {
+    if (!isObject(c.session.audio) || !isObject(c.session.audio.input) || !c.session.audio.input.transcription) return;
+    for (const [n, word] of words.split(" ").entries()) {
+      send(c, { type: "conversation.item.input_audio_transcription.delta", item_id: item, content_index: 0, delta: (n ? " " : "") + word });
+      await wait();
+    }
+    send(c, { type: "conversation.item.input_audio_transcription.completed", item_id: item, content_index: 0, transcript: words, usage: { type: "tokens", total_tokens: 30, input_tokens: 20, output_tokens: 10 } });
+  };
+
+  const startSpeech = (c: Connection) => {
+    const item = id("item");
+    send(c, { type: "input_audio_buffer.speech_started", audio_start_ms: 320, item_id: item });
+    // The server cancels the running answer by itself.
+    if (c.active && c.vad?.interrupt_response !== false) c.active.cancelled = "turn_detected";
+    return item;
+  };
+  const endSpeech = async (c: Connection, item: string, words: string) => {
+    send(c, { type: "input_audio_buffer.speech_stopped", audio_end_ms: 1800, item_id: item });
+    commit(c, item);
+    // The answer and the transcription run side by side, as on the real service.
+    while (c.active?.cancelled) await wait();
+    // create_response "may fail to create a response if the model is already responding":
+    // a response that began during the speech was not cancelled by it.
+    if (c.vad?.create_response !== false && c.alive && !c.active) void respond(c);
+    await transcribe(c, item, words);
+  };
+
+  /** Voice detection on the audio itself: loud is speech, half a second of quiet ends it. */
+  const listen = (c: Connection, audio: Buffer) => {
+    for (let at = 0; c.vad && at < audio.length; at += 960) {
+      const part = audio.subarray(at, at + 960);
+      let peak = 0;
+      for (let n = 0; n + 1 < part.length; n += 2) peak = Math.max(peak, Math.abs(part.readInt16LE(n)));
+      c.quietMs = peak > 1000 ? 0 : c.quietMs + part.length / 48;
+      if (!c.quietMs) c.speech ||= startSpeech(c);
+      else if (c.speech && c.quietMs >= 500) {
+        void endSpeech(c, c.speech, spoken.shift() ?? "");
+        c.speech = "";
+      }
+    }
   };
 
   async function respond(c: Connection) {
@@ -393,14 +452,14 @@ export async function startFakeOpenAi(options: FakeOptions = {}): Promise<FakeOp
       send(c, { type: "response.content_part.added", ...at, part: { type: "output_audio", transcript: "" } });
       const words = turn.say.split(" ");
       const chunks = turn.chunks ?? 2;
+      let said = "";
       let ms = 0;
-      for (let n = 0; n < Math.max(chunks, words.length); n += 1) {
-        if (stopped()) {
-          item.status = "incomplete";
-          item.audio_ms = ms;
-          return cancelled();
+      for (let n = 0; n < Math.max(chunks, words.length) && !stopped(); n += 1) {
+        if (n < words.length) {
+          const delta = (n ? " " : "") + words[n];
+          said += delta;
+          send(c, { type: "response.output_audio_transcript.delta", ...at, delta });
         }
-        if (n < words.length) send(c, { type: "response.output_audio_transcript.delta", ...at, delta: (n ? " " : "") + words[n] });
         if (n < chunks) {
           send(c, { type: "response.output_audio.delta", ...at, delta: Buffer.alloc(4800).toString("base64") });
           ms += 100;
@@ -408,15 +467,17 @@ export async function startFakeOpenAi(options: FakeOptions = {}): Promise<FakeOp
         }
         await wait();
       }
-      item.status = "completed";
-      item.audio_ms = ms;
-      item.content = [{ type: "output_audio", transcript: turn.say }];
+      // "Also emitted when a Response is interrupted, incomplete, or cancelled", with what there is of it.
+      const cut = stopped();
+      item.status = cut ? "incomplete" : "completed";
+      item.content = [{ type: "output_audio", transcript: said }];
       send(c, { type: "response.output_audio.done", ...at });
-      send(c, { type: "response.output_audio_transcript.done", ...at, transcript: turn.say });
-      send(c, { type: "response.content_part.done", ...at, part: { type: "output_audio", transcript: turn.say } });
+      send(c, { type: "response.output_audio_transcript.done", ...at, transcript: said });
+      send(c, { type: "response.content_part.done", ...at, part: { type: "output_audio", transcript: said } });
       send(c, { type: "response.output_item.done", response_id: response.id, output_index: index, item });
       send(c, { type: "conversation.item.done", previous_item_id: null, item });
       output.push(item);
+      if (cut) return cancelled();
       index += 1;
     }
     if (turn.call) {
@@ -431,16 +492,19 @@ export async function startFakeOpenAi(options: FakeOptions = {}): Promise<FakeOp
       const half = Math.ceil(args.length / 2);
       send(c, { type: "response.function_call_arguments.delta", ...at, delta: args.slice(0, half) });
       await wait();
-      if (stopped()) return cancelled();
-      send(c, { type: "response.function_call_arguments.delta", ...at, delta: args.slice(half) });
-      send(c, { type: "response.function_call_arguments.done", ...at, name: turn.call.name, arguments: args });
-      item.status = "completed";
-      item.arguments = args;
+      const cut = stopped();
+      if (!cut) send(c, { type: "response.function_call_arguments.delta", ...at, delta: args.slice(half) });
+      item.status = cut ? "incomplete" : "completed";
+      item.arguments = cut ? args.slice(0, half) : args;
+      send(c, { type: "response.function_call_arguments.done", ...at, name: turn.call.name, arguments: item.arguments });
       send(c, { type: "response.output_item.done", response_id: response.id, output_index: index, item });
       send(c, { type: "conversation.item.done", previous_item_id: null, item });
       output.push(item);
+      if (cut) return cancelled();
     }
-    await wait();
+    const closes = Date.now() + (turn.tailMs ?? 0);
+    do await wait();
+    while (Date.now() < closes && !stopped());
     if (stopped()) return cancelled();
     finish("completed", { type: "completed" });
   }
@@ -471,15 +535,16 @@ export async function startFakeOpenAi(options: FakeOptions = {}): Promise<FakeOp
           only(event, "", ["type", "event_id", "audio"], ["audio"]);
           if (typeof event.audio !== "string" || !/^[A-Za-z0-9+/]*=*$/.test(event.audio))
             throw new Refused("invalid_value", "Invalid 'audio'. Expected base64-encoded audio bytes (mono PCM16 at 24kHz) but got an invalid value.", "audio");
-          c.audioBytes += Buffer.from(event.audio, "base64").length;
-          return;
+          const audio = Buffer.from(event.audio, "base64");
+          c.audioBytes += audio.length;
+          return listen(c, audio);
         }
         case "input_audio_buffer.commit":
           only(event, "", ["type", "event_id"]);
           if (c.audioBytes < 4800)
             throw new Refused("input_audio_buffer_commit_empty", `Error committing input audio buffer: buffer too small. Expected at least 100ms of audio, but buffer only has ${(c.audioBytes / 48).toFixed(2)}ms of audio.`);
-          c.audioBytes = 0;
-          return send(c, { type: "input_audio_buffer.committed", previous_item_id: c.order.at(-1) ?? null, item_id: id("item") });
+          commit(c, id("item"));
+          return void transcribe(c, c.order.at(-1)!, spoken.shift() ?? "");
         case "input_audio_buffer.clear":
           only(event, "", ["type", "event_id"]);
           c.audioBytes = 0;
@@ -490,6 +555,8 @@ export async function startFakeOpenAi(options: FakeOptions = {}): Promise<FakeOp
         case "conversation.item.create": {
           only(event, "", ["type", "event_id", "item", "previous_item_id"], ["item"]);
           const item = { ...checkItem(event.item) };
+          if (item.type === "function_call_output" && ![...c.items.values()].some((other) => other.type === "function_call" && other.call_id === item.call_id))
+            throw new Refused(null, `Tool call ID '${String(item.call_id)}' not found in conversation.`);
           if (item.id === undefined) item.id = id("item");
           if (c.items.has(String(item.id)))
             throw new Refused("item_create_invalid_item_id", `Error adding item: the item with id '${String(item.id)}' already exists.`, "item.id");
@@ -524,6 +591,10 @@ export async function startFakeOpenAi(options: FakeOptions = {}): Promise<FakeOp
           only(event, "", ["type", "event_id", "response"]);
           if (event.response !== undefined)
             only(event.response, "response", ["audio", "conversation", "input", "instructions", "max_output_tokens", "metadata", "output_modalities", "parallel_tool_calls", "prompt", "reasoning", "tool_choice", "tools"]);
+          if (refusals > 0) {
+            refusals -= 1;
+            return refuse(c, new Refused(null, "Conversation already has an active response"), null);
+          }
           if (c.active)
             throw new Refused("conversation_already_has_active_response", `Conversation already has an active response in progress: ${c.active.id}. Wait until the response is finished before creating a new one.`);
           return void respond(c);
@@ -577,6 +648,8 @@ export async function startFakeOpenAi(options: FakeOptions = {}): Promise<FakeOp
       order: [],
       active: null,
       audioBytes: 0,
+      speech: "",
+      quietMs: 0,
       vad: { type: "server_vad", create_response: true, interrupt_response: true },
       alive: true,
       session: {
@@ -638,13 +711,6 @@ export async function startFakeOpenAi(options: FakeOptions = {}): Promise<FakeOp
     c.alive = false;
     c.socket.end();
   };
-  const startSpeech = (c: Connection) => {
-    const item = id("item");
-    send(c, { type: "input_audio_buffer.speech_started", audio_start_ms: 320, item_id: item });
-    // The server cancels the running answer by itself.
-    if (c.active && c.vad?.interrupt_response !== false) c.active.cancelled = "turn_detected";
-    return item;
-  };
 
   return {
     url: `http://127.0.0.1:${port}/v1`,
@@ -655,31 +721,18 @@ export async function startFakeOpenAi(options: FakeOptions = {}): Promise<FakeOp
     },
     plan: (...next) => void turns.push(...next),
     bargeIn: () => void startSpeech(need()),
-    async hear(words) {
+    async hear(words, speechMs = 3) {
       const c = need();
       if (!c.vad) throw new Error("fake OpenAI: turn detection is off, the client must commit by itself");
       const item = startSpeech(c);
-      await wait(3);
-      send(c, { type: "input_audio_buffer.speech_stopped", audio_end_ms: 1800, item_id: item });
-      send(c, { type: "input_audio_buffer.committed", previous_item_id: c.order.at(-1) ?? null, item_id: item });
-      c.audioBytes = 0;
-      const transcribes = isObject(c.session.audio) && isObject(c.session.audio.input) && !!c.session.audio.input.transcription;
-      addItem(c, { id: item, object: "realtime.item", type: "message", status: "completed", role: "user", content: [{ type: "input_audio", transcript: null }] });
-      // The answer and the transcription run side by side, as on the real service.
-      const wantsAnswer = c.vad.create_response !== false;
-      while (c.active) await wait();
-      if (wantsAnswer && c.alive) void respond(c);
-      if (transcribes) {
-        for (const [n, word] of words.split(" ").entries()) {
-          send(c, { type: "conversation.item.input_audio_transcription.delta", item_id: item, content_index: 0, delta: (n ? " " : "") + word });
-          await wait();
-        }
-        send(c, { type: "conversation.item.input_audio_transcription.completed", item_id: item, content_index: 0, transcript: words, usage: { type: "tokens", total_tokens: 30, input_tokens: 20, output_tokens: 10 } });
-      }
+      await wait(speechMs);
+      await endSpeech(c, item, words);
     },
+    says: (...words) => void spoken.push(...words),
     async idle() {
       for (let n = 0; n < 2000 && live?.active; n += 1) await wait();
     },
+    refuseCreate: () => void (refusals += 1),
     emit: (event) => send(need(), event),
     drop: () => {
       const c = need();

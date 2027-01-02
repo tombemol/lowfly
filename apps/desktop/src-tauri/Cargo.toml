@@ -1,6 +1,6 @@
 [package]
 name = "lowfly-desktop"
-version = "2.1.0"
+version = "2.2.0"
 description = "LowFly: voice-controlled computer use for Windows"
 authors = ["LowFly contributors"]
 edition = "2024"
@@ -14,6 +14,7 @@ native = ["dep:lowfly-hands", "dep:lowfly-eyes"]
 tauri-build = { version = "=2.8.1", features = [] }
 
 [dependencies]
+lowfly-decide = { path = "../crates/decide" }
 lowfly-hands = { path = "../crates/hands", optional = true }
 lowfly-eyes = { path = "../crates/eyes", optional = true }
 serde = { version = "=1.0.230", features = ["derive"] }

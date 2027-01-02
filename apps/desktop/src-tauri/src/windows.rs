@@ -57,7 +57,7 @@ impl Default for Layout {
 /// Identical for every window: WebView2 refuses to share a data directory between different arguments.
 fn browser_args() -> String {
     let mut args = String::from(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,HardwareMediaKeyHandling \
          --autoplay-policy=no-user-gesture-required --use-fake-ui-for-media-stream \
          --disable-background-timer-throttling --disable-renderer-backgrounding \
          --disable-backgrounding-occluded-windows",
@@ -578,6 +578,11 @@ pub async fn open_settings(app: AppHandle, tab: Option<String>) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_disables_hardware_media_key_handling() {
+        assert!(browser_args().contains("msSmartScreenProtection,HardwareMediaKeyHandling"));
+    }
 
     #[test]
     fn hud_is_centred_in_physical_pixels() {

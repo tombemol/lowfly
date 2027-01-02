@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+pub mod browser_url;
 mod capture;
 mod ocr;
 mod resolve;
@@ -23,8 +24,10 @@ pub use capture::{
 };
 pub use resolve::{focused, focused_checked, read_screen, read_screen_on, resolve};
 pub use uia::{
-    focused_snapshot, invoke_element_at, scrollable_ancestor_at, try_scroll_pattern, FocusedSnapshot, ScrollTarget,
+    focused_snapshot, invoke_element_at, read_foreground_items, scrollable_ancestor_at, try_scroll_pattern,
+    FocusedSnapshot, ScrollTarget,
 };
+pub use browser_url::{verify_browser_url, urls_match_strict, UrlMatchDetail, UrlVerification};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EyesError {

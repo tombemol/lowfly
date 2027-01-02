@@ -7,7 +7,7 @@ import {
   type ModelInfo,
   type ProviderInfo,
 } from "../providers/catalog.ts";
-import { base64ToBytes, defaultNeuralVoice, NEURAL_VOICES, resolveNeuralVoice } from "../engine/cascade/tts.ts";
+import { base64ToBytes, defaultNeuralVoice, NEURAL_VOICES, prefersLocalTts, resolveNeuralVoice } from "../engine/cascade/tts.ts";
 import { inTauri, shell } from "../shared/bridge.ts";
 import { formatMs } from "../shared/format.ts";
 import type { AppConfig, ProviderId } from "../shared/types.ts";
@@ -402,44 +402,36 @@ function CascadeVoicePicker({ config }: { config: AppConfig }) {
     setError(null);
     try {
       const samples = {
-        "pt-BR": "Oi! Eu sou o LowFly. Essa é a minha voz neural.",
-        "en-US": "Hi! I'm LowFly. This is my neural voice.",
-        "es-ES": "¡Hola! Soy LowFly. Esta es mi voz neural.",
+        "pt-BR": "Oi! Eu sou o LowFly. Essa é a minha voz.",
+        "en-US": "Hi! I'm LowFly. This is my voice.",
+        "es-ES": "¡Hola! Soy LowFly. Esta es mi voz.",
       };
-      if (config.localOnly || config.ttsVoice === "windows" || !inTauri) {
+      if (prefersLocalTts(config) || !inTauri) {
         if (!window.speechSynthesis) {
-          if (run === runIdRef.current && mountedRef.current) {
-            setError(
-              config.localOnly
-                ? "Modo Somente local ativo: nenhuma voz offline do Windows está disponível neste computador."
-                : "Não foi possível testar a voz. Tente novamente.",
-            );
-          }
+          if (run === runIdRef.current && mountedRef.current) setError("Não foi possível testar a voz. Tente novamente.");
           return;
         }
         const utterance = new SpeechSynthesisUtterance(samples[config.language]);
         utterance.lang = config.language;
-        if (config.localOnly) {
-          const langLower = config.language.toLowerCase();
-          const langPrefix = langLower.slice(0, 2);
-          const localVoices = window.speechSynthesis
-            .getVoices()
-            .filter(
-              (voice) =>
-                voice.localService === true &&
-                voice.lang.replace("_", "-").toLowerCase().startsWith(langPrefix),
-            );
-          const chosen =
-            localVoices.find((voice) => voice.lang.replace("_", "-").toLowerCase() === langLower) ??
-            localVoices[0];
-          if (!chosen) {
-            if (run === runIdRef.current && mountedRef.current) {
-              setError("Modo Somente local ativo: nenhuma voz offline do Windows está disponível para este idioma.");
-            }
-            return;
+        const langLower = config.language.toLowerCase();
+        const langPrefix = langLower.slice(0, 2);
+        const localVoices = window.speechSynthesis
+          .getVoices()
+          .filter(
+            (voice) =>
+              voice.localService === true &&
+              voice.lang.replace("_", "-").toLowerCase().startsWith(langPrefix),
+          );
+        const chosen =
+          localVoices.find((voice) => voice.lang.replace("_", "-").toLowerCase() === langLower) ??
+          localVoices[0];
+        if (!chosen) {
+          if (run === runIdRef.current && mountedRef.current) {
+            setError("O Windows não tem uma voz instalada para este idioma.");
           }
-          utterance.voice = chosen;
+          return;
         }
+        utterance.voice = chosen;
         await new Promise<void>((resolve, reject) => {
           utterance.onend = () => resolve();
           utterance.onerror = () => reject(new Error("Speech synthesis failed"));
@@ -489,7 +481,9 @@ function CascadeVoicePicker({ config }: { config: AppConfig }) {
         hint={
           config.localOnly
             ? "Modo Somente local ativo: usa apenas voz offline do Windows (nenhum áudio é enviado para fora)."
-            : "Voz neural natural via Edge (grátis, sem chave). Funciona com ChatGPT, Claude, Grok e Ollama."
+            : prefersLocalTts(config)
+              ? "Esta escolha usa a voz do Windows, sem internet. Para a voz neural, escolha uma pelo nome."
+              : "Voz neural natural via Edge (grátis, sem chave). Funciona com ChatGPT, Claude, Grok e Ollama."
         }
         htmlFor={id}
       >
@@ -571,7 +565,7 @@ function Endpoint({ provider }: { provider: ProviderInfo }) {
           {provider.id === "custom"
             ? "Serve qualquer servidor compatível com a API da OpenAI."
             : provider.id === "ollama"
-              ? "O Ollama precisa estar aberto neste computador. Deixe vazio para usar o endereço normal."
+              ? "O Ollama precisa estar aberto neste computador. Nas configurações dele, aumente o contexto para 32k: com menos, ele esquece o começo do pedido. Deixe vazio para usar o endereço normal."
               : "Deixe vazio para usar o endereço oficial."}
         </p>
       )}

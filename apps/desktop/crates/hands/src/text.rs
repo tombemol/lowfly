@@ -229,6 +229,11 @@ pub(crate) fn query(text: &str) -> String {
     rest.to_string()
 }
 
+/// Whether a normalised text has these words, one after the other.
+pub(crate) fn has_words(text: &str, words: &str) -> bool {
+    format!(" {text} ").contains(&format!(" {words} "))
+}
+
 /// Similarity in 0.0..=1.0 from the edit distance.
 pub(crate) fn similarity(a: &str, b: &str) -> f32 {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());

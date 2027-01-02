@@ -490,19 +490,21 @@ impl Watch {
                 let at = Instant::now();
                 let window = cached_overlay_at(event.pt);
                 let on_overlay = window.is_some();
-                if message == WM_LBUTTONDOWN && on_overlay && origin == InputSource::Physical {
-                    if let Ok(mut presses) = OVERLAY_PRESSES.try_lock() {
-                        overlay_presses::record(
-                            &mut presses,
-                            OverlayPress {
-                                window: window.unwrap() as usize,
-                                time: event.time,
-                                x: event.pt.x,
-                                y: event.pt.y,
-                                at,
-                            },
-                        );
-                    }
+                if message == WM_LBUTTONDOWN
+                    && origin == InputSource::Physical
+                    && let Some(window) = window
+                    && let Ok(mut presses) = OVERLAY_PRESSES.try_lock()
+                {
+                    overlay_presses::record(
+                        &mut presses,
+                        OverlayPress {
+                            window: window as usize,
+                            time: event.time,
+                            x: event.pt.x,
+                            y: event.pt.y,
+                            at,
+                        },
+                    );
                 }
                 InputKind::Button {
                     button,

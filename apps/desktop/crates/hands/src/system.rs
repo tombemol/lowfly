@@ -12,7 +12,7 @@ use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK};
 
 use crate::com::{Com, take_pwstr};
-use crate::{HandsError, Result, input};
+use crate::{HandsError, Result, input, media};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +23,8 @@ pub enum SystemAction {
     VolumeDown,
     Mute,
     Unmute,
+    MediaPlay,
+    MediaPause,
     MediaPlayPause,
     MediaNext,
     MediaPrev,
@@ -200,6 +202,8 @@ pub fn run(action: SystemAction) -> Result<String> {
         SystemAction::VolumeDown => audio_message(AudioOp::Delta(-VOLUME_STEP)),
         SystemAction::Mute => audio_message(AudioOp::Mute(true)),
         SystemAction::Unmute => audio_message(AudioOp::Unmute),
+        SystemAction::MediaPlay => media::set_playing(true),
+        SystemAction::MediaPause => media::set_playing(false),
         SystemAction::MediaPlayPause => input::tap_key(VK_MEDIA_PLAY_PAUSE).and_then(|()| done("tocar ou pausar")),
         SystemAction::MediaNext => input::tap_key(VK_MEDIA_NEXT_TRACK).and_then(|()| done("próxima faixa")),
         SystemAction::MediaPrev => input::tap_key(VK_MEDIA_PREV_TRACK).and_then(|()| done("faixa anterior")),

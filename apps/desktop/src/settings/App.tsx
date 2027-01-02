@@ -242,7 +242,7 @@ export function App() {
 }
 
 /** Persistent footer pill showing active provider/model health without mutating status objects. */
-function LiveStatusPill({ onOpen }: { onOpen: () => void }) {
+export function LiveStatusPill({ onOpen }: { onOpen: () => void }) {
   const state = useStore();
   const config = state.config!;
   const provider = CATALOG[config.provider];
@@ -251,7 +251,7 @@ function LiveStatusPill({ onOpen }: { onOpen: () => void }) {
     baseStatus.tone === "ok" && missingEar(state)
       ? { tone: "bad" as const, text: "Falta voz" }
       : state.guard?.lastError
-        ? { tone: "bad" as const, text: "Erro no guard" }
+        ? { tone: "bad" as const, text: "Ações bloqueadas" }
         : baseStatus;
   const model = activeModel(config);
   const label = model.label || "Sem modelo";

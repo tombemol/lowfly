@@ -28,6 +28,7 @@ import type {
   ThemeMode,
   TtsAudio,
   TtsStreamEvent,
+  UiaSnapshot,
   VaultHit,
   VaultNote,
   VaultSaved,
@@ -93,6 +94,18 @@ export const shell = {
     invoke<DictateResult>("dictate_insert", { text, paste, expectedHwnd }),
   foregroundHwnd: () => invoke<number>("foreground_hwnd"),
   observe: (opts: ObserveOptions = {}) => invoke<Frame>("observe", { opts }),
+  snapshotUia: () => invoke<UiaSnapshot>("snapshot_uia", { maxItems: 80 }),
+  prepareEou: () => invoke<boolean>("prepare_eou"),
+  classifyEou: (pcm: Int16Array) => {
+    const tail = pcm.subarray(-8 * 16_000);
+    return invoke<{ complete: boolean; probability: number; ms: number } | null>(
+      "classify_eou", new Uint8Array(tail.buffer, tail.byteOffset, tail.byteLength),
+    );
+  },
+  actAndObserve: (action: Action, opts: Pick<ObserveOptions, "maxWidth" | "quality">) =>
+    invoke<ActResult>("act_and_observe", {
+      action: { ...action, includeFrame: true, frameMaxWidth: opts.maxWidth, frameQuality: opts.quality },
+    }),
   act: (action: Action) => invoke<ActResult>("act", { action }),
   actCancel: () => invoke<void>("act_cancel"),
   readScreen: (maxItems = 80) => invoke<ScreenItem[]>("read_screen", { maxItems }),

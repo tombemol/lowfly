@@ -3,15 +3,23 @@
 import type { HttpRequest, Net, ProviderId, ToolCall, ToolResult, ToolSpec } from "../../shared/types.ts";
 import { CATALOG } from "../../providers/catalog.ts";
 import { explainHttp, explainThrown, type Explained } from "../../providers/errors.ts";
+import type { HistoryArchive } from "./history-archive.ts";
 
 export type Wire = "openai" | "anthropic" | "gemini";
+
+/** "fast" is the usual request. "reflect" raises the effort of one request, after an action that failed. */
+export type LlmMode = "fast" | "reflect";
+
+export interface LlmRunOptions {
+  mode?: LlmMode;
+}
 
 export function wireOf(provider: ProviderId): Wire {
   return provider === "anthropic" ? "anthropic" : provider === "gemini" ? "gemini" : "openai";
 }
 
 export type Msg =
-  | { role: "user"; text: string; image: string | null; stale?: boolean }
+  | { role: "user"; text: string; image: string | null; stale?: boolean; compacted?: boolean }
   /** raw: the provider's own content blocks/parts, sent back untouched (thinking signatures). */
   | { role: "assistant"; text: string; calls: ToolCall[]; raw?: unknown[]; edited?: boolean }
   | { role: "tools"; results: ToolResult[]; image: string | null; stale?: boolean };
@@ -19,58 +27,53 @@ export type Msg =
 export const OLD_SCREEN = "[tela antiga]";
 const SCREEN_NOW = "Tela agora:";
 
-/**
- * Keeps the newest images and a bounded history, never splitting a tool call from its result.
- * Every edit of old messages throws away the provider's prompt cache from that point on, so edits
- * come in batches: nothing changes until the limits are passed by `slack`, then it trims well below.
- * Assistant messages written before an edit are marked `edited` (Anthropic thinking blocks are
- * bound to the exact history that produced them).
- */
-export function trimHistory(history: Msg[], maxMessages = 30, maxImages = 2, slack = 2): void {
-  let changed = false;
-  const total = history.reduce((n, m) => n + (m.role !== "assistant" && m.image ? 1 : 0), 0);
-  let images = 0;
-  for (let i = history.length - 1; i >= 0 && total > maxImages + slack; i--) {
-    const m = history[i];
-    if (!m || m.role === "assistant" || !m.image) continue;
-    images++;
-    if (images > maxImages) {
-      m.image = null;
-      m.stale = true;
-      changed = true;
-    }
-  }
-  const unit = (i: number) => (history[i]?.role === "assistant" && history[i + 1]?.role === "tools" ? 2 : 1);
-  const target = history.length > maxMessages ? maxMessages - Math.min(10, maxMessages >> 1) : maxMessages;
-  const before = history.length;
-  try {
-    trimLength(history, target, unit);
-  } finally {
-    if (history.length !== before) changed = true;
-    if (changed) for (const m of history) if (m.role === "assistant") m.edited = true;
-  }
-}
+/** Nothing changes until one of these is passed... */
+const MAX_IMAGES = 8;
+const MAX_MESSAGES = 36;
+/** ...then one edit trims well below both: every edit throws away the provider's prompt cache. */
+const KEEP_IMAGES = 3;
+const KEEP_MESSAGES = 16;
+/** An edit made for the screens also cuts steps above this, or a second edit would follow right away. */
+const CUT_MESSAGES = 28;
+/** Older words, the user's and the model's answers, that stay when the steps between them go. */
+const KEEP_WORDS = 6;
 
-function trimLength(history: Msg[], maxMessages: number, unit: (i: number) => number): void {
-  while (history.length > maxMessages) {
-    let lastUser = -1;
-    for (let i = history.length - 1; i >= 0; i--) {
-      if (history[i]?.role === "user") {
-        lastUser = i;
-        break;
-      }
-    }
-    if (lastUser > 0) {
-      // Older turns go first, whole, so the history always starts with a user message.
-      do history.splice(0, unit(0));
-      while (history.length > 0 && history[0]?.role !== "user");
-    } else if (lastUser === 0 && history.length > 3) {
-      // One long turn: forget its oldest step (call + result together).
-      history.splice(1, unit(1));
-    } else {
-      break;
-    }
+/** The user's own server: Ollama opens a model with 4k to 32k tokens. Our text takes 5k and a screen 1k. */
+export const smallContext = (provider: ProviderId) => provider === "ollama" || provider === "custom";
+
+const imagesIn = (history: Msg[]) => history.reduce((n, m) => n + (m.role !== "assistant" && m.image ? 1 : 0), 0);
+
+/**
+ * Old screens lose only the image: what a step said and read is cheap to keep and may still be needed.
+ * Steps leave only from a long history, call and result together, and go to the archive.
+ * True when something changed.
+ */
+export function compactHistory(history: Msg[], archive?: HistoryArchive, small = false): boolean {
+  const [maxImages, keepImages] = small ? [4, 2] : [MAX_IMAGES, KEEP_IMAGES];
+  let images = imagesIn(history);
+  if (images <= maxImages && history.length <= MAX_MESSAGES) return false;
+  for (const m of history) {
+    if (images <= keepImages) break;
+    if (m.role === "assistant" || !m.image) continue;
+    m.image = null;
+    m.stale = true;
+    images--;
   }
+  if (history.length > CUT_MESSAGES) {
+    const start = history.length - KEEP_MESSAGES;
+    const old = history.splice(0, history[start]?.role === "tools" ? start - 1 : start).filter((m) => m.role !== "user" || !m.compacted);
+    // The request, a question and its answer can all be older than the steps that stay.
+    const words = old.filter((m) => m.role === "user" || (m.role === "assistant" && m.text && m.calls.length === 0)).slice(-KEEP_WORDS);
+    if (words[0]?.role === "assistant") words.shift(); // the first message has to be the user's
+    const gone = old.filter((m) => !words.includes(m));
+    archive?.appendFromMessages(gone);
+    history.unshift(...words, {
+      role: "user", compacted: true, image: null,
+      text: `[Histórico compactado: ${gone.length} mensagens antigas removidas, com os passos já feitos dos pedidos acima.]`,
+    });
+  }
+  for (const m of history) if (m.role === "assistant") m.edited = true;
+  return true;
 }
 
 export interface LlmResult {
@@ -111,7 +114,9 @@ export interface LlmOptions {
 }
 
 export interface Llm {
-  run(history: Msg[], onText: (delta: string) => void): { done: Promise<LlmResult>; cancel(): void };
+  run(history: Msg[], onText: (delta: string) => void, opts?: LlmRunOptions): { done: Promise<LlmResult>; cancel(): void };
+  /** Opens the connection, or has Ollama load the model. */
+  warmUp(): Promise<unknown>;
   /** True once the model said it cannot read images. */
   readonly textOnly: boolean;
 }
@@ -166,6 +171,13 @@ function stopError(provider: ProviderId, stop: Stop): Explained {
   if (stop === "length") return { kind: "other", message: `${name} cortou a resposta no meio. Tente de novo com um pedido mais curto.`, fix: "retry", retryable: true };
   if (stop === "malformed") return { kind: "server", message: `${name} montou um comando com defeito. Tente de novo.`, fix: "retry", retryable: true };
   return { kind: "other", message: `${name} não quis responder a esse pedido. Tente pedir de outro jeito.`, fix: null, retryable: false };
+}
+
+/** The prompt does not fit, and only the user can change that. */
+function noRoom(provider: ProviderId, error: string): Explained | null {
+  if (!smallContext(provider) || !/context (?:size|length)|exceed_context/i.test(error)) return null;
+  const where = provider === "ollama" ? "Nas configurações do Ollama (Context length)" : "No programa do seu servidor";
+  return { kind: "model", message: `O modelo abriu com pouco espaço para a tela e os comandos. ${where}, aumente o contexto para 16k ou mais e tente de novo.`, fix: "retry", retryable: false };
 }
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -271,7 +283,7 @@ function openaiParser(onText: (delta: string) => void): Parser {
   return parser;
 }
 
-function openaiMessages(system: string, history: Msg[], images: boolean): Json[] {
+function openaiMessages(system: string, history: Msg[], images: boolean, claude: boolean): Json[] {
   const out: Json[] = [{ role: "system", content: system }];
   const withImage = (text: string, image: string) => [
     { type: "text", text },
@@ -282,12 +294,15 @@ function openaiMessages(system: string, history: Msg[], images: boolean): Json[]
       if (m.image && images) out.push({ role: "user", content: withImage(m.text, m.image) });
       else out.push({ role: "user", content: m.stale && images ? `${m.text}\n${OLD_SCREEN}` : m.text });
     } else if (m.role === "assistant") {
+      // The prompt asks for silence at times. Servers refuse a message with no words and no call.
+      if (!m.text && m.calls.length === 0) continue;
       const msg: Json = { role: "assistant", content: m.text || null };
       if (m.calls.length > 0) {
         msg.tool_calls = m.calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: JSON.stringify(c.args) } }));
       }
       const details = (m.raw?.[0] as Json | undefined)?.reasoning_details;
-      if (Array.isArray(details) && details.length > 0) msg.reasoning_details = details;
+      // Claude signs its reasoning on OpenRouter too: see anthropicMessages.
+      if (Array.isArray(details) && details.length > 0 && !(claude && m.edited)) msg.reasoning_details = details;
       out.push(msg);
     } else {
       for (const r of m.results) out.push({ role: "tool", tool_call_id: r.id, content: JSON.stringify(r.output) });
@@ -326,6 +341,7 @@ function responsesParser(onText: (delta: string) => void): Parser {
   const byId = new Map<string, number>();
   const tokens = { input: 0, cached: 0, output: 0 };
   let sawEvent = false;
+  let cut: Stop | undefined;
   const parser: Parser = {
     error: null,
     get hasEvents() {
@@ -337,8 +353,8 @@ function responsesParser(onText: (delta: string) => void): Parser {
       sawEvent = true;
       const type = ev.type;
       if (type === "error" || type === "response.failed") {
-        parser.error = ev.error?.message ?? ev.response?.error?.message ?? "erro";
-      } else if (type === "response.output_text.delta") {
+        parser.error = ev.message ?? ev.error?.message ?? ev.response?.error?.message ?? "erro";
+      } else if (type === "response.output_text.delta" || type === "response.refusal.delta") {
         if (typeof ev.delta === "string") { text += ev.delta; onText(ev.delta); }
       } else if (type === "response.output_item.added" || type === "response.output_item.done") {
         const item = ev.item;
@@ -355,7 +371,8 @@ function responsesParser(onText: (delta: string) => void): Parser {
         let at = byId.get(id);
         if (at === undefined) { at = calls.length; byId.set(id, at); calls.push({ id, name: "", args: "" }); }
         calls[at]!.args += typeof ev.delta === "string" ? ev.delta : "";
-      } else if (type === "response.completed") {
+      } else if (type === "response.completed" || type === "response.incomplete") {
+        if (type === "response.incomplete") cut = ev.response?.incomplete_details?.reason === "content_filter" ? "filter" : "length";
         const usage = ev.response?.usage ?? {};
         tokens.input = usage.input_tokens ?? tokens.input;
         tokens.output = usage.output_tokens ?? tokens.output;
@@ -366,7 +383,7 @@ function responsesParser(onText: (delta: string) => void): Parser {
       const validCalls: ToolCall[] = [];
       let malformed = false;
       calls.forEach((c, i) => {
-        if (!c.name) return;
+        if (!c.name || cut) return;
         const args = parseArgsStrict(c.args);
         if (args === null) {
           malformed = true;
@@ -375,7 +392,8 @@ function responsesParser(onText: (delta: string) => void): Parser {
         validCalls.push({ id: c.id || `call_${i}`, name: c.name, args });
       });
       const result: LlmResult = { text, calls: validCalls, tokens };
-      if (malformed) result.stop = "malformed";
+      if (cut) result.stop = cut;
+      else if (malformed) result.stop = "malformed";
       return result;
     },
   };
@@ -440,6 +458,7 @@ function anthropicParser(onText: (delta: string) => void): Parser {
       let malformed = false;
       const raw = blocks.filter((b, i) => {
         if (!b) return false;
+        if (b.type === "text") return b.text?.trim();
         if (b.type !== "tool_use") return true;
         if (!runTools) return false;
         const parsed = parseArgsStrict(partial[i] ?? "");
@@ -450,10 +469,12 @@ function anthropicParser(onText: (delta: string) => void): Parser {
         b.input = parsed;
         return true;
       });
+      // A silent answer is nothing but a thought, and the API takes back no message that ends in one.
+      while (/thinking/.test(raw.at(-1)?.type)) raw.pop();
       const result: LlmResult = {
         text: raw.filter((b) => b.type === "text").map((b) => b.text ?? "").join(""),
         calls: raw.filter((b) => b.type === "tool_use").map((b) => ({ id: b.id, name: b.name, args: b.input })),
-        raw: raw.filter((b) => b.type !== "text" || b.text),
+        raw,
         tokens,
       };
       if (stopReason === "refusal") result.stop = "refusal";
@@ -619,22 +640,45 @@ export function serverDelayMs(body: string): number | null {
 }
 
 const MAX_SERVER_DELAY_MS = 8000;
+/** A fourth image in one request is an error on Groq. */
+const GROQ_IMAGES = 3;
+/** When not told otherwise the GPT models think at "medium", too slow for a spoken command. */
+const RESPONSES_TUNING: Json = { reasoning: { effort: "low" }, parallel_tool_calls: false };
+/** One step above what every session starts with. */
+const RAISED: Json = { output_config: { effort: "medium" }, thinkingConfig: { thinkingLevel: "medium" }, reasoning: { effort: "medium" } };
+
+function newestScreens(history: Msg[], max: number): Msg[] {
+  let extra = imagesIn(history) - max;
+  return history.map((m) => (m.role !== "assistant" && m.image && extra-- > 0 ? { ...m, image: null, stale: true } : m));
+}
 
 export function createLlm(options: LlmOptions): Llm {
   const { provider, model, net } = options;
   const wire = wireOf(provider);
-  const responses = provider === "openai" && options.chatgptAuth === true;
   const base = options.endpoint.replace(/\/+$/, "");
+  // GPT-6.1 Terra takes tools on the Responses API only. A proxy may not have it, so there the error decides.
+  let responses = provider === "openai" && (options.chatgptAuth === true || (model === "gpt-6.1-terra" && options.tools.length > 0 && base === CATALOG.openai.endpoint));
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  /** Grok keeps the cache on one server. This brings every request of the session back to it. */
+  const conversation = crypto.randomUUID();
   let textOnly = false;
+  let reflectRefused = false;
 
   // Optional tuning. Anything the server rejects by name is dropped for the rest of the session.
-  const extras: Json = {};
-  if (wire === "openai") {
+  let extras: Json = {};
+  if (responses) {
+    extras = { ...RESPONSES_TUNING };
+  } else if (wire === "openai") {
     extras.stream_options = { include_usage: true };
     if (options.tools.length > 0) extras.parallel_tool_calls = false;
     if (provider === "openai" || provider === "groq" || provider === "ollama") extras.reasoning_effort = "none";
-    if (provider === "openrouter") extras.reasoning = { effort: "minimal" };
+    // Grok thinks at "high" when not told otherwise, and only grok-4.3 takes "none".
+    if (provider === "xai") extras.reasoning_effort = "low";
+    if (provider === "openrouter") {
+      extras.reasoning = { effort: "minimal" };
+      // Most models cache by themselves there. Claude has to be told.
+      if (/claude/i.test(model)) extras.cache_control = { type: "ephemeral" };
+    }
   } else if (wire === "anthropic") {
     extras.output_config = { effort: "low" };
     // Caches the conversation so far on top of the system prompt and the tools.
@@ -644,15 +688,25 @@ export function createLlm(options: LlmOptions): Llm {
     extras.thinkingConfig = { thinkingLevel: /flash-lite/.test(model) ? "minimal" : "low" };
   }
 
-  function build(history: Msg[]): HttpRequest {
+  /** `extras` for one request. Chat Completions takes tools with no effort but "none", so `reasoning_effort` never rises. */
+  function tuning(mode?: LlmMode): Json {
+    const knob = mode === "reflect" && !reflectRefused && Object.keys(RAISED).find((key) => key in extras);
+    return knob ? { ...extras, [knob]: RAISED[knob] } : extras;
+  }
+
+  function build(history: Msg[], mode?: LlmMode): HttpRequest {
     const system = options.systemPrompt + (textOnly ? TEXT_ONLY_NOTE : "");
+    const tuned = tuning(mode);
     if (wire === "openai") {
       if (responses) {
-        const body: Json = { model, instructions: system, input: responsesInput(history, !textOnly), tools: options.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters })), parallel_tool_calls: false, store: false, stream: true };
-        const headers = { "content-type": "application/json", accept: "text/event-stream", authorization: "Bearer {{oauth:chatgpt}}" };
+        // Without `strict: false` the server makes every optional parameter required.
+        const tools = options.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters, strict: false }));
+        const body: Json = { model, instructions: system, input: responsesInput(history, !textOnly), tools, store: false, stream: true, ...tuned };
+        const headers = { "content-type": "application/json", accept: "text/event-stream", authorization: options.chatgptAuth ? "Bearer {{oauth:chatgpt}}" : "Bearer {{key:openai}}" };
         return { url: `${base}/responses`, method: "POST", headers, body: JSON.stringify(body), timeoutMs: 120000 };
       }
-      const body: Json = { model, stream: true, messages: openaiMessages(system, history, !textOnly), ...extras };
+      const shown = provider === "groq" ? newestScreens(history, GROQ_IMAGES) : history;
+      const body: Json = { model, stream: true, messages: openaiMessages(system, shown, !textOnly, /claude/i.test(model)), ...tuned };
       if (options.tools.length > 0) {
         body.tools = options.tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
       } else {
@@ -661,6 +715,7 @@ export function createLlm(options: LlmOptions): Llm {
       const headers: Record<string, string> = { "content-type": "application/json", accept: "text/event-stream" };
       if (CATALOG[provider].needsKey || provider === "custom") headers.authorization = `Bearer {{key:${provider}}}`;
       if (provider === "openrouter") headers["x-title"] = "LowFly";
+      if (provider === "xai") headers["x-grok-conv-id"] = conversation;
       return { url: `${base}/chat/completions`, method: "POST", headers, body: JSON.stringify(body), timeoutMs: 120000 };
     }
     if (wire === "anthropic") {
@@ -674,7 +729,7 @@ export function createLlm(options: LlmOptions): Llm {
         stream: true,
         system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
         messages: anthropicMessages(history, !textOnly),
-        ...extras,
+        ...tuned,
       };
       if (tools.length > 0) body.tools = tools;
       return {
@@ -692,7 +747,7 @@ export function createLlm(options: LlmOptions): Llm {
     if (options.tools.length > 0) {
       body.tools = [{ functionDeclarations: options.tools.map((t) => ({ name: t.name, description: t.description, parameters: geminiSchema(t.parameters) })) }];
     }
-    if (extras.thinkingConfig) body.generationConfig = { thinkingConfig: extras.thinkingConfig };
+    if (tuned.thinkingConfig) body.generationConfig = { thinkingConfig: tuned.thinkingConfig };
     return {
       url: `${base}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`,
       method: "POST",
@@ -729,7 +784,7 @@ export function createLlm(options: LlmOptions): Llm {
     return true;
   }
 
-  function run(history: Msg[], onText: (delta: string) => void): { done: Promise<LlmResult>; cancel(): void } {
+  function run(history: Msg[], onText: (delta: string) => void, opts?: LlmRunOptions): { done: Promise<LlmResult>; cancel(): void } {
     let cancelled = false;
     let handle: { cancel(): void } | null = null;
     let abort: (() => void) | null = null;
@@ -754,7 +809,7 @@ export function createLlm(options: LlmOptions): Llm {
           }
         });
         net
-          .stream(build(history), (chunk) => {
+          .stream(build(history, opts?.mode), (chunk) => {
             if (settled) return;
             if (chunk.type === "head") status = chunk.status;
             else if (chunk.type === "chunk") {
@@ -782,11 +837,24 @@ export function createLlm(options: LlmOptions): Llm {
       for (let tries = 0; tries < 6; tries++) {
         if (cancelled) throw new Cancelled();
         const parser = responses ? responsesParser(onText) : wire === "openai" ? openaiParser(onText) : wire === "anthropic" ? anthropicParser(onText) : geminiParser(onText);
-        const res = await once(parser);
+        let res: { status: number; body: string };
+        try {
+          res = await once(parser);
+        } catch (error) {
+          // A disconnect before the first response event is safe to retry: the model could not have returned a tool call.
+          if (error instanceof LlmError && error.explained.retryable && !parser.hasEvents && !waited) {
+            waited = true;
+            await sleep(250);
+            continue;
+          }
+          throw error;
+        }
+        const tooLong = noRoom(provider, parser.error ?? res.body);
+        if (tooLong) throw new LlmError(tooLong);
         if (res.status >= 200 && res.status < 300) {
           if (parser.error) {
             const result = parser.finish();
-            if (!result.text && result.calls.length === 0 && !waited && /overload|unavailable|try again|internal/i.test(parser.error)) {
+            if (!result.text && result.calls.length === 0 && !waited && /overload|unavailable|try again|internal|failed_generation/i.test(parser.error)) {
               waited = true;
               await sleep(800);
               continue;
@@ -794,6 +862,11 @@ export function createLlm(options: LlmOptions): Llm {
             throw new LlmError({ kind: "server", message: `${CATALOG[provider].name} interrompeu a resposta: ${parser.error}`, fix: "retry", retryable: true });
           }
           if (!parser.hasEvents) {
+            if (!waited) {
+              waited = true;
+              await sleep(250);
+              continue;
+            }
             throw new LlmError({
               kind: "server",
               message: `${CATALOG[provider].name} encerrou a resposta vazia. Tente de novo.`,
@@ -802,6 +875,11 @@ export function createLlm(options: LlmOptions): Llm {
             });
           }
           const result = parser.finish();
+          // A broken call is a slip of the model. Nothing ran and nothing was said: ask again, once.
+          if (result.stop === "malformed" && !result.text && !waited) {
+            waited = true;
+            continue;
+          }
           // Malformed tool arguments are rejected even if text was emitted earlier.
           if (result.stop === "malformed" || (result.stop && !result.text.trim() && result.calls.length === 0)) {
             throw new LlmError(stopError(provider, result.stop));
@@ -825,7 +903,19 @@ export function createLlm(options: LlmOptions): Llm {
           });
         }
         const low = res.body.toLowerCase();
+        // Groq's answer to that slip. It quotes the model, so its words say nothing about the request.
+        if (low.includes("failed_generation")) {
+          if (waited) throw new LlmError(stopError(provider, "malformed"));
+          waited = true;
+          continue;
+        }
         const client = res.status === 400 || res.status === 422 || res.status === 404 || res.status === 415;
+        // Another model that takes tools only on the Responses API: the error says where to go.
+        if (client && provider === "openai" && !responses && /responses/.test(low)) {
+          responses = true;
+          extras = { ...RESPONSES_TUNING };
+          continue;
+        }
         if (client && !textOnly && /image|vision|multimodal|multi-modal|modalit/.test(low) && history.some((m) => m.role !== "assistant" && m.image)) {
           textOnly = true;
           // The system prompt changes with this, so older thinking blocks no longer match it.
@@ -837,7 +927,14 @@ export function createLlm(options: LlmOptions): Llm {
           for (const m of history) if (m.role === "assistant") m.edited = true;
           continue;
         }
-        if ((res.status === 400 || res.status === 422) && relax(res.body)) continue;
+        if (res.status === 400 || res.status === 422) {
+          // Usual requests worked until now, so the raised effort is the first thing to go.
+          if (tuning(opts?.mode) !== extras) {
+            reflectRefused = true;
+            continue;
+          }
+          if (relax(res.body)) continue;
+        }
         if ((res.status === 429 || res.status >= 500) && !waited) {
           const asked = serverDelayMs(res.body);
           const quota = /insufficient_quota|billing|credit/.test(low);
@@ -863,8 +960,16 @@ export function createLlm(options: LlmOptions): Llm {
     };
   }
 
+  async function warmUp(): Promise<unknown> {
+    if (provider === "ollama") {
+      return net.request({ url: `${base.replace(/\/v1$/, "")}/api/generate`, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model }), timeoutMs: 120000 });
+    }
+    return base.startsWith("https:") && net.request({ url: base, method: "GET", timeoutMs: 5000 });
+  }
+
   return {
     run,
+    warmUp,
     get textOnly() {
       return textOnly;
     },

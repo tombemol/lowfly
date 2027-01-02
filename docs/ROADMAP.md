@@ -1,5 +1,7 @@
 # LowFly — Roadmap e gates de verificação
 
+> Este roteiro é do motor antigo, em `apps/lowfly`. O aplicativo para Windows, em `apps/desktop`, já é publicado na [página de Releases](https://github.com/tombemol/lowfly/releases).
+
 LowFly se baseia no fork `lymvista/DeskDive` v0.4.1, licenciado sob MIT; consulte [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) e `NOTICE` para a atribuição da origem.
 
 ## Estado atual
@@ -29,7 +31,7 @@ Um script que passa em CheckOnly ou DryRun não comprova execução de um modelo
 - test-onboarding.ps1 analisa scripts PowerShell, exercita CheckOnly e DryRun, gera exemplos de configuração e valida a sintaxe TOML com Python. Sem -SkipBuild, também compila lowfly.exe e chama o parser de configuração do binário; com -SkipBuild, essa compilação e validação de schema são omitidas.
 - test-voice-e2e.py --self-test testa funções do harness sem abrir serviços reais. Seu modo --binary usa servidores de fixture em loopback e uma janela temporária; a execução do binário é text-only e dry-run.
 
-Essas etapas não pedem chave de API nem precisam baixar pesos de inferência. O setup em CheckOnly consulta metadados de release para montar a verificação, mas não instala binário ou modelo.
+Essas etapas não pedem chave de API nem precisam baixar pesos de inferência. O setup em CheckOnly só confere os arquivos que já estão no computador. Ele não usa a rede e não instala binário ou modelo.
 
 ### O que precisa de uma sessão real
 

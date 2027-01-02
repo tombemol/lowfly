@@ -120,6 +120,7 @@ pub struct AppConfig {
     pub theme: ThemeMode,
     pub density: UiDensity,
     pub capture_mode: CaptureMode,
+    pub semantic_eou: bool,
     pub ptt_hotkey: String,
     pub vad_threshold_db: i32,
     pub dictation_hotkey: String,
@@ -169,6 +170,7 @@ impl Default for AppConfig {
             theme: ThemeMode::System,
             density: UiDensity::Comfortable,
             capture_mode: CaptureMode::Vad,
+            semantic_eou: false,
             ptt_hotkey: "RightAlt".into(),
             vad_threshold_db: -42,
             dictation_hotkey: "Ctrl+Shift+Space".into(),
@@ -206,7 +208,9 @@ pub fn path() -> PathBuf {
 }
 
 pub fn load(path: &Path) -> AppConfig {
-    let Ok(text) = fs::read_to_string(path) else { return AppConfig::default() };
+    let Ok(bytes) = fs::read(path) else { return AppConfig::default() };
+    // An editor may have saved it in the Windows encoding, where an accented letter is one byte.
+    let text = String::from_utf8(bytes).unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect());
     let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
         log::warn("config.json was broken; it was set aside and replaced by the defaults");
         paths::set_aside(path);
@@ -313,7 +317,7 @@ mod tests {
             "hudPosition": "center", "idleMinutes": 10, "vaultPath": null, "memoryEnabled": true, "openaiAuth": "key"
         }));
         expected.extend(patch(json!({
-            "theme": "system", "density": "comfortable", "captureMode": "vad",
+            "theme": "system", "density": "comfortable", "captureMode": "vad", "semanticEou": false,
             "pttHotkey": "RightAlt", "vadThresholdDb": -42, "dictationHotkey": "Ctrl+Shift+Space",
             "dictationStyle": "message", "dictationPaste": true, "paletteHotkey": "Ctrl+Shift+K",
             "ttsRate": 6, "routines": [], "appRules": [], "pinnedNotes": [],
@@ -333,6 +337,45 @@ mod tests {
         assert!(base.merged(&patch(json!({ "speed": "warp" }))).is_err());
         let cleared = next.merged(&patch(json!({ "models": {} }))).unwrap();
         assert!(cleared.models.is_empty());
+    }
+
+    // A v2.1.0 file has no `semanticEou`; a newer file must not disturb an older reader either.
+    #[test]
+    fn old_and_newer_files_keep_every_choice() {
+        let dir = std::env::temp_dir().join(format!("lowfly-upgrade-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        let old = json!({
+            "onboarded": true, "provider": "openai", "models": { "openai": "m" }, "confirm": "ask",
+            "captureMode": "ptt", "pttHotkey": "F9", "vadThresholdDb": -30, "ttsRate": 2,
+            "routines": [{ "id": "r", "name": "n", "trigger": "t", "enabled": false, "steps": [] }],
+            "pinnedNotes": ["a.md"], "localOnly": true
+        });
+        fs::write(&file, old.to_string()).unwrap();
+        let mut newer = serde_json::to_value(load(&file)).unwrap();
+        for (key, value) in old.as_object().unwrap() {
+            assert_eq!(&newer[key], value, "{key}");
+        }
+        assert_eq!(newer["semanticEou"], false);
+        newer["aKeyFromTheFuture"] = true.into();
+        fs::write(&file, newer.to_string()).unwrap();
+        let read = serde_json::to_value(load(&file)).unwrap();
+        for (key, value) in old.as_object().unwrap() {
+            assert_eq!(&read[key], value, "{key}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_saved_in_the_windows_encoding_keeps_every_choice() {
+        let dir = std::env::temp_dir().join(format!("lowfly-ansi-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        fs::write(&file, b"{\"instructions\":\"Me chame de Jos\xe9\",\"captions\":false}").unwrap();
+        let config = load(&file);
+        assert_eq!(config.instructions, "Me chame de José");
+        assert!(!config.captions);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

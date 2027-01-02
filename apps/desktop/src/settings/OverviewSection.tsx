@@ -82,8 +82,8 @@ export function OverviewSection({ onNavigate }: { onNavigate: (tab: SectionId) =
     if (guard?.lastError) {
       return {
         tone: "bad",
-        title: "Proteção de atalhos com erro",
-        detail: guard.lastError,
+        title: "Monitor de mouse e teclado com erro",
+        detail: "Sem ele, o LowFly não clica nem digita. Feche e abra o LowFly de novo.",
         primaryAction: { label: "Abrir Controle", tab: "controle" },
       };
     }

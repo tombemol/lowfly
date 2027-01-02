@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $files = @(
   'README.md',
   'THIRD_PARTY_NOTICES.md',

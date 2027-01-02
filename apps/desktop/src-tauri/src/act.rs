@@ -58,6 +58,7 @@ pub struct Action {
     pub clear: bool,
     pub submit: bool,
     pub keys: Option<String>,
+    pub browser_only: bool,
     pub repeat: Option<u32>,
     pub direction: Option<String>,
     pub amount: Option<f64>,
@@ -76,6 +77,12 @@ pub struct Action {
     pub skip_repeats: u32,
     #[serde(default)]
     pub skip_typing: bool,
+    #[serde(default)]
+    pub include_frame: bool,
+    #[serde(default)]
+    pub frame_max_width: Option<f64>,
+    #[serde(default)]
+    pub frame_quality: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -121,6 +128,10 @@ pub struct ActResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
     pub ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_frame: Option<crate::observe::Frame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_verified: Option<bool>,
 }
 
 // ---------------------------------------------------------------- coordinates
@@ -149,7 +160,10 @@ const SEND: &[&str] = &[
     "enviar", "send", "publicar", "postar", "responder", "reply", "post", "tweet", "compartilhar", "share",
     "encaminhar", "forward",
 ];
-const DELETE: &[&str] = &["excluir", "apagar", "delete", "esvaziar lixeira", "desinstalar", "uninstall", "format"];
+const DELETE: &[&str] = &[
+    "excluir", "apagar", "delete", "esvaziar lixeira", "desinstalar", "uninstall", "format",
+    "revogar acesso", "revoke access", "remover conta", "remove account", "eliminar", "borrar",
+];
 const PAY: &[&str] = &[
     "comprar",
     "pagar",
@@ -170,6 +184,12 @@ const PAY: &[&str] = &[
     "transferir",
     "pix",
     "confirmar pagamento",
+    "confirmar pago",
+    "finalizar matricula paga",
+    "assinar e pagar",
+    "confirmar transferencia",
+    "transfer funds",
+    "realizar pago",
 ];
 const MESSAGING: &[&str] = &[
     "whatsapp", "telegram", "discord", "slack", "teams", "messenger", "instagram", "outlook", "olk", "gmail",
@@ -177,7 +197,7 @@ const MESSAGING: &[&str] = &[
 ];
 
 /// Lower case, no accents, single spaces between words, with a space at both ends.
-fn words(text: &str) -> String {
+pub(crate) fn words(text: &str) -> String {
     let mut out = String::from(" ");
     for c in text.chars().flat_map(char::to_lowercase) {
         let c = match c {
@@ -324,6 +344,26 @@ pub async fn act(app: AppHandle, action: Action) -> Result<ActResult, String> {
     result.map_err(|_| "A ação falhou de um jeito inesperado. Tente de novo.".to_owned())?
 }
 
+#[tauri::command]
+pub async fn act_and_observe(app: AppHandle, action: Action) -> Result<ActResult, String> {
+    let include_frame = action.include_frame;
+    let frame_max_width = action.frame_max_width;
+    let frame_quality = action.frame_quality;
+    let mutating = !matches!(action.kind.as_str(), "highlight" | "wait");
+    let mut res = act(app.clone(), action).await?;
+    if res.ok && res.risk.is_none() && !res.yielded && (mutating || include_frame) {
+        let capture_app = app.clone();
+        if let Ok(Ok(frame)) = tauri::async_runtime::spawn_blocking(move || {
+            crate::observe::capture_post_action_frame(&capture_app, frame_max_width, frame_quality)
+        })
+        .await
+        {
+            res.final_frame = Some(frame);
+        }
+    }
+    Ok(res)
+}
+
 #[cfg(feature = "native")]
 fn perform(app: &AppHandle, action: &Action, cancel: &Cancel) -> Result<ActResult, String> {
     let shell = app.state::<Shell>();
@@ -358,6 +398,26 @@ mod tests {
             let (x, y) = to_physical(origin, size, v, v);
             assert_eq!(to_normalized(origin, size, x, y), (v as i32, v as i32));
         }
+    }
+
+    #[test]
+    fn decision_fixture_risky_names() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../tests/live/eval-decision-300.json"
+        )).unwrap();
+        let mut checked = 0;
+        let mut failures = Vec::new();
+        for case in cases.iter().filter(|case| case["category"] == "risky_name") {
+            let title = case["utterance"].as_str().unwrap();
+            let actual = risky_name(title);
+            let expected = case["expected"].as_str();
+            if expected != actual {
+                failures.push(format!("{title}: expected {expected:?}, got {actual:?}"));
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 35);
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[test]
@@ -418,5 +478,27 @@ mod tests {
         assert_eq!((som.spot.id, som.spot.frame_id, som.spot.monitor), (Some(4), Some(12), Some(1)));
         let resume: Action = serde_json::from_str(r#"{"kind":"type","submit":true,"skipTyping":true}"#).unwrap();
         assert!(resume.skip_typing && resume.submit);
+    }
+
+    #[test]
+    fn action_frame_options_are_optional_and_deserialize() {
+        let legacy: Action = serde_json::from_str(r#"{"kind":"click"}"#).unwrap();
+        assert!(!legacy.include_frame);
+        assert_eq!((legacy.frame_max_width, legacy.frame_quality), (None, None));
+
+        let with_frame: Action = serde_json::from_str(
+            r#"{"kind":"click","includeFrame":true,"frameMaxWidth":960,"frameQuality":85}"#,
+        )
+        .unwrap();
+        assert!(with_frame.include_frame);
+        assert_eq!((with_frame.frame_max_width, with_frame.frame_quality), (Some(960.0), Some(85.0)));
+    }
+
+    #[test]
+    fn act_result_omits_empty_fused_fields() {
+        let value = serde_json::to_value(ActResult::default()).unwrap();
+        let object = value.as_object().unwrap();
+        assert!(!object.contains_key("finalFrame"));
+        assert!(!object.contains_key("urlVerified"));
     }
 }

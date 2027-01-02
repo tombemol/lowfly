@@ -5,7 +5,9 @@
 use std::time::{Duration, Instant};
 
 use lowfly_eyes::text::normalize;
-use lowfly_eyes::{Query, Rect, ScreenItem, Source, active_monitor, capture, read_screen, resolve, wait_settled};
+use lowfly_eyes::{
+    Query, Rect, ScreenItem, Source, active_monitor, capture, read_foreground_items, read_screen, resolve, wait_settled,
+};
 
 const BUDGET: Duration = Duration::from_millis(900);
 
@@ -62,6 +64,14 @@ fn speed() {
         })
         .collect();
     stats(&format!("read_screen 200 ({count} items)"), times);
+    let times = (0..30)
+        .map(|_| {
+            let start = Instant::now();
+            count = read_foreground_items(&monitor, 80, Duration::from_millis(350)).len();
+            ms(start)
+        })
+        .collect();
+    stats(&format!("read_foreground_items 80 ({count} items)"), times);
 }
 
 /// Small deterministic generator: offsets must be the same on every run.

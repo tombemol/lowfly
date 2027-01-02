@@ -15,9 +15,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, DispatchMessageW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, GetCursorInfo, GetMessageW, GetWindowThreadProcessId, MSG, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    CURSOR_SHOWING, CURSORINFO, DispatchMessageW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_VALUECHANGE, EVENT_SYSTEM_FOREGROUND, GetCursorInfo,
+    GetMessageW, GetWindowThreadProcessId, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 use windows::core::BOOL;
 
@@ -854,6 +854,7 @@ struct EventSignal {
 }
 
 static WIN_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+static FOREGROUND_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
 static OWN_PID: AtomicU32 = AtomicU32::new(0);
 static WIN_EVENT_STARTED: Once = Once::new();
 static WIN_EVENT_SIGNAL: OnceLock<EventSignal> = OnceLock::new();
@@ -883,7 +884,12 @@ unsafe extern "system" fn win_event_proc(
 ) {
     if !matches!(
         event,
-        EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_FOCUS | EVENT_OBJECT_SHOW | EVENT_OBJECT_LOCATIONCHANGE
+        EVENT_SYSTEM_FOREGROUND
+            | EVENT_OBJECT_FOCUS
+            | EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_LOCATIONCHANGE
+            | EVENT_OBJECT_VALUECHANGE
+            | EVENT_OBJECT_NAMECHANGE
     ) {
         return;
     }
@@ -895,6 +901,9 @@ unsafe extern "system" fn win_event_proc(
         if pid != 0 && pid == OWN_PID.load(Ordering::Relaxed) {
             return;
         }
+    }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        FOREGROUND_EVENT_SEQ.fetch_add(1, Ordering::Release);
     }
     let seq = WIN_EVENT_SEQ.fetch_add(1, Ordering::Release).wrapping_add(1);
     if let Some(signal) = WIN_EVENT_SIGNAL.get() {
@@ -916,6 +925,8 @@ fn ensure_win_event_monitor() {
                 EVENT_OBJECT_FOCUS,
                 EVENT_OBJECT_SHOW,
                 EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_VALUECHANGE,
+                EVENT_OBJECT_NAMECHANGE,
             ];
             let mut hooks = HookGuard(Vec::with_capacity(events.len()));
             for ev in events {
@@ -987,13 +998,15 @@ pub fn wait_settled_events(
 ) -> bool {
     ensure_win_event_monitor();
     const GAP: Duration = Duration::from_millis(60);
+    const FOREGROUND_QUIET: Duration = Duration::from_millis(25);
     let poll_gap = if wait_change >= Duration::from_millis(500) { Duration::from_millis(120) } else { GAP };
     let start = Instant::now();
+    let foreground_at_start = FOREGROUND_EVENT_SEQ.load(Ordering::Acquire);
     if let Some(before) = before
         && !wait_change.is_zero()
     {
         let deadline = start + wait_change.min(max);
-        let mut saw_change = false;
+        let mut changed_sig = None;
         loop {
             if stop() {
                 return false;
@@ -1003,7 +1016,7 @@ pub fn wait_settled_events(
             if let Ok(sig) = frame_sig(monitor)
                 && sig_changed(before, &sig)
             {
-                saw_change = true;
+                changed_sig = Some(sig);
                 break;
             }
             if Instant::now() >= deadline {
@@ -1021,11 +1034,61 @@ pub fn wait_settled_events(
         if stop() {
             return false;
         }
-        if !saw_change {
+        let Some(changed_sig) = changed_sig else {
             return true;
+        };
+        if FOREGROUND_EVENT_SEQ.load(Ordering::Acquire) != foreground_at_start
+            && let Some(settled) = wait_foreground_quiet(
+                changed_sig.cells,
+                &|| frame_sig(monitor).ok().map(|sig| sig.cells),
+                start + min,
+                start + max,
+                FOREGROUND_QUIET,
+                stop,
+            )
+        {
+            return settled;
         }
     }
     wait_settled_from(monitor, start, min, max, stop)
+}
+
+fn wait_foreground_quiet(
+    mut last: Vec<u16>,
+    sample: &dyn Fn() -> Option<Vec<u16>>,
+    min_deadline: Instant,
+    max_deadline: Instant,
+    quiet: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Option<bool> {
+    let mut last_foreground_seq = FOREGROUND_EVENT_SEQ.load(Ordering::Acquire);
+    let mut quiet_since = Instant::now();
+    loop {
+        if stop() {
+            return Some(false);
+        }
+        let now = Instant::now();
+        if now >= max_deadline {
+            return None;
+        }
+        let ready_at = min_deadline.max(quiet_since + quiet);
+        if now >= ready_at {
+            return Some(true);
+        }
+        if !nap((ready_at - now).min(Duration::from_millis(8)), stop) {
+            return Some(false);
+        }
+        let foreground_seq = FOREGROUND_EVENT_SEQ.load(Ordering::Acquire);
+        if foreground_seq != last_foreground_seq {
+            last_foreground_seq = foreground_seq;
+            quiet_since = Instant::now();
+        }
+        let current = sample()?;
+        if grid_change(&last, &current) >= 0.02 {
+            last = current;
+            quiet_since = Instant::now();
+        }
+    }
 }
 
 /// Waits briefly for an initial visible change (relative to `before`), then waits until the
@@ -1267,5 +1330,23 @@ mod tests {
         let (nx, ny) = m.to_normalized(-2368, 47);
         let (px, py) = m.to_physical(nx, ny);
         assert!((px + 2368).abs() <= 2 && (py - 47).abs() <= 1);
+    }
+
+    #[test]
+    fn something_small_that_moves_does_not_hold_a_new_window() {
+        let quiet = |moving: usize| {
+            let frame = std::cell::Cell::new(0u16);
+            let sample = || {
+                frame.set(frame.get() ^ 800);
+                let mut cells = vec![0; SIG_COLS * SIG_ROWS];
+                cells[..moving].fill(frame.get());
+                Some(cells)
+            };
+            let start = Instant::now();
+            let end = start + Duration::from_millis(300);
+            wait_foreground_quiet(sample().unwrap(), &sample, start, end, Duration::from_millis(25), &|| false)
+        };
+        assert_eq!(quiet(10), Some(true));
+        assert_eq!(quiet(SIG_COLS * 4), None, "a window still being drawn");
     }
 }

@@ -1,5 +1,6 @@
 //! Turns the model's rough label + rough point into the exact pixel, merging UIA and OCR.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
@@ -277,6 +278,13 @@ fn uia_job(query: Query, deadline: Instant, cancel: Arc<AtomicBool>, tx: Sender<
             }
         }
         let _ = tx.send(Msg::UiaNamed);
+        // A name found is usually enough: leave the caller a moment to cancel the full scan below.
+        for _ in 0..if named > 0 { 4 } else { 0 } {
+            if stale() {
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(500));
+        }
         for (i, w) in windows.iter().enumerate() {
             if stale() {
                 return;
@@ -626,6 +634,19 @@ pub(crate) fn compose_screen(uia: &[Elem], ocr: &[Elem], monitor: &Monitor, max_
         .collect()
 }
 
+/// Controls a spoken label can click. A label used twice could mean either one, and the cut to `max_items` must not
+/// hide that.
+pub(crate) fn unique_controls(mut uia: Vec<Elem>, monitor: &Monitor, max_items: usize) -> Vec<ScreenItem> {
+    // A field without a name is listed under its role, and would make an "Edit" button look used twice.
+    uia.retain(|e| !normalize(&e.name).is_empty());
+    let mut uses: HashMap<String, u32> = HashMap::new();
+    for item in compose_screen(&uia, &[], monitor, usize::MAX) {
+        *uses.entry(normalize(&item.name)).or_default() += 1;
+    }
+    uia.retain(|e| uses.get(&normalize(&e.name)) == Some(&1));
+    compose_screen(&uia, &[], monitor, max_items)
+}
+
 /// What is on the given monitor, compact enough to hand to a language model.
 pub fn read_screen_on(monitor: &Monitor, max_items: usize, budget: Duration) -> Vec<ScreenItem> {
     let deadline = Instant::now() + budget.saturating_sub(Duration::from_millis(3));
@@ -931,5 +952,23 @@ mod tests {
         assert_eq!((items[3].x, items[3].y), (520, 519));
         assert!(items[1].editable);
         assert_eq!(compose_screen(&uia, &ocr, &m, 2).len(), 2);
+    }
+
+    #[test]
+    fn a_label_used_twice_is_left_out_even_when_the_list_is_cut() {
+        let names = |max_items| {
+            let elems = vec![
+                el("Fechar", "button", 0, 0, 40, 40),
+                el("Salvar", "button", 100, 0, 40, 40),
+                el("Abrir", "link", 200, 0, 90, 40),
+                el("Abrir", "button", 205, 5, 80, 30),
+                el("fechar", "button", 400, 0, 40, 40),
+                el("Edit", "button", 500, 0, 40, 40),
+                el("", "edit", 600, 0, 300, 40),
+            ];
+            unique_controls(elems, &monitor(), max_items).into_iter().map(|i| i.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(80), ["Salvar", "Abrir", "Edit"]);
+        assert_eq!(names(1), ["Salvar"]);
     }
 }

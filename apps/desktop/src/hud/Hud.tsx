@@ -444,6 +444,7 @@ export function Hud({ engine }: { engine: Engine }) {
           snap={snap}
           hotkey={config.hotkey}
           paletteHotkey={config.paletteHotkey}
+          captureMode={config.captureMode}
           typing={typing}
           draft={draft}
           onDraftChange={setDraft}
@@ -460,6 +461,7 @@ export function Hud({ engine }: { engine: Engine }) {
         {!typing ? (
           <HudChips
             snap={snap}
+            config={config}
             modelName={modelName}
             responseMode={responseMode}
             somActive={somActive}
@@ -481,6 +483,7 @@ export function Hud({ engine }: { engine: Engine }) {
         {historyOpen ? (
           <HistoryDrawer
             history={history}
+            running={running}
             onRetry={(userText) => {
               engine.sendText(userText);
               setHistoryOpen(false);
@@ -503,6 +506,7 @@ export function Hud({ engine }: { engine: Engine }) {
         {confirmCard.mounted && lastConfirm ? (
           <ConfirmCard
             request={lastConfirm}
+            muted={snap.muted}
             leaving={confirmCard.leaving}
             onAnswer={(ok) => engine.answerConfirm(lastConfirm.id, ok)}
           />

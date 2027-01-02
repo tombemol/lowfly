@@ -383,7 +383,7 @@ impl<'a> ElementKey<'a> {
     }
 }
 
-fn window_for_process<'a>(windows: &'a [probe::Window], pid: u32) -> Option<&'a probe::Window> {
+fn window_for_process(windows: &[probe::Window], pid: u32) -> Option<&probe::Window> {
     windows.iter().find(|window| window.process_id == pid)
 }
 
@@ -682,16 +682,15 @@ fn actuate_pattern(
     }
     if let Ok(pattern) = unsafe {
         item.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-    } {
-        if let Ok(state) = unsafe { pattern.CurrentExpandCollapseState() } {
-            if state == ExpandCollapseState_Expanded {
-                return action.dispatch(|| unsafe { pattern.Collapse() });
-            }
-            if state == ExpandCollapseState_Collapsed
-                || state == ExpandCollapseState_PartiallyExpanded
-            {
-                return action.dispatch(|| unsafe { pattern.Expand() });
-            }
+    } && let Ok(state) = unsafe { pattern.CurrentExpandCollapseState() }
+    {
+        if state == ExpandCollapseState_Expanded {
+            return action.dispatch(|| unsafe { pattern.Collapse() });
+        }
+        if state == ExpandCollapseState_Collapsed
+            || state == ExpandCollapseState_PartiallyExpanded
+        {
+            return action.dispatch(|| unsafe { pattern.Expand() });
         }
     }
     if !prefer_toggle && let Ok(pattern) = toggle() {
@@ -1026,7 +1025,10 @@ fn inspect_on_worker(
             let tree_root =
                 unsafe { automation.ElementFromHandleBuildCache(window.root, tree_cache) };
             if let Ok(tree_root) = tree_root {
-                match scan_element(
+                // Password inspection already succeeded above. A later
+                // control-tree failure must not erase otherwise visible
+                // pixels or replace the tree with a privacy redaction.
+                if let Ok((element, mut found)) = scan_element(
                     &control_condition,
                     tree_cache,
                     text_cache.as_ref(),
@@ -1038,16 +1040,10 @@ fn inspect_on_worker(
                     true,
                     Some(tree_deadline),
                 ) {
-                    Ok((element, mut found)) => {
-                        regions.append(&mut found);
-                        if let Some(element) = element {
-                            elements.push(element);
-                        }
+                    regions.append(&mut found);
+                    if let Some(element) = element {
+                        elements.push(element);
                     }
-                    // Password inspection already succeeded above. A later
-                    // control-tree failure must not erase otherwise visible
-                    // pixels or replace the tree with a privacy redaction.
-                    Err(_) => {}
                 }
             }
         }

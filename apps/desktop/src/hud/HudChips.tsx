@@ -1,5 +1,7 @@
+import { prefersLocalTts } from "../engine/cascade/tts.ts";
+import { activeModel } from "../providers/catalog.ts";
 import { RESPONSE_MODE_LABEL } from "../shared/responseMode.ts";
-import type { EngineSnapshot, ResponseMode } from "../shared/types.ts";
+import type { AppConfig, EngineSnapshot, ResponseMode } from "../shared/types.ts";
 
 function ModeIcon({ mode }: { mode: ResponseMode }) {
   return (
@@ -36,6 +38,7 @@ function ModeIcon({ mode }: { mode: ResponseMode }) {
 
 export interface HudChipsProps {
   snap: EngineSnapshot;
+  config: AppConfig;
   modelName: string;
   responseMode: ResponseMode;
   somActive: boolean;
@@ -48,6 +51,7 @@ export interface HudChipsProps {
 /** Single merged telemetry & quick-control chip row rendered beneath the FlightStrip. */
 export function HudChips({
   snap,
+  config,
   modelName,
   responseMode,
   somActive,
@@ -61,7 +65,10 @@ export function HudChips({
   const showMode = running;
   const showProfile = Boolean(snap.activeProfile) && (running || Boolean(snap.dictating));
   const showGuide = Boolean(snap.guideActive);
-  const showAecOff = snap.aecActive === false;
+  const windowsVoice =
+    running && responseMode !== "text" && activeModel(config).mode === "cascade" && prefersLocalTts(config);
+  // The engine closes the microphone while it speaks in both cases, or it would hear itself.
+  const showDeaf = windowsVoice || snap.aecActive === false;
   const showGuardError = Boolean(snap.guardError);
   const showSom = running || somActive;
 
@@ -70,7 +77,7 @@ export function HudChips({
     !showMode &&
     !showProfile &&
     !showGuide &&
-    !showAecOff &&
+    !showDeaf &&
     !showGuardError &&
     !showSom
   ) {
@@ -129,12 +136,12 @@ export function HudChips({
         </button>
       ) : null}
 
-      {showAecOff ? (
+      {showDeaf ? (
         <span
           className="hud-chip is-warn"
-          title="Cancelamento de eco acústico (AEC) desativado"
+          title={`Enquanto fala, o LowFly não ouve você. ${windowsVoice ? "É assim com a voz do Windows." : "Este microfone está sem cancelamento de eco."}`}
         >
-          AEC off
+          Não ouve enquanto fala
         </span>
       ) : null}
 
@@ -142,9 +149,9 @@ export function HudChips({
         <span
           className="hud-chip is-danger"
           role="status"
-          title={snap.guardError ?? "Erro no guardião de entrada"}
+          title="O monitor de mouse e teclado não ligou, e sem ele o LowFly não clica nem digita. Feche e abra o LowFly de novo."
         >
-          Guard
+          Ações bloqueadas
         </span>
       ) : null}
 

@@ -414,10 +414,8 @@ impl<D: Driver> Action<'_, D> {
             pressed && matches!(&input, Held::Key(key) if self.driver.key_needs_release(key));
         let mut held = self.driver.core().held.lock().unwrap();
         if pressed {
-            if result.is_ok() || needs_release {
-                if !held.contains(&input) {
-                    held.push(input);
-                }
+            if (result.is_ok() || needs_release) && !held.contains(&input) {
+                held.push(input);
             }
         } else if result.is_ok() {
             held.retain(|existing| existing != &input);

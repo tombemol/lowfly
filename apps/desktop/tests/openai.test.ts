@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { openMic } from "../src/engine/audio.ts";
 import { createOpenAiBrain, openAiFailure } from "../src/engine/openai.ts";
 import { DEFAULT_CONFIG, type BrainEvents, type Net, type ToolCall, type WsEvent } from "../src/shared/types.ts";
 
@@ -112,8 +113,8 @@ test("tool call: output, new screen, then exactly one response.create, only afte
     type: "response.output_item.done",
     item: { type: "function_call", call_id: "c1", name: "click", arguments: '{"target":"Biblioteca"}' },
   });
-  // P0-07: calls are buffered until response.done (status: "completed").
-  assert.deepEqual(s.calls, []);
+  // Dispatch happens as soon as the completed function_call item arrives.
+  assert.deepEqual(s.calls, [{ id: "c1", name: "click", args: { target: "Biblioteca" } }]);
   assert.equal(s.of("response.create").length, 0);
   s.done();
   await tick();
@@ -196,4 +197,177 @@ test("failures are explained in Portuguese with the right button", () => {
   assert.match(openAiFailure("OpenAI", "insufficient_quota You exceeded your current quota")[0], /sem crédito/);
   assert.match(openAiFailure("OpenAI", "model_not_found")[0], /não está disponível/);
   assert.equal(openAiFailure("OpenAI", "")[1].retryable, true);
+});
+
+test("push to talk: releasing the key right after a disconnect still commits the buffered audio on reconnect", async () => {
+  const sent: Json[] = [];
+  let emit: (event: WsEvent) => void = () => {};
+  let dials = 0;
+  const net = {
+    async socket(_address: string, _init: unknown, onEvent: (event: WsEvent) => void) {
+      dials += 1;
+      emit = onEvent;
+      setTimeout(() => onEvent({ type: "message", text: JSON.stringify({ type: "session.created", session: { id: `s_${dials}` } }) }), 1);
+      return {
+        send(raw: string) {
+          const message = JSON.parse(raw) as Json;
+          sent.push(message);
+          if (message.type === "session.update") {
+            setTimeout(() => onEvent({ type: "message", text: JSON.stringify({ type: "session.updated", session: {} }) }), 1);
+          }
+        },
+        close() {},
+      };
+    },
+  } as unknown as Net;
+  const events = new Proxy({} as BrainEvents, { get: () => () => {} });
+  const brain = createOpenAiBrain({
+    provider: "openai",
+    model: "gpt-realtime-2.1",
+    voice: "marin",
+    endpoint: null,
+    language: "pt-BR",
+    systemPrompt: "prompt",
+    tools: [],
+    events,
+    net,
+    config: { ...DEFAULT_CONFIG, provider: "openai", captureMode: "ptt" },
+  });
+  try {
+    await brain.connect();
+    await tick(30);
+    // Speak 200ms while holding PTT.
+    for (let i = 0; i < 5; i += 1) brain.sendAudio(new Int16Array(960).fill(5000));
+    // Connection drops, then user releases PTT without speaking more.
+    emit({ type: "closed", code: 1006, reason: "dropped" });
+    brain.commitPtt?.();
+    await tick(450);
+    assert.equal(dials, 2);
+    const afterReconnect = sent.slice(sent.findLastIndex((m) => m.type === "session.update"));
+    assert.ok(afterReconnect.some((m) => m.type === "input_audio_buffer.append"), "buffered audio replayed");
+    assert.ok(afterReconnect.some((m) => m.type === "input_audio_buffer.commit"), "PTT release committed after reconnect");
+  } finally {
+    brain.close();
+  }
+});
+
+test("openMic keeps aecActive fresh across devicechange, track end, close, and string echoCancellation modes", async (t: TestContext) => {
+  const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const savedAudioContext = Object.getOwnPropertyDescriptor(globalThis, "AudioContext");
+  const savedWorkletNode = Object.getOwnPropertyDescriptor(globalThis, "AudioWorkletNode");
+  const savedCreateObjectURL = URL.createObjectURL;
+  const savedRevokeObjectURL = URL.revokeObjectURL;
+
+  const deviceListeners = new Set<() => void>();
+  const trackListeners = new Map<string, Set<() => void>>();
+  let currentSetting: boolean | string | undefined = true;
+  let trackState: "live" | "ended" = "live";
+  let onended: (() => void) | null = null;
+  let lostCount = 0;
+
+  const track = {
+    get readyState() {
+      return trackState;
+    },
+    get onended() {
+      return onended;
+    },
+    set onended(fn: (() => void) | null) {
+      onended = fn;
+    },
+    getSettings: () => ({ echoCancellation: currentSetting }),
+    addEventListener(type: string, fn: () => void) {
+      if (!trackListeners.has(type)) trackListeners.set(type, new Set());
+      trackListeners.get(type)!.add(fn);
+    },
+    removeEventListener(type: string, fn: () => void) {
+      trackListeners.get(type)?.delete(fn);
+    },
+    stop() {
+      trackState = "ended";
+    },
+  };
+  const stream = { getAudioTracks: () => [track], getTracks: () => [track] };
+  const mediaDevices = {
+    getUserMedia: async () => stream,
+    addEventListener(type: string, fn: () => void) {
+      if (type === "devicechange") deviceListeners.add(fn);
+    },
+    removeEventListener(type: string, fn: () => void) {
+      if (type === "devicechange") deviceListeners.delete(fn);
+    },
+  };
+
+  Object.defineProperty(globalThis, "navigator", { value: { mediaDevices }, configurable: true });
+  Object.defineProperty(globalThis, "AudioContext", {
+    value: class {
+      audioWorklet = { addModule: async () => {} };
+      createMediaStreamSource = () => ({ connect() {}, disconnect() {} });
+      resume = async () => {};
+      close = async () => {};
+    },
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "AudioWorkletNode", {
+    value: class {
+      port = { onmessage: null };
+      disconnect() {}
+    },
+    configurable: true,
+  });
+  URL.createObjectURL = () => "blob:test";
+  URL.revokeObjectURL = () => {};
+
+  t.after(() => {
+    if (savedNavigator) Object.defineProperty(globalThis, "navigator", savedNavigator);
+    else delete (globalThis as Record<string, unknown>).navigator;
+    if (savedAudioContext) Object.defineProperty(globalThis, "AudioContext", savedAudioContext);
+    else delete (globalThis as Record<string, unknown>).AudioContext;
+    if (savedWorkletNode) Object.defineProperty(globalThis, "AudioWorkletNode", savedWorkletNode);
+    else delete (globalThis as Record<string, unknown>).AudioWorkletNode;
+    URL.createObjectURL = savedCreateObjectURL;
+    URL.revokeObjectURL = savedRevokeObjectURL;
+  });
+
+  const changes: (boolean | undefined)[] = [];
+  const mic = await (openMic as unknown as (
+    deviceId: string | null,
+    rate: number,
+    onChunk: (pcm: Int16Array, loudness: number) => void,
+    onLost: () => void,
+    onAecChange?: (active: boolean | undefined) => void,
+  ) => Promise<{ close(): void; readonly aecActive?: boolean }>)(
+    null,
+    16000,
+    () => {},
+    () => {
+      lostCount += 1;
+    },
+    (active) => changes.push(active),
+  );
+
+  assert.equal(mic.aecActive, true);
+  assert.ok(deviceListeners.size > 0, "subscribes to mediaDevices devicechange");
+
+  // Audio device changes and AEC turns off on the live track.
+  currentSetting = false;
+  for (const fn of deviceListeners) fn();
+  assert.equal(mic.aecActive, false, "aecActive refreshes on devicechange");
+  assert.deepEqual(changes, [false]);
+
+  // Modern Chromium string mode ("remote-only" / "all") counts as AEC active.
+  currentSetting = "remote-only";
+  for (const fn of deviceListeners) fn();
+  assert.equal(mic.aecActive, true, "remote-only mode counts as AEC active");
+  assert.deepEqual(changes, [false, true]);
+
+  // Track ending clears aecActive instead of staying stale true.
+  trackState = "ended";
+  onended?.();
+  assert.equal(lostCount, 1);
+  assert.equal(mic.aecActive, undefined, "ended track clears aecActive");
+  assert.deepEqual(changes, [false, true, undefined]);
+
+  mic.close();
+  assert.equal(deviceListeners.size, 0, "close removes devicechange listener");
 });

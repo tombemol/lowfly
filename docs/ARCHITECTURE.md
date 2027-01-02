@@ -1,6 +1,8 @@
-# LowFly — Arquitetura
+# LowFly — Arquitetura do motor antigo
 
-LowFly se baseia no fork `lymvista/DeskDive` v0.4.1, licenciado sob MIT; consulte [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) e `NOTICE` para a atribuição da origem. O crate nativo está em `apps/lowfly`. Esta página descreve o código presente e separa testes determinísticos de sessões que precisam de serviços, chaves ou modelos instalados.
+> Esta página descreve só o motor de linha de comando, em `apps/lowfly`. O aplicativo para Windows funciona de outro jeito: veja [a arquitetura dele](../apps/desktop/ARCHITECTURE.md). A máscara preta sobre campos de senha, descrita abaixo, existe só no motor antigo. O aplicativo envia a tela sem máscara: veja [SECURITY.md](SECURITY.md).
+
+LowFly se baseia no fork `lymvista/DeskDive` v0.4.1, licenciado sob MIT; consulte [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) e `NOTICE` para a atribuição da origem. O crate nativo está em `apps/lowfly`. Esta página descreve o código desse crate e separa testes determinísticos de sessões que precisam de serviços, chaves ou modelos instalados.
 
 ## Visão geral
 
@@ -67,7 +69,7 @@ SidecarSupervisor lê as definições de Whisper e llama.cpp na configuração. 
 
 No Windows, o supervisor cria um Job Object com JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE e associa o processo filho ao job. Fechar o supervisor fecha o job e encerra os processos associados, reduzindo a chance de workers órfãos. O script run-lowfly.ps1 também encerra os workers que ele próprio iniciou ao sair.
 
-O runtime padrão do crate é $HOME\.config\lowfly\runtime. setup-local-voice.ps1 aceita RuntimeDir, por exemplo E:\lowfly-runtime. run-lowfly.ps1 também honra LOWFLY_RUNTIME_DIR e, sem ela, escolhe E:\lowfly-runtime quando essa pasta existe; caso contrário, usa o runtime padrão.
+O runtime padrão do crate é $HOME\.config\lowfly\runtime. Para usar outra pasta ou outro disco, passe RuntimeDir ao setup-local-voice.ps1 e defina a variável de usuário LOWFLY_RUNTIME_DIR, que os scripts, o motor e o aplicativo leem. Sem ela, se a pasta padrão não existe, eles usam a antiga, $HOME\.config\deskdive\runtime, quando ela existe. Os programas dessa pasta são executados, então só a sua conta deve poder gravar nela.
 
 ## Configuração e onboarding
 

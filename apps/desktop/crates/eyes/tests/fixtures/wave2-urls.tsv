@@ -1,0 +1,59 @@
+https://example.com/~joao	https://example.com/~joao	https://example.com/joao
+https://example.com/%7Ejoao	https://example.com/%7Ejoao
+https://example.com/~joao	https://example.com/%7Ejoao
+https://example.com/a-b	https://example.com/a%2Db
+https://example.com/a%2Db	https://example.com/a-b
+http://example.com	http://example.com/	https://example.com.br/
+http://example.com	https://example.com/	https://example.org/
+http://www.example.com	https://example.com/
+http://example.com:80/	http://example.com/	http://example.com:8080/
+http://example.com:80/	https://example.com/	http://example.com:81/
+http://example.com:8080/	http://example.com:8080/	https://example.com/
+https://example.com/a/../b	https://example.com/b	https://example.com/a/b
+https://example.com/a/./b	https://example.com/a/b	https://example.com/b
+https://example.com/?q=a+b	https://example.com/?q=a%20b	https://example.com/?q=ab
+https://example.com/?q=a b	https://example.com/?q=a+b	https://example.com/?q=a%2Bb
+https://example.com/a b	https://example.com/a%20b	https://example.com/a+b
+https://example.com/a+b	https://example.com/a+b	https://example.com/a%20b
+https://example.com/?	https://example.com/	https://example.com/?a
+https://example.com/a?	https://example.com/a	https://example.com/b
+https://example.com/a#	https://example.com/a	https://example.com/b
+https://example.com/a?x=1&y=2	https://example.com/a?x=1&y=2	https://example.com/a?y=2&x=1
+https://example.com/a?x=	https://example.com/a?x=	https://example.com/a?x=1
+https://example.com/a//	https://example.com/a//	https://example.com/a///
+https://example.com//a	https://example.com//a	https://example.com/a
+https://example.com./	https://example.com./	https://example.net./
+https://EXAMPLE.com/A	https://example.com/A	https://example.com/a
+https://example.com/INDEX	https://example.com/INDEX	https://example.com/index
+https://user@example.com/		https://example.com/
+https://mail.google.com	https://mail.google.com/mail/u/0/
+https://mail.google.com		https://accounts.google.com/signin?continue=https://mail.google.com
+https://github.com/settings		https://github.com/login?return_to=https%3A%2F%2Fgithub.com%2Fsettings
+https://accounts.google.com/		https://accounts.google.com/v3/signin/identifier
+https://pt.wikipedia.org/wiki/Brasil	https://pt.wikipedia.org/wiki/Brasil	https://pt.m.wikipedia.org/wiki/Brasil
+https://www.google.com/search?q=casa	https://www.google.com/search?q=casa&sei=abc	https://www.google.com/search?q=casas
+https://www.google.com/search?q=casa&utm_source=x	https://www.google.com/search?q=casa	https://www.google.com/search?q=casa&udm=2
+https://example.com/?utm_source=a	https://example.com/	https://example.com/?utm=a
+https://example.com/p?id=1&gclid=x	https://example.com/p?id=1	https://example.com/p?id=2
+https://www.www.com/	https://www.www.com/	https://www.example.com/
+https://www.com/	https://www.com/	https://com/
+https://www.com.br/	https://www.com.br/	https://com.br/
+http://localhost:3000	http://localhost:3000/	http://localhost:3001/
+localhost:3000	https://localhost:3000/	https://localhost/
+https://127.0.0.1/	https://127.0.0.1/	https://127.0.0.2/
+http://127.1/	http://127.0.0.1/	http://127.0.0.2/
+http://[::1]:3000/	http://[::1]:3000/	http://[::2]:3000/
+https://example.com/ção	https://example.com/%C3%A7%C3%A3o	https://example.com/cao
+https://example.com/%E7%E3o	https://example.com/%E7%E3o	https://example.com/%C3%A7%C3%A3o
+https://example.com/a\b	https://example.com/a/b	https://example.com/ab
+https://example.com/a|b	https://example.com/a|b	https://example.com/ab
+https://example.com/a%7Cb	https://example.com/a%7Cb
+https://example.com/"a"	https://example.com/%22a%22
+https://example.com/<a>	https://example.com/%3Ca%3E
+https://example.com/?q="a b"	https://example.com/?q=%22a%20b%22	https://example.com/?q=a%20b
+https://example.com/?q=a#b	https://example.com/?q=a#b	https://example.com/?q=a
+https://twitter.com/x		https://x.com/x
+http://example.com/a		https://example.com/login?next=/a
+https://example.com		https://example.com/login
+https://example.com		https://example.com/?error=404
+https://example.com		https://example.com/#login

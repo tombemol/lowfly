@@ -574,7 +574,7 @@ fn risky(input: &RiskInput) -> bool {
         Target::Point(p) => !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y),
         // Admission fills an absent hint from the observed role and name. A
         // remaining None means the element was unavailable in that frame.
-        Target::Element { label_hint, .. } => label_hint.as_deref().map_or(true, sensitive),
+        Target::Element { label_hint, .. } => label_hint.as_deref().is_none_or(sensitive),
     };
     let blank = || {
         input.frame.as_ref().is_some_and(|frame| {

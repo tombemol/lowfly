@@ -1,5 +1,7 @@
 # Avaliação de Projetos Open-Source para Fork (`lowfly` — Skydive no Windows sob Licença MIT)
 
+> Registro histórico de 20/12/2026. O DeskDive virou o motor em `apps/lowfly`. Depois disso, `apps/desktop` deixou de ser o protótipo TENET e passou a ser o aplicativo LowFly atual.
+
 Data da auditoria em código-fonte: **20/12/2026**.
 
 ## Objetivo e critérios obrigatórios

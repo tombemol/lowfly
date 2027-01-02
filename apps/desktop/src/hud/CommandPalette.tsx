@@ -16,7 +16,7 @@ interface PaletteItem {
 const SETTINGS_TABS = [
   { id: "inicio", label: "Início", detail: "Resumo e atalhos principais" },
   { id: "modelo", label: "Modelo e chave", detail: "Provedor, modelo ativo e chaves" },
-  { id: "voz", label: "Voz e microfone", detail: "Áudio, VAD, push-to-talk e ditado" },
+  { id: "voz", label: "Voz & Ditado", detail: "Áudio, VAD, push-to-talk e ditado" },
   { id: "rotinas", label: "Rotinas", detail: "Fluxos automáticos por voz" },
   { id: "memoria", label: "Memória (Obsidian)", detail: "Notas locais e contexto persistente" },
   { id: "relatorios", label: "Relatórios", detail: "Diagnóstico das últimas sessões" },

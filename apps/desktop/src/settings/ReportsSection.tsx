@@ -29,19 +29,25 @@ const EVENT_LABELS: Record<DiagnosticEventKind, string> = {
   model_turn_ended: "Turno da IA concluído",
   action_started: "Ação iniciada",
   action_succeeded: "Ação concluída",
-  action_unverified: "Ação sem confirmação visual",
+  action_unverified: "Ação sem confirmação",
   action_failed: "Ação falhou",
   action_cancelled: "Ação cancelada",
   confirmation_requested: "Confirmação pedida",
   confirmation_approved: "Confirmação aprovada",
-  confirmation_rejected: "Confirmação recusada",
+  confirmation_rejected: "Confirmação recusada ou sem resposta",
   user_takeover: "Usuário assumiu",
   memory_recalled: "Memória consultada",
   memory_saved: "Memória salva",
-  voice_stt_final: "STT final",
-  voice_llm_first_token: "LLM 1º token",
-  voice_tts_first_audio: "TTS 1º áudio",
-  voice_first_played: "1º som tocado",
+  voice_stt_final: "Transcrição pronta",
+  voice_llm_first_token: "Primeira resposta do modelo",
+  voice_tts_first_audio: "Primeiro áudio da voz",
+  voice_first_played: "Primeiro som tocado",
+  voice_to_action: "Do fim da fala até a primeira ação",
+  local_command: "Comando reconhecido no computador",
+  model_request: "Enviado ao modelo",
+  uia_prefetched: "Janela lida antecipadamente",
+  eou_committed: "Silêncio até fechar a fala",
+  eou_inference: "Detector de fim de fala",
   session_ended: "Sessão encerrada",
 };
 
@@ -53,23 +59,22 @@ function diagnosticTarget(code: SessionDiagnostic["code"]): { tab: SectionId; la
     case "frequent_disconnects":
     case "provider_failure":
       return { tab: "modelo", label: "Ver Modelo" };
-    case "action_failure_rate":
-    case "unchanged_actions":
-    case "slow_actions":
-    case "action_cancellations":
-    case "point_fallback_rate":
-    case "repeated_user_takeover":
-    case "confirmation_rejections":
-      return { tab: "controle", label: "Abrir Controle" };
     case "short_session":
       return { tab: "inicio", label: "Ver Início" };
+    // The action codes, and any code a newer version writes.
+    default:
+      return { tab: "controle", label: "Abrir Controle" };
   }
 }
+
+type Scope = "local" | "remote" | "total";
+
+const SCOPE_BADGES: Record<Scope, string> = { local: "Local", remote: "Rede/IA", total: "Total" };
 
 interface MetricSummary {
   key: string;
   label: string;
-  scope: "local" | "remote";
+  scope: Scope;
   count: number;
   p50: number | null;
   p95: number | null;
@@ -84,28 +89,20 @@ function PerfBarRow({ metric, scaleMax }: { metric: MetricSummary; scaleMax: num
         <span className="perf-row-label">
           <span>{metric.label}</span>
           <span className={`badge ${metric.scope === "local" ? "badge--ok" : "badge--guide"}`}>
-            {metric.scope === "local" ? "Local" : "Rede/LLM"}
+            {SCOPE_BADGES[metric.scope]}
           </span>
           <span className="hint perf-n">n={metric.count}</span>
         </span>
         <span className="perf-row-values kpi-num">
-          {metric.count > 0 ? (
-            <>p50 <strong>{formatMs(metric.p50)}</strong> · p95 <strong>{formatMs(metric.p95)}</strong></>
-          ) : (
-            <span className="hint">Sem amostras</span>
-          )}
+          p50 <strong>{formatMs(metric.p50)}</strong> · p95 <strong>{formatMs(metric.p95)}</strong>
         </span>
       </div>
       <div className="perf-bar" aria-hidden="true">
-        {metric.count > 0 && (
-          <>
-            <span className="perf-bar-p95" style={{ width: `${p95Pct}%` }} />
-            <span
-              className={`perf-bar-p50 perf-bar-p50--${metric.scope}`}
-              style={{ width: `${p50Pct}%` }}
-            />
-          </>
-        )}
+        <span className="perf-bar-p95" style={{ width: `${p95Pct}%` }} />
+        <span
+          className={`perf-bar-p50 perf-bar-p50--${metric.scope === "local" ? "local" : "remote"}`}
+          style={{ width: `${p50Pct}%` }}
+        />
       </div>
     </div>
   );
@@ -169,6 +166,11 @@ export function ReportsSection({ onNavigate }: { onNavigate?: (tab: SectionId) =
       }
     }
     const localActionMs: number[] = [];
+    const recognizeMs: number[] = [];
+    const silenceMs: number[] = [];
+    const detectorMs: number[] = [];
+    const prefetchMs: number[] = [];
+    const toActionMs: number[] = [];
     const sttMs: number[] = [];
     const llmMs: number[] = [];
     const ttsMs: number[] = [];
@@ -184,6 +186,21 @@ export function ReportsSection({ onNavigate }: { onNavigate?: (tab: SectionId) =
           case "action_failed":
           case "action_unverified":
             localActionMs.push(ev.durationMs);
+            break;
+          case "local_command":
+            recognizeMs.push(ev.durationMs);
+            break;
+          case "eou_committed":
+            silenceMs.push(ev.durationMs);
+            break;
+          case "eou_inference":
+            detectorMs.push(ev.durationMs);
+            break;
+          case "uia_prefetched":
+            prefetchMs.push(ev.durationMs);
+            break;
+          case "voice_to_action":
+            toActionMs.push(ev.durationMs);
             break;
           case "voice_stt_final":
             sttMs.push(ev.durationMs);
@@ -203,7 +220,7 @@ export function ReportsSection({ onNavigate }: { onNavigate?: (tab: SectionId) =
       }
     }
 
-    const toMetric = (key: string, label: string, scope: "local" | "remote", samples: number[]): MetricSummary => ({
+    const toMetric = (key: string, label: string, scope: Scope, samples: number[]): MetricSummary => ({
       key,
       label,
       scope,
@@ -212,19 +229,28 @@ export function ReportsSection({ onNavigate }: { onNavigate?: (tab: SectionId) =
       p95: percentile(samples, 95),
     });
 
-    const localMetrics = [toMetric("action", "Ações executadas", "local", localActionMs)];
-    const remoteMetrics = [
-      toMetric("stt", "STT final", "remote", sttMs),
-      toMetric("llm", "LLM 1º token", "remote", llmMs),
-      toMetric("tts", "TTS 1º áudio", "remote", ttsMs),
-      toMetric("played", "1º som tocado", "remote", firstPlayedMs),
-    ];
+    const measured = (metrics: MetricSummary[]) => metrics.filter((m) => m.count > 0);
+    const localMetrics = measured([
+      toMetric("action", "Ações executadas", "local", localActionMs),
+      toMetric("recognize", "Reconhecimento do comando", "local", recognizeMs),
+      toMetric("silence", "Silêncio até fechar a fala", "local", silenceMs),
+      toMetric("detector", "Detector de fim de fala", "local", detectorMs),
+      toMetric("prefetch", "Leitura antecipada da janela", "local", prefetchMs),
+    ]);
+    const remoteMetrics = measured([
+      toMetric("stt", "Transcrição pronta", "remote", sttMs),
+      toMetric("llm", "Primeira resposta do modelo", "remote", llmMs),
+      toMetric("tts", "Primeiro áudio da voz", "remote", ttsMs),
+      toMetric("played", "Primeiro som tocado", "remote", firstPlayedMs),
+    ]);
+    // Spans both: the silence wait, then either this computer or a model.
+    const totalMetrics = measured([toMetric("to-action", "Do fim da fala até a primeira ação", "total", toActionMs)]);
 
     const successRate =
       totalActions > 0 ? Math.max(0, Math.min(100, ((totalActions - totalFailures) / totalActions) * 100)) : null;
     const maxP95 = Math.max(
       100,
-      ...[...localMetrics, ...remoteMetrics].map((m) => m.p95 ?? 0),
+      ...[...totalMetrics, ...localMetrics, ...remoteMetrics].map((m) => m.p95 ?? 0),
     );
 
     return {
@@ -232,8 +258,11 @@ export function ReportsSection({ onNavigate }: { onNavigate?: (tab: SectionId) =
       successRate,
       totalUsd: hasUsd ? totalUsd : null,
       totalFriction,
-      localMetrics,
-      remoteMetrics,
+      groups: [
+        { title: "Do começo ao fim", metrics: totalMetrics },
+        { title: "Neste computador", metrics: localMetrics },
+        { title: "Rede / modelo de IA", metrics: remoteMetrics },
+      ].filter((group) => group.metrics.length > 0),
       maxP95,
     };
   }, [reports, details]);
@@ -265,6 +294,16 @@ export function ReportsSection({ onNavigate }: { onNavigate?: (tab: SectionId) =
     ? showAllEvents ? report.events : report.events.slice(0, 80)
     : [];
 
+  const requests = (n: number) => `${n} ${n === 1 ? "pedido" : "pedidos"}`;
+  const routed = (
+    [
+      ["No computador", report?.totals.localCommands, requests],
+      ["Enviados ao modelo", report?.totals.modelRequests, requests],
+      ["Desses, tentados antes no computador", report?.totals.localFallbacks, requests],
+      ["Repetições bloqueadas", report?.totals.loopBlocked, String],
+    ] as const
+  ).flatMap(([label, n, text]) => (n ? [{ label, value: text(n) }] : []));
+
   return (
     <div className="reports-layout">
       <section className="reports-kpi-grid" aria-label="Métricas agregadas">
@@ -274,7 +313,7 @@ export function ReportsSection({ onNavigate }: { onNavigate?: (tab: SectionId) =
           <span className="kpi-meta">{details.length} analisadas em detalhe</span>
         </div>
         <div className="kpi-card kpi-card--static">
-          <span className="kpi-label">Taxa de sucesso</span>
+          <span className="kpi-label">Ações sem falha</span>
           <strong className="kpi-value kpi-num">
             {aggregates.successRate !== null ? `${aggregates.successRate.toFixed(0)}%` : "—"}
           </strong>
@@ -304,23 +343,23 @@ export function ReportsSection({ onNavigate }: { onNavigate?: (tab: SectionId) =
           </div>
         </div>
         <p className="hint">
-          Ações locais (Windows/UIA) são separadas das etapas de rede e LLM para evitar distorção na leitura.
+          O p50 é o tempo típico: metade das vezes levou até ali. O p95 mostra os casos lentos: 95% levaram até ali.
         </p>
 
-        <div className="perf-groups">
-          <div className="perf-group">
-            <h3>Execução local (Windows)</h3>
-            {aggregates.localMetrics.map((metric) => (
-              <PerfBarRow key={metric.key} metric={metric} scaleMax={aggregates.maxP95} />
+        {aggregates.groups.length === 0 ? (
+          <p className="hint">Sem medições de tempo nas sessões analisadas.</p>
+        ) : (
+          <div className="perf-groups">
+            {aggregates.groups.map((group) => (
+              <div key={group.title} className="perf-group">
+                <h3>{group.title}</h3>
+                {group.metrics.map((metric) => (
+                  <PerfBarRow key={metric.key} metric={metric} scaleMax={aggregates.maxP95} />
+                ))}
+              </div>
             ))}
           </div>
-          <div className="perf-group">
-            <h3>Rede / LLM (Pipeline de voz)</h3>
-            {aggregates.remoteMetrics.map((metric) => (
-              <PerfBarRow key={metric.key} metric={metric} scaleMax={aggregates.maxP95} />
-            ))}
-          </div>
-        </div>
+        )}
       </section>
 
       <section className="block">
@@ -426,9 +465,20 @@ export function ReportsSection({ onNavigate }: { onNavigate?: (tab: SectionId) =
             <div><span>Ações</span><strong className="kpi-num">{report.totals.actions}</strong></div>
             <div><span>Falhas</span><strong className="kpi-num">{report.totals.actionFailures}</strong></div>
             <div><span>Sem mudança</span><strong className="kpi-num">{report.totals.unchangedActions}</strong></div>
-            <div><span>Desconexões</span><strong className="kpi-num">{report.totals.disconnects}</strong></div>
+            <div><span>Reconexões</span><strong className="kpi-num">{report.totals.disconnects}</strong></div>
             <div><span>Custo</span><strong className="kpi-num">{formatUsd(report.totals.estimatedUsd)}</strong></div>
           </div>
+
+          {routed.length > 0 && (
+            <>
+              <h3>Quem resolveu cada pedido</h3>
+              <div className="totals-strip">
+                {routed.map((item) => (
+                  <div key={item.label}><span>{item.label}</span><strong className="kpi-num">{item.value}</strong></div>
+                ))}
+              </div>
+            </>
+          )}
 
           {report.diagnostics.length > 0 && (
             <div className="diagnostics">

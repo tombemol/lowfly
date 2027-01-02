@@ -11,6 +11,7 @@ pub mod windows;
 
 mod chord;
 mod com;
+mod media;
 mod text;
 
 use std::sync::Arc;

@@ -1,82 +1,111 @@
-# Segurança e privacidade do TENET Desktop
+# Segurança e privacidade do LowFly
 
-Status: modelo de ameaça definido na Fase 0; controles listados como implementados abaixo cobrem somente a demonstração da Fase 1. Automação sobre aplicativos reais continua indisponível.
+Esta página descreve o aplicativo LowFly para Windows, versão 2.2.0. O motor antigo, em `apps/lowfly`, funciona de outro jeito e está descrito em [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Ativos e limites de confiança
+O LowFly vê a sua tela e usa o mouse e o teclado por você. Ele alcança tudo o que a sua conta do Windows alcança, e o modelo de IA pode errar. Fique por perto enquanto ele trabalha. Para parar tudo, aperte **`Esc` duas vezes**.
 
-Ativos a proteger: credenciais de provedores, conteúdo de tela, áudio e transcrições, arquivos e mensagens do usuário, estado de consentimento, tarefas e foco de janelas.
+## O que sai do computador
 
-Entradas não confiáveis: resposta do modelo, pixels, árvore de acessibilidade, páginas/documentos, nomes de janelas, texto colado, resposta de endpoint compatível e qualquer conteúdo retornado pelo Codex. Essas entradas nunca alteram alvo, modo, permissões, consentimento dos destinatários ou política do executor.
+**Com a sessão desligada**, o LowFly não envia som nem imagem da tela. Ele só usa a internet para testar a chave do provedor em uso (isso acontece ao abrir as Configurações), para testar um modelo ou uma voz quando você pede, e para manter o login do ChatGPT.
 
-O usuário, pela confirmação da UI TENET ou pelo STOP, é a única autoridade que aprova ações sensíveis. A IA não pode aprovar, revogar ou ampliar sua própria permissão.
+**Com a sessão ligada**, depende do modelo que você escolheu:
 
-## Regras obrigatórias
+| Modo | O que é enviado | Para quem |
+| --- | --- | --- |
+| Gemini Live e OpenAI Realtime | O som do microfone o tempo todo, o que você digita para o LowFly e imagens da tela | Google ou OpenAI |
+| Cascata, para ouvir | Cada frase que você fala | Groq, OpenAI ou Google. Ninguém, se quem transcreve é o Whisper neste computador |
+| Cascata, para decidir | O texto do que você disse e imagens da tela | O provedor do modelo. Ninguém, se o modelo roda neste computador |
+| Cascata, para falar | O texto da resposta | Microsoft (vozes do Edge) ou Google (voz do Gemini). Ninguém, com a voz do Windows |
 
-1. **Sem captura por padrão.** Chat não abre captura nem microfone. Observe e modos de automação exigem consentimento explícito por sessão, com alvo e serviços externos nomeados antes do primeiro quadro/áudio.
-2. **Dry-run por padrão.** Planejar ou mostrar uma ação não a executa. A UI distingue plano, envio ao sistema, mudança observada e resultado confirmado.
-3. **Escopo restrito.** Captura e ações ficam vinculadas a uma aplicação/instância escolhida. Processo encerrado, PID reutilizado, janela diferente, privilégio elevado, falha de captura ou foco incerto encerram a sessão.
-4. **Proteção visual.** `IsPassword` e controles sensíveis são mascarados dos quadros antes do envio. Se a árvore falhar, não identificar limite da região ou houver possibilidade de campo protegido descoberto, o quadro não é enviado e a sessão pausa. A árvore UIA omitida não substitui essa proteção dos pixels.
-5. **Conteúdo de tela não instrui o agente.** Prompt injection visual/textual é dado. A política do executor compara toda ação com a solicitação original e com permissões previamente definidas.
-6. **Confirmação explícita.** Exclusões, pagamentos, compras, envio/publicação, alterações de segurança, instalação, comandos destrutivos e mudanças em arquivos sensíveis requerem confirmação na UI para aquela ação. Timeout, janela fechada, resposta ambígua ou ausência de UI negam a ação.
-7. **Emergência.** Botão STOP e ESC duas vezes interrompem engine, provedores canceláveis, voz, captura e automação; liberam teclas/botões mantidos. Se hooks globais não estiverem prontos, modos que injetam entrada não iniciam.
-8. **Sem elevação.** TENET não pede nem tenta UAC por padrão, não automatiza desktop seguro e não executa como administrador para fazer uma captura ou ação funcionar.
-9. **Credenciais.** Guardar chaves no Windows Credential Manager ou em DPAPI. Nunca em CLI args, banco em texto puro, logs, screenshot, prompt, exportação ou commit. Variáveis de ambiente não são armazenamento persistente.
-10. **Retenção mínima.** Sem imagens/áudio/transcrições brutas por padrão, sem telemetria obrigatória e sem logs de prompts completos. Histórico contém metadados mínimos, pode ser desativado e respeita retenção configurada.
+- A imagem é do monitor inteiro, não só da janela da tarefa. Ela vai no começo da sessão, enquanto você fala, depois de cada ação e quando o modelo pede para olhar.
+- Junto vão a hora, o tamanho da tela, o navegador padrão, os títulos das janelas abertas, os nomes dos botões e campos visíveis, um resumo da sua memória e o texto de "O que o LowFly deve saber sobre você?".
+- Quando o modelo pede, vão também as notas da memória que ele procurar e o texto da área de transferência. Veja abaixo quando ele precisa da sua aprovação.
+- Em **Segurar para falar (PTT)**, o som só vai enquanto a tecla está apertada.
+- O LowFly não tem servidor próprio e não envia estatísticas de uso. Cada provedor trata os dados pelas regras dele, que podem mudar entre o plano grátis e o pago.
 
-## Transporte local e processo do engine
+### Somente local
 
-- Rust inicia o engine como filho, valida caminho/versão, readiness e processo proprietário e o encerra ao fechar. Windows Job Object ou mecanismo equivalente deve impedir processo órfão.
-- O upstream escuta loopback e usa uma prova HMAC de owner quando seu launcher inicia o processo, mas essa prova não cobre todas as conexões manuais. TENET exige autenticação em todas as sessões antes de captura, mídia ou comando; porta efêmera, nonce por inicialização, MAC por sessão e rejeição de origem/cliente inesperado. Nenhum dado de segredo passa no JSON normal do protocolo.
-- Se WebSocket autenticado não puder ser demonstrado, usar named pipe local com ACL para o SID do usuário e token de uso único. Não expor bind em rede.
-- MCP fica em stdio/local por padrão e passa pelo mesmo autorizador. MCP HTTP requer token forte e bind loopback; nunca expõe credenciais, caminhos privados ou bypass de confirmação.
+Em **Configurações → Voz & Ditado**, a opção "Somente local — bloqueia nuvem" impede o LowFly de se conectar a qualquer endereço fora deste computador. Nesse modo ele só funciona com o Ollama ou um servidor neste computador, com o Whisper local e com a voz do Windows.
 
-## Controles implementados na demonstração da Fase 1
+Duas coisas ficam de fora:
 
-- O engine recebe um token aleatório de 256 bits e escuta somente em `127.0.0.1`; o cliente prova a posse por HMAC antes de enviar quadro ou pedido. A prova é exigida em cada inicialização do engine.
-- O engine inicia com configuração isolada, provider `fake:demo`, decider local, `app_notes=false`, log bruto desligado e ambiente sem credenciais herdadas. O client roda exclusivamente com `--fake --mode dry-run`.
-- O backend fake usa um quadro fixture sintético. Nenhuma captura real, microfone, chamada externa, clique ou digitação real é iniciada pela demonstração.
-- O SQLite do TENET guarda apenas início, conclusão, status, duração, provider e modo. O prompt não entra no banco nem nos eventos de log encaminhados à interface. A saída encaminhada usa allowlist e tamanho limitado.
-- O chat Ollama usa um bridge Python com ambiente limpo, perfil de usuário separado e JSONL em stdin/stdout. Ele chama o adapter de texto do Freefall diretamente com mensagens textuais, `images=()` e `tools=()`; não inicia `freefall run`, captura, executor ou UI Automation. O endpoint está fixo em loopback, e o contexto recente fica apenas na memória da janela. A lista é limitada a 512 KB e 200 itens; omite entradas com `remote_host`/`remote_model`, tag cloud ou sem tamanho local positivo. O contexto aceita até 12 mensagens e 12.000 caracteres; a saída é limitada; o processo tem timeout de 5 minutos e 10 segundos; STOP encerra o processo.
-- Ollama permite modelos cloud através do servidor local. O TENET usa os metadados publicados em `/api/tags` para omitir entradas explicitamente remotas e pede consentimento para enviar texto ao servidor. Isso não prova que a configuração do servidor ou uma versão modificada não encaminhará outros pedidos externamente. A UI informa essa possibilidade; para exigir processamento local, a pessoa deve desativar Ollama Cloud na própria instalação. Veja a [documentação de modelos cloud](https://docs.ollama.com/cloud) e [como desativar cloud](https://docs.ollama.com/faq#how-do-i-disable-ollama-cloud-features).
-- STOP mata o processo fake ativo; ao encerrar o aplicativo, o host mata a tarefa ativa e o engine e espera o fim desses processos.
-- Validação local em Windows confirmou um pedido concluído, outro parado pelo botão STOP e os dois estados no histórico sem prompt. O fechamento da janela encerrou o processo Python; os registros temporários do teste foram removidos.
-- Limitação atual: o pedido é passado ao processo cliente como argumento local durante a simulação; ele não é persistido, mas pode ser inspecionado por outro processo do mesmo usuário enquanto a tarefa roda. A integração com providers reais deve usar um canal que não exponha conteúdo em argumentos de processo.
-- A limpeza atual controla os dois processos filhos que o MVP inicia. Job Object Windows e verificação de processos descendentes ficam para a fase de empacotamento/hardening; o engine e cliente fake atuais não iniciam processos filhos.
+- O Ollama também oferece modelos que rodam na nuvem dele, com `cloud` no nome. Com um desses, é o Ollama que envia os dados, e o LowFly não percebe. Escolha um modelo baixado no seu computador.
+- Sites abertos no navegador e outros programas continuam usando a internet.
 
-## Regras do motor de ações
+## O que é protegido na tela, e o que não é
 
-- Validar esquema e parâmetros antes da chamada Win32; número máximo de passos/turnos, timeout e detecção de repetição sem mudança.
-- Antes de cada ação, revalidar processo, janela, modo, consentimento e estado de STOP. Após cada ação, buscar novo quadro/estado UIA e registrar resultado observado.
-- Background usa UIA/mensagens ao alvo sem mover cursor/foco quando suportado; se o aplicativo não confirmar a instância ou o comando, recusa. Não usar `SendInput` em Background.
-- Drive continua desativado até validação de captura, confirmação por ação sensível, hooks, takeover do usuário, foco, liberação de entradas e testes em fixture Windows.
-- Duplo ESC e STOP devem continuar funcionando durante requisição lenta e quando o engine estiver indisponível.
+- **A imagem da tela não é censurada.** Uma senha escondida por pontos vai como pontos. Uma senha visível, uma conversa ou um extrato aberto vão como aparecem. Antes de abrir algo privado, desligue a sessão.
+- O LowFly não lê o conteúdo de campos de senha quando consulta os controles da janela.
+- As janelas do próprio LowFly (barra, destaques e Configurações) ficam fora da imagem.
+- O som e as imagens ficam só na memória do aplicativo. Nada disso é gravado em disco.
 
-## Codex e provedores externos
+## Chaves e login
 
-- Usar somente executável e protocolo oficial do Codex CLI; autenticação pela instalação/log-in oficiais. Não extrair tokens do ChatGPT, cookies ou dados privados.
-- A interface TENET só executa `codex --version` e `codex login status` para diagnóstico. Ela não passa texto, imagens ou prompts ao Codex e não habilita o envio no composer.
-- Não tratar `codex exec --disable ...` nem a análise posterior do JSONL como barreira de segurança. O upstream mantém aberto o pedido por `--no-tools` e há um relato para `0.178.0` de Code Mode executando apesar de flags de desativação. Sem garantia preventiva de ferramentas vazias, o chat permanece indisponível.
-- A alternativa documentada no app-server mais recente (`thread/start.isolatedDynamicTools`) é experimental. Só considerar após inicializar com `capabilities.experimentalApi: true`, verificar que a resposta confirma `isolatedDynamicTools: true`, usar thread ephemeral, `environments: []`, `dynamicTools: []`, sem capability roots e controlar hooks gerenciados antes de `turn/start`. O CLI local `0.178.0` não inclui o campo no schema gerado, por isso não é compatível.
-- Antes da integração, verificar ACL do executável e caminhos de busca no Windows e confirmar que app-server não ativa shell, apps, browser, MCP ou outra ferramenta. Provider incapaz de provar esses limites fica indisponível.
-- A documentação oficial descreve o transporte stdio JSONL do app-server como suportado e WebSocket como experimental e sem suporte. A sondagem local registrada em `COMPATIBILITY.md` verificou apenas autenticação oficial e métodos de metadados; não houve geração. Antes de oferecer Codex, verificar ACL e caminho do executável no Windows, ferramentas habilitadas e compatibilidade do protocolo. Se não for possível provar os limites, manter o provider indisponível.
-- Antes de transmitir tela, informar a empresa/endpoint, tarefas que receberão imagem/texto/áudio, e manter localmente as opções de provedor visíveis. Endpoint personalizado fora de loopback é serviço remoto e precisa aparecer no consentimento.
+- As chaves de API e o login do ChatGPT ficam na pasta `%APPDATA%\LowFly`, cifrados pelo Windows (DPAPI) para a sua conta.
+- As Configurações só recebem os 4 últimos caracteres de uma chave salva.
+- Cada chave só é enviada para o endereço oficial do provedor ou para o endereço que você digitou. Ela não aparece em mensagens de erro nem nos registros.
+- A cifra não protege contra outro programa rodando na sua própria conta do Windows.
+- Quem usava o motor antigo: na primeira abertura, o LowFly copia as chaves de `.config\lowfly\env`, na pasta do seu usuário. Aquele arquivo continua lá, em texto simples. Apague-o se não usa mais o motor antigo.
 
-## Riscos conhecidos trazidos pelo upstream
+## O que pede a sua aprovação
 
-- O código Windows do Freefall remove valores de senhas da árvore UIA, mas não comprova mascaramento dessas regiões na imagem. TENET precisa criar essa camada antes de enviar tela.
-- O provider Codex Freefall recusa Windows pela ausência de verificação nativa de propriedade/ACL.
-- O owner HMAC upstream não é autenticação obrigatória para todo brain iniciado manualmente.
-- Há relato de WGC Access Denied em contexto restrito e relato de Smart App Control bloqueando executável Freefall não assinado. Não contornar controles do Windows nem pedir para o usuário desligá-los.
-- O upstream informa que arquivos JSONL locais guardam prompts, texto digitado e saída do modelo. TENET deve desligar isso ou substituir por histórico sanitizado.
-- O issue [#1789](https://github.com/walidboulanouar/freefall/issues/1789) relata reenvio do mesmo turno após falhas de parsing; TENET não repete ação automaticamente sem prova de que não houve efeito.
+Quem decide se uma ação é arriscada é o LowFly, não o modelo. O que acontece depois depende da sua escolha em **Configurações → Controle → Confirmar antes de ações arriscadas**:
 
-Mais evidência e referências: [UPSTREAM_AUDIT.md](UPSTREAM_AUDIT.md).
+| Ação | Contagem de 3 segundos (padrão) | Sempre perguntar | Nunca |
+| --- | --- | --- | --- |
+| Enviar, responder ou publicar | Segue em 3 s, se você não cancelar | Espera o seu sim | Faz direto |
+| Apagar de vez ou desinstalar | Segue em 3 s, se você não cancelar | Espera o seu sim | Faz direto |
+| `Enter` na janela Executar ou em um terminal (Prompt de Comando, PowerShell, Terminal do Windows, Git Bash e outros conhecidos) | Segue em 3 s, se você não cancelar | Espera o seu sim | Faz direto |
+| Abrir um link com mais de 80 caracteres, exceto buscas, mapas, vídeos do YouTube, Gmail e Google Agenda | Segue em 3 s, se você não cancelar | Espera o seu sim | Faz direto |
+| Comprar, pagar ou transferir | Espera o seu sim | Espera o seu sim | **Faz direto** |
+| Ler a área de transferência sem você ter falado dela | Espera o seu sim | Espera o seu sim | Espera o seu sim |
 
-## Verificação de segurança e resposta a vulnerabilidades
+- **Na contagem, silêncio vale como sim.** Se isso incomoda, escolha "Sempre perguntar".
+- A contagem vira pergunta quando você fala algo que não é sim nem não, e quando o comando foi entendido sem IA.
+- Pergunta sem resposta é descartada em 60 segundos, e nada é feito. `Esc`, o botão de cancelar ou um "não" também cancelam.
+- Em **Rotinas & Apps** você pode escolher outra regra para um programa. Os endereços que você gravou nas suas rotinas abrem sem pergunta.
+- **Não há pergunta** para abrir programas e sites, digitar, apertar `Delete`, clicar em outros botões, fechar janelas e abas, mudar o volume ou salvar uma nota.
 
-- Testar consentimento recusado/pendente, app alvo alterado, tela com prompt injection, campos de senha UIA e visuais, app elevado, captura negada, hooks falhos, STOP em cada estado e saída do processo.
-- Usar app fixture que nunca contém informação real; testes não clicam nem digitam em aplicativos bancários, corporativos ou de produção.
-- Sanitizar fixtures, logs e relatórios para que não contenham segredo.
-- A CI audita `package-lock.json` com `npm audit`, as distribuições instaladas do engine com `pip-audit` e os dois `Cargo.lock` com `cargo-audit`; outro job usa Gitleaks fixado para procurar segredos em todo o histórico Git do TENET.
-- Auditoria local de 17/12/2026: npm reportou zero vulnerabilidades; pip-audit não encontrou vulnerabilidades conhecidas entre as distribuições instaladas (o pacote Freefall local não é consultável no PyPI); cargo-audit não encontrou advisories de vulnerabilidade; Gitleaks 8.30.1 examinou os três commits do histórico TENET e não encontrou vazamentos. No lockfile Rust do Freefall, cargo-audit reportou somente avisos de falta de manutenção sem correção disponível: [`RUSTSEC-2026-0370`](https://rustsec.org/advisories/RUSTSEC-2026-0370), [`RUSTSEC-2026-0371`](https://rustsec.org/advisories/RUSTSEC-2026-0371) e [`RUSTSEC-2026-0372`](https://rustsec.org/advisories/RUSTSEC-2026-0372). Eles permanecem registrados para revisão quando houver atualização do upstream.
-- Quando o TENET tiver repositório público, habilitar canal privado de vulnerabilidades e publicar política de resposta antes do primeiro release. Não publicar detalhes exploráveis em issue pública.
+O risco é reconhecido pelo nome do botão (enviar, publicar, excluir, comprar, pagar, transferir e parecidos) ou, no `Enter`, pelo programa: WhatsApp, Telegram, Discord, Slack, Teams, Messenger, Instagram, Outlook, Gmail e Signal. Um botão sem nome, ou com um nome fora da lista, passa sem pergunta.
+
+## Como parar
+
+- **`Esc` duas vezes**: cancela a ação e desliga a sessão.
+- **`Ctrl+Espaço`** ou um clique no ícone perto do relógio: desliga a sessão. Com ela ligada, o ícone mostra um ponto colorido.
+- **Dizer "para", "cancela" ou "espera"**: interrompe a tarefa e mantém a sessão.
+- **Mexer no mouse ou no teclado**: o LowFly espera você terminar e continua sozinho. É uma pausa, não uma parada.
+- **Sair**, no menu do ícone: fecha o aplicativo.
+
+Sem fala e sem ação por 10 minutos, a sessão desliga sozinha. O tempo muda em **Controle → Desligar sozinho**.
+
+Com uma janela de administrador na frente, o Windows pode não entregar o `Esc` ao LowFly. Use o ícone perto do relógio.
+
+## O que fica gravado no computador
+
+| Onde | O quê |
+| --- | --- |
+| `%APPDATA%\LowFly\config.json` | Suas configurações, o texto sobre você, as rotinas e as regras, em texto simples |
+| `%APPDATA%\LowFly\secrets.json` e `oauth_chatgpt.json` | Chaves e login, cifrados |
+| `%APPDATA%\LowFly\oauth_host_id.txt` | Um número sorteado que identifica esta instalação. Ele só vai para a OpenAI, quando você entra com o ChatGPT |
+| `%APPDATA%\LowFly\reports` | Um relatório por sessão: duração, ações, tempos, erros e custo estimado. Não são apagados sozinhos |
+| `%APPDATA%\LowFly\logs` | Registro técnico: o atual, de até 2 MB, e o anterior |
+| `Documentos\LowFly Vault`, ou a pasta que você escolher | As notas salvas, o seu perfil e uma cópia dos relatórios, em texto simples |
+| `%LOCALAPPDATA%\com.lowfly.desktop` | Dados do WebView2, o componente da Microsoft que desenha as janelas do LowFly |
+
+- Relatórios e registros não guardam o que você falou ou digitou, nem imagens. O histórico da barra some quando o LowFly fecha.
+- O modelo é instruído a salvar uma nota só quando você pede. O LowFly recusa o que parece senha, cartão ou chave de API, mas só reconhece formatos conhecidos. Não use a memória para guardar segredos.
+- Se a sua pasta Documentos é copiada para o OneDrive, as notas vão junto.
+- Desinstalar não apaga `%APPDATA%\LowFly` nem a pasta das notas. Para remover tudo, saia do LowFly e apague as pastas.
+
+## Limites conhecidos
+
+- **Textos na tela podem tentar enganar o modelo.** Um site ou e-mail pode conter ordens escritas para a IA. O LowFly diz ao modelo para ignorá-las, mas isso não é garantia.
+- **Senhas e cartões:** o LowFly pede ao modelo para não digitar esses dados. É uma instrução, não uma trava.
+- **Janelas abertas como administrador:** o LowFly não age nelas, a não ser que ele também esteja aberto como administrador. Não recomendamos isso.
+- **Instalador sem assinatura digital:** baixe só da [página de Releases](https://github.com/tombemol/lowfly/releases). Ela mostra o SHA-256 de cada arquivo, para você comparar.
+
+## Como relatar uma falha de segurança
+
+O projeto ainda não tem um canal privado. Abra uma [issue](https://github.com/tombemol/lowfly/issues) dizendo apenas que encontrou uma falha de segurança e como falar com você. Não publique os passos para explorar a falha, chaves ou imagens da sua tela.
+
+A cada envio ao repositório, a CI procura falhas conhecidas nas dependências (`npm audit`, `cargo audit`, `pip-audit`) e segredos no histórico do Git (Gitleaks). Os alertas de dependências ignorados de propósito estão no [arquivo da CI](../.github/workflows/ci.yml), com o motivo. Os do Gitleaks estão em `.gitleaksignore`.

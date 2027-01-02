@@ -29,6 +29,8 @@ const CHUNK: usize = 16;
 const FAST_CHUNK: usize = 64;
 const WHEEL_BATCH: usize = 4;
 const CF_UNICODETEXT: u32 = 13;
+/// Longest wait for the user to let go of the keys of a shortcut.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Unassigned key. Tapping it stops a lone Alt or Win release from opening a menu.
 const NEUTRAL: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
@@ -628,7 +630,7 @@ pub fn type_text(text: &str, cancel: &Cancel) -> Result<()> {
 pub fn type_text_with_speed(text: &str, speed: Speed, cancel: &Cancel) -> Result<()> {
     check_injection(cancel)?;
     crate::windows::check_foreground()?;
-    release_modifiers();
+    free_modifiers(cancel)?;
     if text.chars().count() > PASTE_ABOVE && paste_checked(text, None, cancel)? {
         return Ok(());
     }
@@ -650,7 +652,7 @@ pub fn inject_text_verified(
     check_injection(cancel)?;
     verify_hwnd(expected_hwnd)?;
     crate::windows::check_foreground()?;
-    release_modifiers();
+    free_modifiers(cancel)?;
     if use_paste && paste_checked(text, expected_hwnd, cancel)? {
         return Ok(());
     }
@@ -832,9 +834,21 @@ fn release_stray_modifiers(wanted: &[VIRTUAL_KEY]) {
     }
 }
 
-/// Lets go of LowFly-owned modifiers that are still down so text does not become shortcuts.
-fn release_modifiers() {
+/// Lets go of LowFly-owned modifiers that are still down, and waits for the user's own, so text does not become shortcuts.
+fn free_modifiers(cancel: &Cancel) -> Result<()> {
     release_stray_modifiers(&[]);
+    wait_released(|| crate::guard::modifiers_down() != 0, cancel)
+}
+
+fn wait_released(mut held: impl FnMut() -> bool, cancel: &Cancel) -> Result<()> {
+    let end = Instant::now() + RELEASE_TIMEOUT;
+    while held() {
+        if Instant::now() >= end {
+            return Err(HandsError::Os("Solte Ctrl, Shift, Alt e Windows e tente de novo.".into()));
+        }
+        cancel.sleep(Duration::from_millis(10))?;
+    }
+    Ok(())
 }
 
 /// Releases ONLY buttons and keys owned by LowFly. Never touches physical inputs held by the user.
@@ -1127,6 +1141,19 @@ mod tests {
         let (_, buttons) = state.take_all();
         assert_eq!(buttons, vec![Button::Left]);
         assert!(!state.button_up(Button::Left));
+    }
+
+    /// Dictation ends with Ctrl+Shift+Space. With these keys still down, Ctrl+V is another shortcut and the text is lost.
+    #[test]
+    fn text_waits_for_the_user_to_let_go_of_a_shortcut() {
+        let mut looks = 0;
+        let brief = || {
+            looks += 1;
+            looks < 5
+        };
+        assert!(wait_released(brief, &Cancel::new()).is_ok());
+        assert_eq!(looks, 5);
+        assert!(wait_released(|| true, &Cancel::new()).is_err(), "nothing is sent while they stay down");
     }
 
     #[test]

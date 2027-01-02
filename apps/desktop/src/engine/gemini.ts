@@ -1,6 +1,7 @@
 // Gemini Live over BidiGenerateContent (works with every Live model on a plain API key).
 import type { Brain, BrainEvents, BrainOptions, SocketHandle, ToolResult, WsEvent } from "../shared/types.ts";
 import { activeModel } from "../providers/catalog.ts";
+import { createVad } from "./cascade/vad.ts";
 import { base64ToPcm, level, pcmToBase64, VoiceGate } from "./pcm.ts";
 
 const PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -10,6 +11,10 @@ const FRESH_TOKENS = 56000;
 const IDLE_MS = 2500;
 /** Audio kept while a connection is replaced. */
 const KEEP_AUDIO_MS = 8000;
+/** Give an interrupted desktop action time to report back before asking Gemini to continue. */
+const ACTION_HANDOFF_WAIT_MS = 4500;
+/** Silence after which the server ends the user's turn. */
+const SILENCE_MS = 500;
 
 type Json = Record<string, unknown>;
 type EventsExt = BrainEvents & { reconnecting?: () => void; resumed?: () => void };
@@ -52,7 +57,7 @@ export function geminiSetup(options: BrainOptions, handle: string | null, recap 
         },
       ],
       realtimeInputConfig: {
-        automaticActivityDetection: { prefixPaddingMs: 200, silenceDurationMs: 500 },
+        automaticActivityDetection: { prefixPaddingMs: 200, silenceDurationMs: SILENCE_MS },
         activityHandling: "START_OF_ACTIVITY_INTERRUPTS",
       },
       inputAudioTranscription: { languageCodes: [options.language] },
@@ -124,6 +129,47 @@ export function createGeminiBrain(options: BrainOptions): Brain {
   const outbox: string[] = [];
   /** Calls the server still waits for. Results for anything else are dropped. */
   const open = new Set<string>();
+  /** When the model's voice stops coming out of the speakers. */
+  let voiceUntil = 0;
+  /** What is being said may be the model's echo, or the model already answered it. */
+  let notOurs = false;
+  /** Audio for a genuine utterance remains replayable until Gemini acknowledges it. */
+  let pendingUserAudio = false;
+  /** PTT boundaries sent without a server acknowledgement must accompany replayed audio. */
+  let pendingAudioEnds = 0;
+  let forcePttEou = false;
+  /** null until the detector hears this user: before that its silence means nothing. */
+  let talking: boolean | null = null;
+  let closing: ReturnType<typeof setTimeout> | undefined;
+  let handoffTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingHandoffTask: (typeof history)[number] | null = null;
+  let pendingHandoffBody: string | null = null;
+  let pendingHandoffSent = false;
+  /** The server closes a transcript only when the model reacts. When it stays silent, the user's own silence does. */
+  const closeSoon = () => {
+    clearTimeout(closing);
+    if (talking === false) closing = setTimeout(() => finishUser(), 700);
+  };
+  /** The server never says when the user stopped talking, so the end of speech is measured here. */
+  const vad = createVad(
+    {
+      speaking(on) {
+        if (on) {
+          notOurs = Date.now() < voiceUntil;
+          if (!notOurs) pendingUserAudio = true;
+        }
+        talking = on;
+        closeSoon();
+      },
+      utterance(_pcm, silenceMs = 0) {
+        const pttEnded = forcePttEou;
+        forcePttEou = false;
+        // Without that silence it was only cut for its length.
+        if (!notOurs && (pttEnded || silenceMs >= SILENCE_MS)) options.onEouCommitted?.(silenceMs);
+      },
+    },
+    { silenceMs: SILENCE_MS },
+  );
 
   const push = (message: Json): boolean => {
     const body = JSON.stringify(message);
@@ -156,12 +202,9 @@ export function createGeminiBrain(options: BrainOptions): Brain {
   const finishUser = () => {
     if (!userDone) {
       userDone = true;
+      notOurs = true;
       const value = userText.trim();
       userText = "";
-      if (userInterrupted) {
-        userInterrupted = false;
-        return;
-      }
       if (value) remember(value);
       events.userText(value, true);
     }
@@ -175,6 +218,54 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     }
   };
 
+  function cancelDeferredHandoff() {
+    if (handoffTimer) clearTimeout(handoffTimer);
+    handoffTimer = null;
+    if (pendingHandoffBody) {
+      const index = outbox.indexOf(pendingHandoffBody);
+      if (index >= 0) outbox.splice(index, 1);
+    }
+    pendingHandoffTask = null;
+    pendingHandoffBody = null;
+    pendingHandoffSent = false;
+  }
+
+  function queueHandoff(task: (typeof history)[number], pending = false): boolean {
+    const recent = task.did.slice(-8);
+    const verified = recent.filter((step) => step.status === "verified").map((step) => step.label);
+    const unfinished = recent
+      .filter((step) => step.status !== "verified")
+      .map((step) => `${step.label} (${step.status === "requested" ? "interrupted/unverified" : step.status})`);
+    const steps =
+      (verified.length ? ` Verified steps already completed: ${verified.join("; ")}.` : "") +
+      (unfinished.length ? ` Unverified/failed/cancelled steps (do NOT assume done): ${unfinished.join("; ")}.` : "");
+    const body = JSON.stringify({
+      realtimeInput: {
+        text: `[LowFly app] The connection dropped for a moment. The last request was: "${task.user.slice(0, 400)}".${steps} Look at the newest screen and do only what is still missing. If nothing is missing, stay silent. Do not mention the connection.`,
+      },
+    });
+    if (ready && socket) {
+      socket.send(body);
+      busy = begun;
+      if (pending && task === pendingHandoffTask) pendingHandoffSent = true;
+      return true;
+    }
+    if (outbox.length >= 200) return false;
+    outbox.unshift(body);
+    busy = begun;
+    if (pending && task === pendingHandoffTask) pendingHandoffBody = body;
+    return true;
+  }
+
+  function deferHandoff(task: (typeof history)[number]) {
+    cancelDeferredHandoff();
+    pendingHandoffTask = task;
+    handoffTimer = setTimeout(() => {
+      handoffTimer = null;
+      if (pendingHandoffTask === task) queueHandoff(task, true);
+    }, ACTION_HANDOFF_WAIT_MS);
+  }
+
   function onServer(message: Json) {
     if ("setupComplete" in message) {
       const wasReconnecting = reconnecting;
@@ -184,20 +275,26 @@ export function createGeminiBrain(options: BrainOptions): Brain {
       lastEvent = Date.now();
       if (lastFrame) push({ realtimeInput: { video: { data: lastFrame, mimeType: "image/jpeg" } } });
       const hadQueued = history.some((entry) => !entry.sent);
-      for (const body of outbox.splice(0)) socket?.send(body);
+      for (const body of outbox.splice(0)) {
+        socket?.send(body);
+        if (body === pendingHandoffBody) {
+          pendingHandoffBody = null;
+          pendingHandoffSent = true;
+        }
+      }
       for (const entry of history) entry.sent = true;
       if (hadQueued) busy = true;
       for (const pcm of unheard) sendPcm(pcm);
+      for (let end = pendingAudioEnds; end > 0; end -= 1) push({ realtimeInput: { audioStreamEnd: true } });
       idleTimer ??= setInterval(whenIdle, 500);
       events.ready();
       if (wasReconnecting) eventsExt.resumed?.();
     }
 
     const update = record(message.sessionResumptionUpdate);
-    if (update.resumable === false) {
-      handle = null;
-    } else if (update.resumable && text(update.newHandle)) {
-      handle = text(update.newHandle);
+    if ("sessionResumptionUpdate" in message) {
+      const nextHandle = text(update.newHandle);
+      handle = update.resumable === false ? null : nextHandle || null;
     }
 
     if ("serverContent" in message) {
@@ -207,17 +304,22 @@ export function createGeminiBrain(options: BrainOptions): Brain {
       if (heard) {
         busy = true;
         unheard = [];
+        pendingUserAudio = false;
+        pendingAudioEnds = 0;
         gate.heard();
         if (userDone) {
           userDone = false;
           userText = "";
-          userInterrupted = false;
         }
         userText += heard;
         events.userText(userText.trim(), false);
+        closeSoon();
       }
       if (content.interrupted) {
         userInterrupted = true;
+        notOurs = false;
+        voiceUntil = 0;
+        if (vad.speaking) pendingUserAudio = true;
         events.interrupted();
         finishModel();
       }
@@ -227,7 +329,9 @@ export function createGeminiBrain(options: BrainOptions): Brain {
         if (data.length > 8) {
           busy = true;
           finishUser();
-          events.audio(base64ToPcm(data));
+          const pcm = base64ToPcm(data);
+          voiceUntil = Math.max(Date.now(), voiceUntil) + pcm.length / 24;
+          events.audio(pcm);
         }
       }
       const said = text(record(content.outputTranscription).text);
@@ -241,7 +345,12 @@ export function createGeminiBrain(options: BrainOptions): Brain {
         events.modelText(modelText.trim(), false);
       }
       if (content.turnComplete) {
-        finishUser();
+        // The end of a turn the user cut. What they are saying now goes on.
+        if (!userInterrupted) finishUser();
+        else if (!userDone) userText += " ";
+        userInterrupted = false;
+        pendingAudioEnds = 0;
+        pendingUserAudio = false;
         finishModel();
         busy = open.size > 0;
         events.turnEnd();
@@ -255,6 +364,8 @@ export function createGeminiBrain(options: BrainOptions): Brain {
       busy = true;
       rounds += 1;
       unheard = [];
+      pendingUserAudio = false;
+      pendingAudioEnds = 0;
       lastEvent = Date.now();
       const rawCalls = list(record(message.toolCall).functionCalls);
       const asked: { id: string; name: string; args: Json }[] = [];
@@ -474,6 +585,8 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     generation += 1;
     if (idleTimer) clearInterval(idleTimer);
     idleTimer = null;
+    clearTimeout(closing);
+    cancelDeferredHandoff();
     unheard = [];
   }
 
@@ -501,24 +614,15 @@ export function createGeminiBrain(options: BrainOptions): Brain {
     userText = "";
     finishModel();
     const task = history.at(-1);
+    const actionOpen = open.size > 0;
     // A resumed handle already contains the in-flight request. Replaying it here would
     // make Gemini act twice; only hand it over when the old context was actually lost.
     if (busy && begun && task && task.sent && !handle) {
-      const recent = task.did.slice(-8);
-      const verified = recent.filter((step) => step.status === "verified").map((step) => step.label);
-      const unfinished = recent
-        .filter((step) => step.status !== "verified")
-        .map((step) => `${step.label} (${step.status === "requested" ? "interrupted/unverified" : step.status})`);
-      const steps =
-        (verified.length ? ` Verified steps already completed: ${verified.join("; ")}.` : "") +
-        (unfinished.length ? ` Unverified/failed/cancelled steps (do NOT assume done): ${unfinished.join("; ")}.` : "");
-      outbox.unshift(
-        JSON.stringify({
-          realtimeInput: {
-            text: `[LowFly app] The connection dropped for a moment. The last request was: "${task.user.slice(0, 400)}".${steps} Look at the newest screen and do only what is still missing. If nothing is missing, stay silent. Do not mention the connection.`,
-          },
-        }),
-      );
+      if (actionOpen) deferHandoff(task);
+      else {
+        cancelDeferredHandoff();
+        queueHandoff(task);
+      }
     }
     busy = false;
     context = 0;
@@ -569,10 +673,11 @@ export function createGeminiBrain(options: BrainOptions): Brain {
       noise += (loudness - noise) * (loudness < noise ? 0.2 : 0.01);
       for (const chunk of gate.pass(pcm)) {
         if (ready) sendPcm(chunk);
+        vad.push(chunk);
         if (!begun) continue;
         unheard.push(chunk);
-        // Without a pending request only the last moments matter; while reconnecting, everything that fits.
-        const keep = (ready ? 2000 : KEEP_AUDIO_MS) / ((pcm.length / 16000) * 1000 || 40);
+        // Keep the whole command, up to the reconnect bound, until Gemini acknowledges it.
+        const keep = (ready && !pendingUserAudio ? 2000 : KEEP_AUDIO_MS) / ((pcm.length / 16000) * 1000 || 40);
         while (unheard.length > keep) unheard.shift();
       }
     },
@@ -581,6 +686,22 @@ export function createGeminiBrain(options: BrainOptions): Brain {
       if (ready) push({ realtimeInput: { video: { data: jpeg, mimeType: "image/jpeg" } } });
     },
     sendText(value) {
+      if (pendingHandoffTask && value.startsWith("[LowFly]")) {
+        const task = pendingHandoffTask;
+        const unresolved = task.did.filter((step) => step.status === "requested" || step.status === "cancelled");
+        for (const [, name, result] of value.matchAll(/(?:^|\s)([^\s:]+):\s*(not done|done)\b/g)) {
+          const index = unresolved.findIndex((step) => step.label.startsWith(`${name} `));
+          if (index < 0) continue;
+          const [step] = unresolved.splice(index, 1);
+          if (step) step.status = result === "done" ? "verified" : "failed";
+        }
+        const alreadySent = pendingHandoffSent;
+        cancelDeferredHandoff();
+        if (!alreadySent) queueHandoff(task);
+        lastEvent = Date.now();
+        return;
+      }
+      if (value.startsWith("[LowFly")) cancelDeferredHandoff();
       finishUser();
       const sentNow = Boolean(ready && socket);
       if (push({ realtimeInput: { text: value } })) {
@@ -610,6 +731,17 @@ export function createGeminiBrain(options: BrainOptions): Brain {
           })),
         },
       });
+    },
+    commitPtt() {
+      // The key stops the stream, so the server never hears the silence that ends a turn.
+      const genuineSpeech = vad.speaking && !notOurs;
+      if (genuineSpeech) {
+        forcePttEou = true;
+        pendingUserAudio = true;
+      }
+      if (vad.speaking) vad.end();
+      pendingAudioEnds += 1;
+      if (ready) push({ realtimeInput: { audioStreamEnd: true } });
     },
     interrupt() {
       // Live has no cancel message. The session drops queued playback; new input interrupts on the server.

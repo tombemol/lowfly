@@ -1,5 +1,7 @@
 # Compatibilidade e dependências de plataforma
 
+> Registro histórico do protótipo TENET, de 17/12/2026. Não descreve o LowFly de hoje: veja o [README](../README.md) e [SECURITY.md](SECURITY.md).
+
 Data de referência: 17/12/2026. Nenhum build do TENET foi executado nesta Fase 0.
 
 ## Matriz técnica inicial

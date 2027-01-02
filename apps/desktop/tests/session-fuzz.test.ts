@@ -1,6 +1,7 @@
 // Soak test of the session engine: a seeded random driver, a scripted fake provider, fake hands and a fake clock.
 // Each seed is one random life of a session. A failure prints the seed and the last steps.
 // More runs: LOWFLY_FUZZ_RUNS=20000 node --test tests/session-fuzz.test.ts   One seed: LOWFLY_FUZZ_SEED=123
+// In parallel: another LOWFLY_FUZZ_FROM, the first seed, for each process.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createEngineWith, type Deps } from "../src/engine/session.ts";
@@ -109,7 +110,7 @@ function random(seed: number) {
 const STRONG_YES = ["sim", "confirmo", "Sim, pode pagar"];
 const WEAK_YES = ["ok", "pode", "beleza", "manda", "vai"];
 const NO = ["não", "cancela", "espera", "para", "deixa", "pode cancelar", "não, espera"];
-const OTHER = ["ela que tá", "que horas são", "abre o bloco de notas", "fecha essa janela"];
+const OTHER = ["ela que tá", "que horas são", "abre o bloco de notas", "fecha essa janela", "aumenta o volume", "clica em Salvar", "valeu"];
 type Meaning = "no" | "strong" | "weak" | "other";
 
 function meaning(text: string): Meaning {
@@ -124,11 +125,15 @@ function meaning(text: string): Meaning {
   return "other";
 }
 
+const plain = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const okResult: ActResult = { ok: true, detail: "done", yielded: false, changed: true, ms: 5 };
+const cutResult: ActResult = { ...okResult, ok: false, changed: false, detail: "cancelled, nothing more was done", reasonCode: "cancelled" };
 const RISKY = /(send|delete|pay)#\d+;/;
+/** Marks sound recorded while the talk key was up. */
+const KEY_UP = 77;
 
 interface FakeBrain {
-  options: BrainOptions;
+  options: Parameters<Deps["createBrain"]>[0];
   closed: boolean;
   ready: boolean;
   texts: string[];
@@ -162,9 +167,15 @@ async function life(seed: number) {
     if (trace.length > 60) trace.shift();
   };
 
+  // Gemini sends the words before its calls and withdraws calls over noise. OpenAI numbers each speech, and its words
+  // can come after the calls they caused. Ollama stands for the cascade: every sentence it keeps ends the old calls.
+  const provider = (["gemini", "openai", "ollama"] as const)[seed % 3]!;
+  const ptt = rng() < 0.15;
   const never = rng() < 0.08;
   let config: AppConfig = {
     ...DEFAULT_CONFIG,
+    provider,
+    captureMode: ptt ? "ptt" : "vad",
     onboarded: true,
     confirm: never ? "never" : rng() < 0.5 ? "ask" : "countdown",
     idleMinutes: rng() < 0.2 ? 1 : 10,
@@ -177,7 +188,11 @@ async function life(seed: number) {
   const ran = new Map<string, number>();
   const refused = new Set<string>();
   const yesFor = new Map<string, "strong" | "weak" | "button">();
-  const slow = new Set<{ cancel(): void }>();
+  /** What the hands are doing, and whether they were told to stop. */
+  const slow = new Set<{ asked: boolean; cancel(): void }>();
+  /** Questions the countdown answered, and those the user talked over without a yes or a no. */
+  const timedOut = new Set<string | undefined>();
+  const unclear = new Set<string>();
   let lastConfirm: ConfirmRequest | null = null;
   let failureInjected = false;
   let micsOpen = 0;
@@ -185,21 +200,42 @@ async function life(seed: number) {
   let micLost: (() => void) | null = null;
   let acts = 0;
   let callSeq = 0;
+  let cancels = 0;
+  let speechSeq = 0;
+  /** The question on screen when a speech began. It answers no later one. */
+  const askedAt = new Map<string, string | undefined>();
+  /** What was said or typed for a dictation, and everything that was written down. */
+  const dictated: string[] = [];
+  let written = "";
+  /** The text a routine types, and those whose routine was stopped first. */
+  let routineText = "";
+  const stopped = new Set<string>();
   const speaker = { playing: false, onIdle: () => {} };
 
+  /** One action at a time, as in act.rs. A cancel also reaches those that wait for their turn. */
+  let lastAct: Promise<unknown> = Promise.resolve();
   function hands(): Promise<ActResult> {
+    const before = cancels;
+    const mine = lastAct.then(() => (cancels === before ? work() : cutResult));
+    lastAct = mine.catch(() => {});
+    return mine;
+  }
+
+  function work(): Promise<ActResult> {
     const roll = rng();
     if (roll < 0.5) return Promise.resolve(okResult);
     if (roll < 0.58) return Promise.reject(new Error("a janela sumiu"));
-    if (roll < 0.66) return Promise.resolve({ ...okResult, ok: false, detail: "not found", changed: false });
+    if (roll < 0.66) return Promise.resolve({ ...okResult, ok: false, detail: "not found", changed: false, reasonCode: "target_not_found" });
     const stubborn = rng() < 0.3;
     return new Promise((resolve) => {
       const entry = {
+        asked: false,
         cancel() {
+          entry.asked = true;
           if (stubborn) return;
           clock.remove(id);
           slow.delete(entry);
-          resolve({ ...okResult, ok: false, detail: "cancelled, nothing more was done" });
+          resolve(cutResult);
         },
       };
       const id = clock.add(
@@ -252,10 +288,15 @@ async function life(seed: number) {
           const counted = !!seen && seen.autoAt !== null && clock.now >= seen.autoAt;
           if (!seen || !seen.detail.includes(call.token)) bad.push(`${call.token} ran without a question on screen`);
           else if (call.kind === "pay" && yes !== "strong" && yes !== "button") bad.push(`${call.token} paid without a plain yes`);
-          else if (!yes && counted) count("approved by countdown");
-          else if (!yes && !counted) bad.push(`${call.token} ran without a yes or a finished countdown`);
+          else if (!yes && counted) {
+            count("approved by countdown");
+            timedOut.add(seen.id);
+            if (unclear.has(seen.id)) bad.push(`${call.token} ran by itself after the user said something else`);
+          }
+          else if (!yes && !counted) bad.push(`${call.token} ran without a yes or a finished countdown (now=${clock.now}, autoAt=${seen?.autoAt}, title=${seen?.title}, id=${seen?.id})`);
         }
         if (refused.has(call.token)) bad.push(`${call.token} ran after the user said no`);
+        if (stopped.has(call.token)) bad.push(`${call.token} ran after its routine was stopped`);
         ran.set(call.token, (ran.get(call.token) ?? 0) + 1);
         if (ran.get(call.token)! > 1) bad.push(`${call.token} ran twice`);
         note(`  hands run ${call.token}`);
@@ -263,11 +304,19 @@ async function life(seed: number) {
       },
       actCancel: async () => {
         count("hands cancelled");
+        cancels += 1;
         for (const entry of [...slow]) entry.cancel();
       },
       readScreen: async () => [{ name: "OK", role: "button", x: 10, y: 20, editable: false }],
       engineState: async () => {},
       log: async () => {},
+      foregroundHwnd: async () => 7,
+      dictateInsert: async (text: string) => {
+        if (rng() < 0.2) return { ok: false, inserted: false, focusedWindow: null, reason: "focus_changed" };
+        written += ` ${plain(text)} `;
+        count("dictations written");
+        return { ok: true, inserted: true, focusedWindow: "Bloco de notas", reason: null };
+      },
     } as unknown as Deps["shell"],
     on: (async (name: string, handler: (payload: never) => void) => {
       handlers.set(name, handler);
@@ -294,6 +343,7 @@ async function life(seed: number) {
     },
     createPlayer: () => ({
       enqueue() {
+        if (engine.getSnapshot().dictating || engine.getSnapshot().pttActive) bad.push("LowFly talks over the user");
         speaker.playing = true;
         clock.add(
           () => {
@@ -328,6 +378,7 @@ async function life(seed: number) {
       const brain: Brain = {
         inputRate: 16000,
         attachesImages: attaches,
+        usesUtteranceIds: provider === "openai",
         connect: async () => {
           const roll = rng();
           if (roll < 0.02) {
@@ -353,6 +404,7 @@ async function life(seed: number) {
         },
         sendAudio(pcm) {
           if (fake.closed) bad.push("audio sent to a closed provider");
+          if (pcm[0] === KEY_UP) bad.push("the microphone leaked with the talk key up");
           if (engine.getSnapshot().muted && pcm.some((sample) => sample !== 0)) bad.push("the microphone leaked while muted");
         },
         sendFrame() {
@@ -361,6 +413,7 @@ async function life(seed: number) {
         sendText(text) {
           if (fake.closed) bad.push("text sent to a closed provider");
           fake.texts.push(text);
+          if (provider === "ollama") halt(fake);
           if (text.startsWith("[LowFly]")) count(text.includes("stop or correct") ? "context: stopped" : "context: finished anyway");
         },
         sendToolResults(results) {
@@ -390,8 +443,10 @@ async function life(seed: number) {
 
   const engine = createEngineWith(deps);
   engine.subscribe(() => {
-    const confirm = engine.getSnapshot().confirm;
+    const { confirm, dictating, dictationDraft } = engine.getSnapshot();
     if (confirm) lastConfirm = confirm;
+    if (confirm && dictating) bad.push("a question during a dictation");
+    if (dictationDraft) written += ` ${plain(dictationDraft)} `;
   });
   const emit = (name: string, payload: unknown = null) => handlers.get(name)?.(payload as never);
   const live = () => {
@@ -401,13 +456,47 @@ async function life(seed: number) {
   const phase = () => engine.getSnapshot().phase;
 
   /** The user answers or talks. The meaning is noted before the engine hears it. */
-  function weigh(text: string) {
-    const confirm = engine.getSnapshot().confirm;
-    if (!confirm) return;
+  function weigh(text: string, speech?: string, final = true) {
+    const { confirm, dictating } = engine.getSnapshot();
     const said = meaning(text);
+    if (dictating) return;
+    if (said === "no" && speech && timedOut.has(askedAt.get(speech) ?? "")) bad.push(`the countdown did not wait for "${text}"`);
+    if (!confirm && said === "no") stopped.add(routineText);
+    if (!confirm || (speech && said !== "no" && askedAt.get(speech) !== confirm.id)) return;
+    if (speech && final && said === "other" && text !== "valeu") unclear.add(confirm.id);
     const token = RISKY.exec(confirm.detail)?.[0];
     if (said === "no") token && refused.add(token);
-    else if (said === "strong" || (said === "weak" && yesFor.get(confirm.id) !== "strong")) yesFor.set(confirm.id, said);
+    else if (final && (said === "strong" || (said === "weak" && yesFor.get(confirm.id) !== "strong"))) yesFor.set(confirm.id, said);
+  }
+
+  /** Packets of the microphone. Sound recorded with the talk key up is marked. */
+  function mic(loudness: number, packets: number) {
+    const pcm = new Int16Array(160).fill(ptt && !engine.getSnapshot().pttActive ? KEY_UP : 1200);
+    for (let index = 0; index < packets; index += 1) chunk?.(pcm, loudness);
+  }
+
+  /** A speech begins, if the microphone is open to it. */
+  function speak(): string | null {
+    const { confirm, muted, pttActive } = engine.getSnapshot();
+    if (!chunk || muted || (ptt && !pttActive)) return null;
+    mic(0.02, 14);
+    mic(0.7, 3);
+    const speech = `u${++speechSeq}`;
+    askedAt.set(speech, confirm?.id);
+    return speech;
+  }
+
+  /** `during`: what the hands were doing when the speech began, and must stop when the words say so. */
+  function hear(brain: FakeBrain, text: string, final: boolean, speech?: string, during = [...slow]) {
+    const { confirm, dictating } = engine.getSnapshot();
+    const before = cancels;
+    weigh(text, speech, final);
+    if (final && dictating) dictated.push(plain(text));
+    brain.options.events.userText(text, final, provider === "openai" ? speech : undefined);
+    if (final && provider === "ollama" && !brain.options.onLocalReflex!(text)) halt(brain);
+    if (dictating && cancels > before) bad.push(`"${text}" was dictated and stopped the hands`);
+    if (!dictating && !confirm && meaning(text) === "no" && during.some((act) => slow.has(act) && !act.asked))
+      bad.push(`"${text}" did not stop the hands`);
   }
 
   function makeCalls(brain: FakeBrain): ToolCall[] {
@@ -445,11 +534,43 @@ async function life(seed: number) {
     brain.options.events.toolCancelled(ids);
   }
 
+  /** A new turn of the cascade drops the calls of the old one. */
+  function halt(brain: FakeBrain) {
+    if (!brain.open.size) return;
+    withdraw(brain, [...brain.open]);
+    brain.options.events.interrupted();
+  }
+
+  function startRoutine(brain: FakeBrain) {
+    const kind = pick(["safe", "safe", "send", "pay"]);
+    routineText = `${kind}#9${++callSeq};`;
+    byToken.set(routineText, { token: routineText, kind, brain, results: 0, withdrawn: false });
+    const steps = [{ kind: "system", action: "volume_up" }, { kind: "type", text: routineText }, { kind: "system", action: "mute" }];
+    config = { ...config, routines: [{ id: "r", name: "Música", trigger: "hora da música", enabled: true, steps }] };
+    emit("config-changed", config);
+    note(`routine ${routineText}`);
+    if (rng() < 0.5) engine.runRoutine!("r");
+    else hear(brain, "hora da música", true, `u${++speechSeq}`);
+  }
+
   async function step() {
     const brain = live();
     if ((phase() === "off" || phase() === "error") && rng() < 0.6) {
       note("start");
       void engine.start();
+      return;
+    }
+    if (rng() < 0.12) {
+      const { dictating, pttActive } = engine.getSnapshot();
+      const which = rng();
+      if (which < 0.5) {
+        note("dictation key");
+        emit("dictation-toggle");
+      } else if (which < 0.8) brain && !dictating && startRoutine(brain);
+      else if (ptt) {
+        note("talk key");
+        emit(pttActive ? "ptt-up" : "ptt-down");
+      }
       return;
     }
     const roll = rng();
@@ -464,38 +585,46 @@ async function life(seed: number) {
       const pool = confirm ? pick([STRONG_YES, WEAK_YES, NO, NO, OTHER]) : pick([OTHER, OTHER, NO, WEAK_YES]);
       const text = pick(pool);
       const words = text.split(" ");
+      const during = [...slow];
+      const calls = callSeq;
+      const speech = speak();
+      if (!speech) return;
+      const id = provider === "openai" ? speech : undefined;
       note(`user says "${text}"`);
-      brain.options.events.userSpeaking(true);
+      if (provider !== "gemini") brain.options.events.userSpeaking(true, id);
       for (let index = 1; index < words.length && rng() < 0.7; index += 1) {
-        const part = words.slice(0, index).join(" ");
-        weigh(part);
-        brain.options.events.userText(part, false);
+        if (provider === "gemini") hear(brain, words.slice(0, index).join(" "), false, speech);
         await clock.advance(rng() < 0.85 ? int(400) : 1000);
         if (brain.closed) return;
       }
-      if (rng() < 0.85) {
-        weigh(text);
-        brain.options.events.userText(text, rng() < 0.8);
+      if (provider === "gemini") {
+        if (rng() < 0.85) hear(brain, text, rng() < 0.8, speech);
+        return mic(0.02, 14);
       }
-      brain.options.events.userSpeaking(false);
+      mic(0.02, 14);
+      brain.options.events.userSpeaking(false, id);
+      if (rng() < 0.1) return;
+      // A lost connection takes the words with it. A call made before they arrive is the answer to them: it goes on.
+      if (id) clock.add(() => askedAt.has(speech) && !brain.closed && hear(brain, text, true, speech, calls === callSeq ? during : []), int(4000), 0, true);
+      else {
+        await clock.advance(int(2500));
+        if (!brain.closed) hear(brain, text, true, speech);
+      }
     } else if (roll < 0.46) {
-      if (!brain || !brain.open.size) return;
+      if (!brain || !brain.open.size || provider !== "gemini") return;
       // The provider withdraws calls because somebody spoke. The words may come before or after.
       const ids = [...brain.open].filter(() => rng() < 0.7);
       const text = pick(rng() < 0.6 ? OTHER : NO);
       const before = rng() < 0.5;
+      const speech = speak();
+      if (!speech) return;
       note(`provider withdraws ${ids.join(" ")} over "${text}"`);
-      if (before) {
-        weigh(text);
-        brain.options.events.userText(text, false);
-      }
+      if (before) hear(brain, text, false, speech);
       brain.options.events.interrupted();
       withdraw(brain, ids);
       if (!before && rng() < 0.8) {
         await clock.advance(int(600));
-        if (brain.closed) return;
-        weigh(text);
-        brain.options.events.userText(text, true);
+        if (!brain.closed) hear(brain, text, true, speech);
       }
     } else if (roll < 0.52) {
       note("mouse grabbed or released");
@@ -525,6 +654,7 @@ async function life(seed: number) {
       if (!brain) return;
       note("provider reconnects");
       withdraw(brain, [...brain.open]);
+      askedAt.clear();
       brain.ready = false;
       clock.add(
         () => {
@@ -543,7 +673,8 @@ async function life(seed: number) {
       brain.options.events.failed("O provedor caiu.", { retryable: false, fix: "retry", detail: "1011" });
     } else if (roll < 0.73) {
       note("model switch");
-      config = { ...config, models: config.models.gemini ? {} : { gemini: "gemini-3.8-live" } };
+      const other = { gemini: "gemini-3.8-live", openai: "gpt-realtime-2.1", ollama: "qwen4:9b" }[provider];
+      config = { ...config, models: config.models[provider] ? {} : { [provider]: other } };
       emit("config-changed", config);
     } else if (roll < 0.75) {
       if (never) return;
@@ -554,14 +685,12 @@ async function life(seed: number) {
       note("mute toggle");
       engine.setMuted(!engine.getSnapshot().muted);
     } else if (roll < 0.86) {
-      if (!chunk) return;
-      const loud = rng() < 0.6;
-      const pcm = new Int16Array(160).fill(1200);
-      for (let index = 3 + int(20); index > 0 && chunk; index -= 1) chunk(pcm, loud ? 0.7 : 0.02);
+      mic(rng() < 0.6 ? 0.7 : 0.02, 3 + int(20));
     } else if (roll < 0.9) {
       const text = pick(pick([OTHER, OTHER, STRONG_YES, WEAK_YES, NO]));
       note(`user types "${text}"`);
       weigh(text);
+      if (engine.getSnapshot().dictating) dictated.push(plain(text));
       engine.sendText(text);
     } else if (roll < 0.95) {
       if (!brain) return;
@@ -611,8 +740,14 @@ async function life(seed: number) {
 
     // The world goes quiet: the mouse is free, nobody speaks, the hands finish.
     emit("takeover", { active: false });
+    emit("ptt-up");
+    if (engine.getSnapshot().dictating) {
+      emit("dictation-toggle");
+      await clock.advance(3100);
+      if (engine.getSnapshot().dictating) bad.push("the dictation does not end");
+    }
     const waiting = [...issued.values()].filter((call) => !call.brain.closed && !call.results && !call.withdrawn);
-    const bound = 30000 + waiting.length * 66000;
+    const bound = 30000 + (waiting.length + 3) * 66000;
     const resting = () => ["listening", "off", "error"].includes(phase()) && !clock.worldBusy();
     let waited = 0;
     while (!resting() && waited < bound) {
@@ -627,6 +762,7 @@ async function life(seed: number) {
     count("sessions", brains.length);
     if (!resting()) bad.push(`stuck in ${phase()} for ${bound} ms of silence`);
     if (phase() === "error" && !failureInjected) bad.push("an error with no cause");
+    for (const text of dictated) if (!written.includes(text)) bad.push(`dictated and gone: "${text}"`);
     const end = engine.getSnapshot();
     if (end.confirm) bad.push("a question stayed on screen");
     if (end.action && phase() !== "acting") bad.push("an action label stayed on screen");
@@ -667,8 +803,9 @@ test("soak: random sessions keep every promise", async (t) => {
   const only = Number(process.env.LOWFLY_FUZZ_SEED ?? Number.NaN);
   const runs = Number(process.env.LOWFLY_FUZZ_RUNS ?? 1200);
   if (Number.isFinite(only)) return life(only);
-  for (let seed = 1; seed <= runs; seed += 1) await life(seed);
+  const from = Number(process.env.LOWFLY_FUZZ_FROM ?? 1);
+  for (let seed = from; seed < from + runs; seed += 1) await life(seed);
   t.diagnostic(`${runs} runs: ${Object.entries(seen).sort().map(([name, total]) => `${name}=${total}`).join(", ")}`);
-  for (const must of ["ran pay", "ran send", "ran delete", "approved by countdown", "context: finished anyway", "context: stopped", "refused"])
+  for (const must of ["dictations written", "ran pay", "ran send", "ran delete", "approved by countdown", "context: finished anyway", "context: stopped", "refused"])
     assert.ok(seen[must], `the runs never covered: ${must}`);
 });

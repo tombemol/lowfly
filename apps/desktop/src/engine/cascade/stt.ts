@@ -5,7 +5,8 @@ import { CATALOG } from "../../providers/catalog.ts";
 import { errorText, explainHttp, explainThrown } from "../../providers/errors.ts";
 
 export type SttEngine = "groq" | "openai" | "gemini" | "local";
-export const AUTO_DEADLINE_MS = 2000;
+/** For all the engines "auto" tries, plus a tenth of the length of the clip. */
+const AUTO_DEADLINE_MS = 2000;
 const ORDER: SttEngine[] = ["groq", "openai", "gemini", "local"];
 
 export class SttError extends Error {
@@ -162,6 +163,30 @@ export function buildSttPrompt(language: Language, hints: string[] = []): string
 /** Dedicated models first (about 0.8 s for a command). Flash Lite is the net for keys without them. */
 export const GEMINI_STT_MODELS = ["gemini-transcribe-1", "gemini-3.5-transcribe", "gemini-3.5-flash-lite"];
 
+// whisper.cpp spends 50 audio_ctx steps per second. 1024 covers 20.48 s, so 15 s leaves a clear margin.
+const SHORT_AUDIO_CTX = 1024;
+const SHORT_CLIP_SECONDS = 15;
+
+/**
+ * A trimmed audio context can make whisper loop: the same segment again, or the same phrase.
+ * A word or two said over and over ("não, não, não") is how people talk, up to a point.
+ */
+function looksRepeated(text: string): boolean {
+  const plain = text.toLowerCase().replace(/[^\p{L}\p{N}\n]+/gu, " ");
+  const lines = plain.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (lines.some((line, i) => line === lines[i - 1])) return true;
+  const words = plain.split(/\s+/).filter(Boolean).join(" ");
+  return /(?<!\S)(\S+)(?: \1){5}(?!\S)/.test(words) || /(?<!\S)(?!(\S+)(?: \1)+ )(\S+(?: \S+){2,}) \2(?!\S)/.test(words);
+}
+
+function whisperText(body: string): string {
+  try {
+    return (JSON.parse(body) as { text?: string }).text ?? "";
+  } catch {
+    return body;
+  }
+}
+
 export interface SttOptions {
   net: Net;
   config: AppConfig;
@@ -172,6 +197,8 @@ export interface SttOptions {
 
 export interface Stt {
   transcribe(pcm: Int16Array): Promise<string>;
+  /** Opens the connection the next transcription will use. */
+  warmUp(): Promise<void>;
   /** Engine that worked last, for diagnostics. */
   readonly engine: SttEngine | null;
 }
@@ -193,19 +220,22 @@ export function createStt(options: SttOptions): Stt {
   const { net, config } = options;
   const lang = options.language.slice(0, 2);
   const sttPrompt = buildSttPrompt(options.language, options.hints);
+  const localOnly = config.localOnly || config.provider === "ollama" || config.stt === "local";
   let working: SttEngine | null = null;
   const unavailable = new Set<SttEngine>();
   let geminiModel = 0;
+  let rejectsAudioCtx = false;
 
   const base = (id: ProviderId) => (config.endpoints[id]?.trim() || CATALOG[id].endpoint).replace(/\/+$/, "");
 
-  function whisperRequest(engine: "groq" | "openai" | "local", wav: Uint8Array): HttpRequest {
+  function whisperRequest(engine: "groq" | "openai" | "local", wav: Uint8Array, audioCtx?: number): HttpRequest {
     const boundary = `----lowfly${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
     // gpt-transcribe takes a list of languages and no temperature; Whisper takes one language.
     const fields: Record<string, string> =
       engine === "openai"
         ? { model: "gpt-transcribe", "languages[]": lang, response_format: "json", prompt: sttPrompt }
         : { model: engine === "groq" ? "whisper-large-v3-turbo" : "whisper-1", language: lang, response_format: "json", temperature: "0", prompt: sttPrompt };
+    if (audioCtx !== undefined) fields.audio_ctx = String(audioCtx);
     const body = multipart(fields, { name: "audio.wav", type: "audio/wav", bytes: wav }, boundary);
     const headers: Record<string, string> = { "content-type": `multipart/form-data; boundary=${boundary}` };
     if (engine !== "local") headers.authorization = `Bearer {{key:${engine}}}`;
@@ -264,8 +294,21 @@ export function createStt(options: SttOptions): Stt {
           break;
         }
       } else {
-        const request = whisperRequest(engine, wav);
-        res = await net.request(timeoutMs === undefined ? request : { ...request, timeoutMs: Math.max(1, Math.floor(timeoutMs)) });
+        const send = (audioCtx?: number) => {
+          const request = whisperRequest(engine, wav, audioCtx);
+          const limit = deadline === undefined ? timeoutMs : Math.min(timeoutMs ?? Infinity, deadline - performance.now());
+          return net.request(limit === undefined ? request : { ...request, timeoutMs: Math.max(1, Math.floor(limit)) });
+        };
+        const short =
+          engine === "local" && !rejectsAudioCtx && isLoopbackEndpoint(config.sttEndpoint) && wav.length <= 44 + SHORT_CLIP_SECONDS * 32000;
+        res = await send(short ? SHORT_AUDIO_CTX : undefined);
+        if (short && [400, 422, 500].includes(res.status)) {
+          res = await send();
+          // Only a success without the field shows that the field was the problem.
+          rejectsAudioCtx = res.status >= 200 && res.status < 300;
+        } else if (short && res.status >= 200 && res.status < 300 && looksRepeated(whisperText(res.body))) {
+          res = await send();
+        }
       }
     } catch (error) {
       if (engine === "local") {
@@ -276,9 +319,11 @@ export function createStt(options: SttOptions): Stt {
       throw new SttError(`Transcrição: ${e.message}`, e.fix, e.retryable);
     }
     if (deadline !== undefined && performance.now() >= deadline) throw new SttError("A transcrição excedeu o prazo.", "retry", true);
-    if (res.status < 200 || res.status >= 300) {
+    // LM Studio answers 200 to an address it does not have: only the body tells.
+    const ok = res.status >= 200 && res.status < 300;
+    if (!ok || (engine === "local" && /^\s*\{\s*"error"/.test(res.body))) {
       if (engine === "local") {
-        throw new SttError(`O Whisper local em ${config.sttEndpoint} respondeu erro ${res.status}. O endereço costuma terminar em /v1.`, "settings");
+        throw new SttError(`O Whisper local em ${config.sttEndpoint} respondeu ${ok ? "com erro" : `erro ${res.status}`}. O endereço costuma terminar em /v1.`, "settings", res.status >= 500);
       }
       if (res.status >= 300 && res.status < 400) {
         throw new SttError(`Transcrição: redirecionamento inesperado (HTTP ${res.status}).`, "settings", false);
@@ -286,12 +331,10 @@ export function createStt(options: SttOptions): Stt {
       const e = explainHttp(provider, res.status, res.body);
       throw new SttError(`Transcrição: ${e.message}`, e.fix, e.retryable);
     }
+    if (engine !== "gemini") return whisperText(res.body);
     try {
-      const json = JSON.parse(res.body) as { text?: string; candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[] };
-      if (engine === "gemini") {
-        return (json.candidates?.[0]?.content?.parts ?? []).filter((p) => !p.thought).map((p) => p.text ?? "").join("");
-      }
-      return json.text ?? "";
+      const json = JSON.parse(res.body) as { candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[] };
+      return (json.candidates?.[0]?.content?.parts ?? []).filter((p) => !p.thought).map((p) => p.text ?? "").join("");
     } catch {
       return res.body;
     }
@@ -306,19 +349,30 @@ export function createStt(options: SttOptions): Stt {
     return order.filter((e) => !unavailable.has(e));
   }
 
+  /** The engine that worked goes first. If it has a hiccup the others with a key take this one. */
+  const inOrder = () => (working ? [working, ...autoOrder().filter((e) => e !== working)] : autoOrder());
+
   return {
     get engine() {
       return working;
+    },
+    async warmUp(): Promise<void> {
+      if (localOnly) return;
+      for (const engine of config.stt === "auto" ? inOrder() : [config.stt]) {
+        if (engine === "local") return;
+        // The app refuses this before it connects when the key is missing: nobody hears from a user who did not choose them.
+        const headers: Record<string, string> = engine === "gemini" ? { "x-goog-api-key": "{{key:gemini}}" } : { authorization: `Bearer {{key:${engine}}}` };
+        try {
+          await net.request({ url: base(engine), method: "GET", headers, timeoutMs: 5000 });
+          return;
+        } catch {} // The next one may have a key.
+      }
     },
     async transcribe(pcm: Int16Array): Promise<string> {
       const voiced = isClearlyVoiced(pcm);
       const wav = wavBytes(normalizePcm(pcm), 16000);
       const started = Date.now();
-      const deadline = performance.now() + AUTO_DEADLINE_MS;
-      const localOnly =
-        Boolean((config as AppConfig & { localOnly?: boolean }).localOnly) ||
-        config.provider === "ollama" ||
-        config.stt === "local";
+      const deadline = performance.now() + AUTO_DEADLINE_MS + pcm.length / 160;
       /** A blip on the network must not cost the user a repeated command. */
       const again = async (engine: SttEngine, error: unknown, useDeadline = true): Promise<string> => {
         if (!(error instanceof SttError) || !error.retryable || Date.now() - started > 5000) throw error;
@@ -342,11 +396,8 @@ export function createStt(options: SttOptions): Stt {
         working = config.stt;
         return cleanTranscript(text, { voiced });
       }
-      // The engine that worked goes first. If it has a hiccup the others with a key take this one.
-      const oauthOpenAi = options.provider === "openai" && config.openaiAuth === "chatgpt";
-      const order = working && !oauthOpenAi ? [working, ...autoOrder().filter((e) => e !== working)] : autoOrder();
       let firstReal: { engine: SttEngine; error: SttError } | null = null;
-      for (const engine of order) {
+      for (const engine of inOrder()) {
         const remaining = deadline - performance.now();
         if (remaining <= 100) break;
         try {

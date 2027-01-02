@@ -9,13 +9,13 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4, VT_R8};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
     IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationTreeWalker,
     PropertyConditionFlags, ScrollAmount, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
-    ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, TreeScope_Subtree,
+    ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, TreeScope_Subtree, UIA_E_TIMEOUT,
     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
-    UIA_IsEnabledPropertyId, UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
+    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId,
+    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
     UIA_IsPasswordPropertyId, UIA_IsScrollPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
     UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
     UIA_ScrollPatternId, UIA_ScrollVerticalScrollPercentPropertyId, UIA_ToggleToggleStatePropertyId,
@@ -24,8 +24,8 @@ use windows::Win32::UI::Accessibility::{
 use windows::core::Interface;
 
 use crate::text::normalize;
-use crate::worker::UIA_POOL;
-use crate::{Elem, Rect, Source, remaining, win};
+use crate::worker::{SCAN_POOL, UIA_POOL};
+use crate::{Elem, Monitor, Rect, ScreenItem, Source, remaining, win};
 
 const INIT_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 
@@ -72,7 +72,8 @@ thread_local! {
 fn build() -> windows::core::Result<Ctx> {
     let _com = win::ComGuard::init_mta();
     unsafe {
-        let auto: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        // The older CUIAutomation has no IUIAutomation2, so no time limit could be set on it.
+        let auto: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
         let make = |value: bool| -> windows::core::Result<IUIAutomationCacheRequest> {
             let cache = auto.CreateCacheRequest()?;
             for property in [
@@ -214,6 +215,12 @@ unsafe fn cached_value_len(el: &IUIAutomationElement) -> Option<usize> {
     let v = unsafe { el.GetCachedPropertyValue(UIA_ValueValuePropertyId) }.ok()?;
     let inner = unsafe { &v.Anonymous.Anonymous };
     (inner.vt == VT_BSTR).then(|| unsafe { inner.Anonymous.bstrVal.to_string().chars().count() })
+}
+
+unsafe fn cached_string(el: &IUIAutomationElement, prop: UIA_PROPERTY_ID) -> Option<String> {
+    let value = unsafe { el.GetCachedPropertyValue(prop) }.ok()?;
+    let inner = unsafe { &value.Anonymous.Anonymous };
+    (inner.vt == VT_BSTR).then(|| unsafe { inner.Anonymous.bstrVal.to_string() })
 }
 
 fn scroll_amount(steps: i32, allowed: bool) -> ScrollAmount {
@@ -381,6 +388,70 @@ impl Ctx {
         out
     }
 
+    /// Every visible element, or nothing: a partial list could hide a second control with the same label.
+    fn find_all_visible(&self, hwnd: isize) -> Option<Vec<Elem>> {
+        let mut out = Vec::new();
+        unsafe {
+            let root = self.auto.ElementFromHandleBuildCache(win::hwnd(hwnd), &self.cache).ok()?;
+            let found = root.FindAllBuildCache(TreeScope_Subtree, &self.visible, &self.cache).ok()?;
+            let count = found.Length().ok()?;
+            if count > 4000 {
+                return None;
+            }
+            out.reserve(count as usize);
+            for i in 0..count {
+                let el = found.GetElement(i).ok()?;
+                // Web pages are full of visible elements without a size. Nobody can point at those.
+                if el.CachedProcessId().ok()? as u32 == std::process::id()
+                    || win::rect_from(el.CachedBoundingRectangle().ok()?).is_none()
+                {
+                    continue;
+                }
+                out.push(self.elem(&el, false, false)?);
+            }
+        }
+        // A browser adds its page to the tree only some time after the first client asks.
+        if win::shows_web_page(hwnd) && !out.iter().any(|e| e.role == "document") {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Address of a visible page that `wanted` accepts. The outer `None` means there is no page in the tree yet.
+    fn find_page(&self, hwnd: isize, wanted: &dyn Fn(&str) -> bool) -> Option<Option<String>> {
+        let address = |page: &IUIAutomationElement| unsafe { cached_string(page, UIA_ValueValuePropertyId) };
+        unsafe {
+            let root = self.auto.ElementFromHandle(win::hwnd(hwnd)).ok()?;
+            let document = self
+                .auto
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0))
+                .ok()?;
+            let visible = self.auto.CreateAndCondition(&self.visible, &document).ok()?;
+            // Stops at the first page, nearly always the right one. Reading a long page to the end takes 400 ms.
+            let first = root.FindFirstBuildCache(TreeScope_Subtree, &visible, &self.cache_value).ok()?;
+            if let Some(url) = address(&first).filter(|url| wanted(url)) {
+                return Some(Some(url));
+            }
+            // A side panel or the browser's own interface can come before the page.
+            let pages = root.FindAllBuildCache(TreeScope_Subtree, &visible, &self.cache_value).ok()?;
+            let outer = self.auto.CreateTreeWalker(&document).ok()?;
+            'pages: for i in 0..pages.Length().ok()? {
+                let mut page = pages.GetElement(i).ok()?;
+                let Some(url) = address(&page).filter(|url| wanted(url)) else { continue };
+                // A frame inside another site is not the page that is open.
+                for _ in 0..8 {
+                    match outer.GetParentElementBuildCache(&page, &self.cache_value) {
+                        Ok(parent) if address(&parent).is_none_or(|url| url.starts_with("http")) => continue 'pages,
+                        Ok(parent) => page = parent,
+                        Err(end) if end.code().is_ok() => return Some(Some(url)),
+                        Err(_) => continue 'pages,
+                    }
+                }
+            }
+        }
+        Some(None)
+    }
+
     /// Visible elements whose name contains `key` (filtered inside the provider process: fast).
     pub(crate) fn find_named(&self, hwnd: isize, key: &str) -> Vec<Elem> {
         unsafe {
@@ -472,7 +543,14 @@ impl Ctx {
         fallback
     }
 
-    fn try_scroll_pattern_inner(&self, x: i32, y: i32, vertical_steps: i32, horizontal_steps: i32) -> bool {
+    fn try_scroll_pattern_inner(
+        &self,
+        x: i32,
+        y: i32,
+        vertical_steps: i32,
+        horizontal_steps: i32,
+        may: &dyn Fn() -> bool,
+    ) -> bool {
         let root = unsafe { self.auto.GetRootElement() }.ok();
         let Ok(mut el) = (unsafe { self.auto.ElementFromPointBuildCache(POINT { x, y }, &self.cache) }) else {
             return false;
@@ -490,7 +568,12 @@ impl Ctx {
                 let v_amt = scroll_amount(vertical_steps, v_ok);
                 let h_amt = scroll_amount(horizontal_steps, h_ok);
                 if v_amt != ScrollAmount_NoAmount || h_amt != ScrollAmount_NoAmount {
-                    return unsafe { pattern.Scroll(h_amt, v_amt) }.is_ok();
+                    return may()
+                        && match unsafe { pattern.Scroll(h_amt, v_amt) } {
+                            Ok(()) => true,
+                            // It may still scroll, and the wheel would do it again.
+                            Err(err) => err.code().0 as u32 == UIA_E_TIMEOUT,
+                        };
                 }
             }
             if e.role == "window" {
@@ -509,46 +592,44 @@ impl Ctx {
         expected_name: &str,
         expected_role: &str,
         expected_automation_id: &str,
-        deadline: Instant,
+        may: &dyn Fn() -> bool,
     ) -> std::result::Result<bool, String> {
         let want_name = normalize(expected_name);
         let want_role = expected_role.trim().to_ascii_lowercase();
         let want_automation_id = expected_automation_id.trim();
         if want_name.is_empty() && want_role.is_empty() && want_automation_id.is_empty() {
-            return Err("identidade esperada vazia".into());
+            return Ok(false);
         }
         let root = unsafe { self.auto.GetRootElement() }.ok();
-        let mut el = unsafe { self.auto.ElementFromPointBuildCache(POINT { x, y }, &self.cache) }
-            .map_err(|e| format!("elemento não encontrado em ({x}, {y}): {e}"))?;
+        let Ok(mut el) = (unsafe { self.auto.ElementFromPointBuildCache(POINT { x, y }, &self.cache) }) else {
+            return Ok(false);
+        };
         for depth in 0..5 {
-            if Instant::now() >= deadline {
-                return Err("tempo esgotado antes da invocação".into());
-            }
-            let e = self.elem(&el, false, true).ok_or_else(|| format!("metadados ausentes em ({x}, {y})"))?;
+            let Some(e) = self.elem(&el, false, true) else { break };
             if !e.rect.contains(x, y) {
-                return Err(format!("elemento em ({x}, {y}) não contém o ponto"));
+                break;
             }
             let role_ok = want_role.is_empty() || e.role.eq_ignore_ascii_case(&want_role);
             let name_ok = want_name.is_empty() || normalize(&e.name) == want_name;
             let id_ok = want_automation_id.is_empty() || e.automation_id == want_automation_id;
             if role_ok && name_ok && id_ok {
-                if !e.enabled || e.offscreen {
-                    return Err("elemento desabilitado ou fora da tela".into());
+                if !e.enabled || e.offscreen || !e.can_invoke {
+                    break;
                 }
-                if !e.can_invoke {
-                    return Ok(false);
-                }
-                let pattern = unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
-                    .map_err(|err| format!("padrão Invoke indisponível: {err}"))?;
-                if Instant::now() >= deadline {
-                    return Err("tempo esgotado antes de invocar".into());
+                let Ok(pattern) =
+                    (unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) })
+                else {
+                    break;
+                };
+                if !may() {
+                    break;
                 }
                 unsafe { pattern.Invoke() }.map_err(|err| format!("falha ao invocar: {err}"))?;
                 return Ok(true);
             }
             // Do not walk past an unexpected interactive control sitting on top at (x, y).
             if depth == 0 && clickable(e.role) {
-                return Err(format!("identidade divergente em ({x}, {y}): {} '{}'", e.role, e.name));
+                break;
             }
             if e.role == "window" {
                 break;
@@ -556,7 +637,7 @@ impl Ctx {
             let Some(parent) = self.walk_parent(&el, root.as_ref()) else { break };
             el = parent;
         }
-        Err(format!("identidade divergente em ({x}, {y})"))
+        Ok(false)
     }
 }
 
@@ -577,26 +658,22 @@ pub fn scrollable_ancestor_at(x: i32, y: i32) -> Option<ScrollTarget> {
 }
 
 /// Attempts to scroll the nearest ancestor at `(x, y)` using UIA ScrollPattern.
-/// Returns `None` if UIA is unavailable, saturated, or times out.
+/// Returns `None` if UIA is unavailable, saturated, or times out. Only `Some(true)` scrolled or still may.
 pub fn try_scroll_pattern(x: i32, y: i32, vertical_steps: i32, horizontal_steps: i32) -> Option<bool> {
     if vertical_steps == 0 && horizontal_steps == 0 {
         return Some(false);
     }
-    let (tx, rx) = channel();
-    if !UIA_POOL.submit(move || {
-        let found = with(|ctx| {
+    let scrolled = UIA_POOL.act(Duration::from_millis(450), move |may| {
+        with(|ctx| {
             ctx.set_timeouts(400);
-            ctx.try_scroll_pattern_inner(x, y, vertical_steps, horizontal_steps)
-        });
-        let _ = tx.send(found);
-    }) {
-        return None;
-    }
-    rx.recv_timeout(Duration::from_millis(450)).ok().flatten()
+            ctx.try_scroll_pattern_inner(x, y, vertical_steps, horizontal_steps, may)
+        })
+    });
+    scrolled.unwrap_or_else(|begun| begun.then_some(true))
 }
 
 /// Live-verifies element identity at `(x, y)` and invokes `IUIAutomationInvokePattern`.
-/// Never auto-retries: returns `Err` on mismatch, saturation, timeout, or invoke failure.
+/// `Ok(false)` means that nothing was invoked. `Err` means that it may have been: do not click again.
 pub fn invoke_element_at(
     x: i32,
     y: i32,
@@ -605,29 +682,17 @@ pub fn invoke_element_at(
     expected_automation_id: &str,
     timeout: Duration,
 ) -> std::result::Result<bool, String> {
-    let deadline = Instant::now() + timeout;
-    if remaining(deadline).is_zero() {
-        return Err("tempo esgotado antes da invocação".into());
-    }
     let expected_name = expected_name.to_string();
     let expected_role = expected_role.to_string();
     let expected_automation_id = expected_automation_id.to_string();
-    let (tx, rx) = channel();
-    if !UIA_POOL.submit(move || {
-        let result = with(|ctx| {
-            ctx.set_timeouts(remaining(deadline).as_millis().clamp(1, 2000) as u32);
-            ctx.invoke_element_inner(x, y, &expected_name, &expected_role, &expected_automation_id, deadline)
+    let invoked = UIA_POOL.act(timeout, move |may| {
+        with(|ctx| {
+            ctx.set_timeouts(timeout.as_millis() as u32);
+            ctx.invoke_element_inner(x, y, &expected_name, &expected_role, &expected_automation_id, may)
         })
-        .unwrap_or_else(|| Err("UIA indisponível".into()));
-        let _ = tx.send(result);
-    }) {
-        return Err("worker UIA ocupado".into());
-    }
-    let wait = remaining(deadline);
-    if wait.is_zero() {
-        return Err("tempo esgotado na invocação UIA".into());
-    }
-    rx.recv_timeout(wait).map_err(|_| "tempo esgotado na invocação UIA".to_string())?
+        .unwrap_or(Ok(false))
+    });
+    invoked.unwrap_or_else(|begun| if begun { Err("tempo esgotado na invocação UIA".into()) } else { Ok(false) })
 }
 
 /// Snapshot of the focused element without exposing any field contents (`value_len` is `None` for passwords).
@@ -644,4 +709,87 @@ pub fn focused_snapshot() -> Option<FocusedSnapshot> {
         return None;
     }
     rx.recv_timeout(Duration::from_millis(450)).ok().flatten()
+}
+
+/// Controls of the foreground window and its open menu, clipped to `monitor`. Passwords and labels used more than once
+/// are left out.
+/// Empty when the window changed meanwhile or UI Automation did not answer in time.
+pub fn read_foreground_items(monitor: &Monitor, max_items: usize, timeout: Duration) -> Vec<ScreenItem> {
+    let hwnd = win::foreground_hwnd();
+    if hwnd == 0 || timeout.is_zero() {
+        return Vec::new();
+    }
+    let deadline = Instant::now() + timeout;
+    let (tx, rx) = channel();
+    if !SCAN_POOL.submit(move || {
+        let found = with(|ctx| {
+            ctx.set_timeouts(remaining(deadline).as_millis().clamp(150, 2000) as u32);
+            if win::foreground_hwnd() != hwnd {
+                return None;
+            }
+            let mut found = ctx.find_all_visible(hwnd)?;
+            // An open classic menu is a window of its own, outside the tree of the one it belongs to.
+            for menu in win::top_windows().iter().filter(|w| w.class == "#32768") {
+                found.extend(ctx.find_all_visible(menu.hwnd)?);
+            }
+            Some(found)
+        })
+        .flatten();
+        let _ = tx.send(found);
+    }) {
+        return Vec::new();
+    }
+    let Some(found) = rx.recv_timeout(remaining(deadline)).ok().flatten() else {
+        return Vec::new();
+    };
+    if win::foreground_hwnd() != hwnd {
+        return Vec::new();
+    }
+    let safe: Vec<_> = found.into_iter().filter(|elem| !elem.password).collect();
+    crate::resolve::unique_controls(safe, monitor, max_items)
+}
+
+/// Address of a page visible in the foreground browser that `wanted` accepts.
+pub(crate) fn foreground_page(wanted: impl Fn(&str) -> bool + Send + 'static, timeout: Duration) -> Option<String> {
+    let hwnd = win::foreground_hwnd();
+    let class = win::class_name(win::hwnd(hwnd));
+    if !matches!(class.as_str(), "Chrome_WidgetWin_1" | "MozillaWindowClass" | "OperaWindowClass") {
+        return None;
+    }
+    let deadline = Instant::now() + timeout;
+    let (tx, rx) = channel();
+    if !UIA_POOL.submit(move || {
+        let found = with(|ctx| {
+            // A browser adds its page to the tree only some time after the first client asks.
+            while !remaining(deadline).is_zero() {
+                ctx.set_timeouts(remaining(deadline).as_millis() as u32);
+                if let Some(page) = ctx.find_page(hwnd, &wanted) {
+                    return page;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            None
+        })
+        .flatten();
+        let _ = tx.send(found);
+    }) {
+        return None;
+    }
+    let page = rx.recv_timeout(remaining(deadline)).ok().flatten()?;
+    (win::foreground_hwnd() == hwnd).then_some(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_timeouts_reaches_ui_automation() {
+        let limits = with(|ctx| {
+            ctx.set_timeouts(400);
+            let v2 = ctx.auto.cast::<IUIAutomation2>().ok()?;
+            unsafe { Some((v2.ConnectionTimeout().ok()?, v2.TransactionTimeout().ok()?)) }
+        });
+        assert_eq!(limits, Some(Some((400, 400))));
+    }
 }

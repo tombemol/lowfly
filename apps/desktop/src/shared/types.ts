@@ -89,6 +89,7 @@ export interface AppConfig {
   theme: ThemeMode;
   density: UiDensity;
   captureMode: CaptureMode;
+  semanticEou: boolean;
   pttHotkey: string;
   vadThresholdDb: number;
   dictationHotkey: string;
@@ -137,6 +138,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   theme: "system",
   density: "comfortable",
   captureMode: "vad",
+  semanticEou: false,
   pttHotkey: "RightAlt",
   vadThresholdDb: -42,
   dictationHotkey: "Ctrl+Shift+Space",
@@ -293,6 +295,12 @@ export type DiagnosticEventKind =
   | "voice_llm_first_token"
   | "voice_tts_first_audio"
   | "voice_first_played"
+  | "voice_to_action"
+  | "local_command"
+  | "model_request"
+  | "uia_prefetched"
+  | "eou_committed"
+  | "eou_inference"
   | "session_ended";
 
 export interface DiagnosticEvent {
@@ -326,6 +334,11 @@ export interface SessionReportTotals {
   outputTokens: number;
   estimatedUsd: number | null;
   droppedEvents: number;
+  /** Requests finished on this computer without asking a model. */
+  localCommands?: number;
+  /** Local commands that could not be done here and went to the model instead. */
+  localFallbacks?: number;
+  modelRequests?: number;
 }
 
 export interface SessionReportInput {
@@ -365,6 +378,8 @@ export interface SessionDiagnostic {
     | "point_fallback_rate"
     | "unchanged_actions"
     | "action_failure_rate"
+    | "action_failure"
+    | "action_unconfirmed"
     | "action_cancellations"
     | "repeated_user_takeover"
     | "confirmation_rejections"
@@ -412,6 +427,11 @@ export interface Frame {
   items?: ScreenItem[];
 }
 
+export interface UiaSnapshot {
+  frameId: number;
+  items: ScreenItem[];
+}
+
 export interface ScreenItem {
   /** 1-based badge id when returned by observe({ som: true }). */
   id?: number;
@@ -449,7 +469,7 @@ export type Action = (
   | ({ kind: "click"; button?: "left" | "right" | "middle"; count?: number } & Spot)
   | ({ kind: "hover" } & Spot)
   | ({ kind: "type"; text: string; clear?: boolean; submit?: boolean } & Spot)
-  | { kind: "key"; keys: string; repeat?: number }
+  | { kind: "key"; keys: string; repeat?: number; browserOnly?: boolean }
   | ({ kind: "scroll"; direction: "up" | "down" | "left" | "right"; amount?: number } & Spot)
   | { kind: "drag"; from: Spot; to: Spot }
   | { kind: "open_app"; name: string }
@@ -467,6 +487,8 @@ export type Action = (
         | "volume_down"
         | "mute"
         | "unmute"
+        | "play"
+        | "pause"
         | "play_pause"
         | "next_track"
         | "previous_track"
@@ -506,6 +528,8 @@ export interface ActionVerification {
 
 export interface ActResult {
   ok: boolean;
+  finalFrame?: Frame;
+  urlVerified?: boolean;
   /** Short plain-English outcome for the model. */
   detail: string;
   /** Optional typed reason code when an action fails or refuses fallback. */
@@ -749,6 +773,11 @@ export interface BrainOptions {
   config: AppConfig;
   /** Optional vocabulary hints (open app names, etc.) to sharpen Cascade STT recognition. */
   sttHints?: string[];
+  onSpeechOnset?: () => void;
+  canLocalReflex?: (text: string) => boolean;
+  canClassifyEou?: () => boolean;
+  onEouCommitted?: (silenceMs: number, inferenceMs?: number) => void;
+  eouClassifier?: (pcm: Int16Array) => Promise<{ complete: boolean; probability: number; ms: number } | null>;
   /** Returns actually rendered milliseconds for an OpenAI Realtime audio item (from AudioContext cursor). */
   playedMs?: (itemId: string) => number | null;
   /** Reports voice pipeline stage durations for p50/p95 telemetry (no transcript or PCM). */
@@ -776,6 +805,8 @@ export interface Brain {
   setResponseMode?(mode: ResponseMode): void;
   /** Finalizes the buffered push-to-talk audio turn when the key is released. */
   commitPtt?(): void;
+  /** Only the current Cascade session. No screenshots, tool arguments or saved memory. */
+  recallSessionHistory?(query: string): ReadonlyArray<{ text: string; role: string; step: number; toolNames: string[] }>;
   close(): void;
 }
 

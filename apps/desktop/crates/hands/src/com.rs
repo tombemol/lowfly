@@ -1,6 +1,10 @@
 //! Small COM and wide-string helpers.
 
-use windows::Win32::System::Com::{COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+use std::sync::Once;
+
+use windows::Win32::System::Com::{
+    COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::core::PWSTR;
 
 /// Keeps COM initialised on this thread while it lives. When the thread already picked another apartment,
@@ -27,6 +31,13 @@ impl Drop for Com {
             unsafe { CoUninitialize() };
         }
     }
+}
+
+/// Gives every thread without an apartment the shared one, for good. Windows would close it 30 s after its last thread and
+/// unload the DLLs behind it, but the `windows` crate keeps pointers into those: the next WinRT call would crash.
+pub(crate) fn keep_mta() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| drop(unsafe { CoIncrementMTAUsage() }));
 }
 
 /// Copies and frees a string that COM allocated.

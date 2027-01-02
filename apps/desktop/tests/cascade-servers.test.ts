@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
-import { createLlm, LlmError, OLD_SCREEN, trimHistory, type LlmResult, type Msg } from "../src/engine/cascade/llm.ts";
+import { compactHistory, createLlm, LlmError, OLD_SCREEN, type LlmResult, type Msg } from "../src/engine/cascade/llm.ts";
 import type { HttpChunk, Net, ProviderId, ToolSpec } from "../src/shared/types.ts";
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -102,7 +102,7 @@ async function drive(llm: ReturnType<typeof createLlm>, first = "abre a calculad
   const results: LlmResult[] = [];
   let spoken = "";
   for (let step = 1; step < 60; step++) {
-    trimHistory(history);
+    compactHistory(history);
     const result = await llm.run(history, (delta) => (spoken += delta)).done;
     results.push(result);
     history.push({ role: "assistant", text: result.text, calls: result.calls, raw: result.raw });
@@ -251,8 +251,8 @@ test("anthropic: 18 rounds of thinking + parallel tools + screenshots pass stric
       { id: "toolu_3b", name: "type_text", args: { text: "ação", step: 3 } },
     ]);
     assert.ok(spoken.endsWith("Pronto, deu quatro."));
-    assert.ok(history.length <= 32);
-    for (const body of fake.bodies) assert.ok(countImages(body) <= 4, "at most four screenshots per request");
+    assert.ok(history.length <= 36);
+    for (const body of fake.bodies) assert.ok(countImages(body) <= 8, "at most eight screenshots per request");
     const last = fake.bodies[fake.bodies.length - 1] as Json;
     assert.ok(JSON.stringify(last).includes(OLD_SCREEN));
     assert.equal(last.messages[last.messages.length - 1].content.at(-1).source.data, img(ROUNDS), "the newest screen is in the request");
@@ -490,7 +490,7 @@ test("gemini: 18 rounds with thought signatures, parallel calls and screenshots;
     ]);
     assert.ok(!spoken.includes("pensando"), "thoughts are not spoken");
     assert.deepEqual(results[1]?.tokens, { input: 2000, cached: 1500, output: 35 });
-    for (const body of fake.bodies) assert.ok(countImages(body) <= 4);
+    for (const body of fake.bodies) assert.ok(countImages(body) <= 8);
     const last = fake.bodies[fake.bodies.length - 1] as Json;
     assert.ok(JSON.stringify(last).includes(OLD_SCREEN));
     assert.equal(last.contents.at(-1).parts.at(-1).inlineData.data, img(ROUNDS));

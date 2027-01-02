@@ -1,6 +1,6 @@
 ---
 name: Relato de bug
-about: Reportar um problema reproduzível no lowfly (TENET Desktop)
+about: Reportar um problema reproduzível no LowFly
 title: "[Bug]: "
 labels: bug
 ---
@@ -18,8 +18,8 @@ Explique o comportamento observado e o comportamento esperado.
 ## Ambiente
 
 - Versão do Windows (ex.: Windows 11 24H2 / Windows 10 22H2):
-- Commit / branch:
-- Provedor selecionado (Demo local / Ollama local / Diagnóstico Codex):
+- Versão do LowFly (em Configurações → Sobre) ou commit:
+- Provedor e modelo escolhidos (ex.: Google Gemini, Gemini 4 Live):
 
 ## Evidências / logs sanitizados
 

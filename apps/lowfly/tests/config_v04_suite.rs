@@ -18,6 +18,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 #[path = "../src/doctor.rs"]
 pub mod doctor;
 
+// Use a normal process variable so this fixture remains valid when a test strips Cargo's metadata env.
 const LEGACY: &str = r#"# my routing
 [routing]
 speech = "disabled"
@@ -30,7 +31,7 @@ verify = "os"
 # adapter note
 adapter   = 'deepseek-chat' # keep inline
 model = 'deepseek-chat'
-api_key_env = 'CARGO_PKG_NAME'
+api_key_env = 'PATH'
 thinking = true
 reasoning_effort = "low"
 
@@ -146,6 +147,26 @@ fn legacy_file_round_trips_without_an_edit() {
     assert_eq!(resolved.source, SecretSource::EnvVar);
     assert_eq!(fs::read_to_string(file).unwrap(), LEGACY);
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn env_backed_config_tests_pass_without_cargo_env_vars() {
+    for test_name in [
+        "legacy_file_round_trips_without_an_edit",
+        "credentials_precedence_redaction_and_atomic_concurrent_updates",
+    ] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env_remove("CARGO_PKG_NAME")
+            .args(["--exact", test_name, "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{test_name} failed without CARGO_PKG_NAME:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
 }
 
 #[test]
@@ -306,7 +327,7 @@ fn reject_bad_references_and_never_serialize_literals() {
         assert!(toml::to_string(&app).is_err());
         let err = app.validate().unwrap_err();
         assert!(!err.to_string().contains(raw));
-        assert!(preview_legacy_toml(&LEGACY.replace("CARGO_PKG_NAME", raw)).is_err());
+        assert!(preview_legacy_toml(&LEGACY.replace("PATH", raw)).is_err());
     }
 }
 
@@ -319,13 +340,13 @@ fn credentials_precedence_redaction_and_atomic_concurrent_updates() {
     store.store("account-one", &secret).unwrap();
     let mut p = ProviderConfig {
         kind: "openai-compat".into(),
-        api_key_env: Some("CARGO_PKG_NAME".into()),
+        api_key_env: Some("PATH".into()),
         credential_name: Some("account-one".into()),
         ..Default::default()
     };
     let before = fs::read(&store.path).unwrap();
     let (key, source) = store.resolve(&p).unwrap();
-    assert_eq!(key.unwrap().expose(), "deskdive");
+    assert_eq!(key.unwrap().expose(), std::env::var("PATH").unwrap());
     assert_eq!(source, SecretSource::EnvVar);
     assert_eq!(before, fs::read(&store.path).unwrap());
     std::thread::scope(|scope| {

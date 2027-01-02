@@ -71,6 +71,11 @@ test("reflex: matches PT/EN/ES commands and enabled routines; rejects questions,
 
 // ---------------------------------------------------------------- dictation.ts
 
+test("dictation: in an e-mail the name stays on the line of its greeting", () => {
+  assert.equal(formatDictation("Bom dia, João. Segue o contrato. Abraços, Tom", "email"), "Bom dia, João.\n\nSegue o contrato.\n\nAbraços, Tom.");
+  assert.equal(formatDictation("Oi, preciso de ajuda. Obrigado", "email"), "Oi,\n\nPreciso de ajuda.\n\nObrigado.");
+});
+
 test("dictation: formatDictation styles, protected tokens, and focus-guarded insertion", async () => {
   const tokens = "https://lowfly.dev/v2?ok=1 Ana.Silva@Example.COM C:\\Users\\Ada\\notes.txt `myFunc_v2` camelCaseVar snake_case_id 42.5";
   const literal = formatDictation(`  oi   ${tokens}  `, "literal");
@@ -206,6 +211,24 @@ test("action-loop: point_at is guide, canonical key ordering, 5-step ring, evide
   );
   assert.equal(openedDifferentWindow.postcondition, "unknown");
   assert.deepEqual(openedDifferentWindow.evidence, ["focus"]);
+});
+
+test("action-loop: one failed unchanged action grants one retry of the same key", () => {
+  const loop = createActionLoop();
+  loop.setGoal("click the save button");
+  const first = loop.checkBefore({ id: "1", name: "click", args: { target: "Save" } }, "Editor", "f1");
+  assert.equal(first.allowed, true);
+  if (!first.allowed) return;
+
+  loop.allowOneRetry(first.key);
+  const retry = loop.checkBefore({ id: "2", name: "click", args: { target: "Save" } }, "Editor", "f1");
+  assert.equal(retry.allowed, true);
+  if (!retry.allowed) return;
+
+  loop.allowOneRetry(retry.key); // a second action_failed cannot grant another retry
+  const third = loop.checkBefore({ id: "3", name: "click", args: { target: "Save" } }, "Editor", "f1");
+  assert.equal(third.allowed, false);
+  if (!third.allowed) assert.equal(third.reasonCode, "loop_blocked");
 });
 
 // ---------------------------------------------------------------- providers/catalog.ts

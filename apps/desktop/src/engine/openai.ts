@@ -1,7 +1,8 @@
 // OpenAI Realtime (GA wire format). Compatible servers use the same class with another URL.
-import type { Brain, BrainEvents, BrainOptions, ProviderId, SocketHandle, ToolCall, WsEvent } from "../shared/types.ts";
+import type { Brain, BrainEvents, BrainOptions, ProviderId, SocketHandle, WsEvent } from "../shared/types.ts";
 import { activeModel, CATALOG } from "../providers/catalog.ts";
-import { base64ToPcm, pcmToBase64 } from "./pcm.ts";
+import { base64ToPcm, level, pcmToBase64 } from "./pcm.ts";
+import { classifyTool } from "./action-loop.ts";
 
 type Json = Record<string, unknown>;
 type EventsExt = BrainEvents & { reconnecting?: () => void; resumed?: () => void };
@@ -9,8 +10,21 @@ const record = (value: unknown): Json => (value && typeof value === "object" ? (
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
 
-const MAX_RECONNECTS = 3;
+/** Waits of 300 ms to 5 s, about 19 s in all: Wi-Fi needs a few seconds to come back. */
+const MAX_RECONNECTS = 7;
 const MAX_CALLED = 256;
+/** Waits of 250 ms to 4 s, about 8 s in all. */
+const MAX_RETRIES = 5;
+/** In a noisy room the server may never hear the end of the speech. */
+const SPEECH_HOLD_MS = 4000;
+/** response.created follows response.create within a fraction of a second. */
+const CREATE_MS = 5000;
+/** A press of push to talk with less voice than this is only the key. The server refuses to commit less audio anyway. */
+const MIN_VOICE_MS = 100;
+/** The level where the session also draws the line between the room and a voice. */
+const VOICE_LEVEL = 0.22;
+/** 8 s of microphone, as much as Gemini keeps. */
+const MAX_UNHEARD = 200;
 
 function parseStrictArgs(raw: string): Json | null {
   const trimmed = raw.trim();
@@ -35,7 +49,11 @@ export function openAiSession(options: BrainOptions): Json {
       audio: {
         input: {
           format: { type: "audio/pcm", rate: 24000 },
-          turn_detection: { type: "semantic_vad", eagerness: "medium", create_response: true, interrupt_response: true },
+          // With push to talk the key ends the words, not a pause in them.
+          turn_detection:
+            options.config.captureMode === "ptt"
+              ? null
+              : { type: "semantic_vad", eagerness: "medium", create_response: true, interrupt_response: true },
           transcription: { model: "gpt-transcribe", languages: [options.language.slice(0, 2)] },
           noise_reduction: { type: "near_field" },
         },
@@ -118,13 +136,36 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
   const setup = openAiSession(options);
   /** A response is being generated; response.create must wait for it. */
   let responding = false;
-  let wantsResponse = false;
+  /** What no response has seen yet: words of the user, and tool results, which wait for the calls still open. */
+  let asked = false;
+  let reported = false;
+  /** The response.create the server has not acted on. */
+  let creating = "";
+  let retries = 0;
+  /** When to look again at what is still unanswered. */
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let lastFrame: string | null = null;
-  let frameSerial = 0;
+  let serial = 0;
   let heardItem = "";
   let heard = "";
-  /** The answer the user talked over. */
-  let dropped = "";
+  /** Speech that has not ended, as the server hears it or, with push to talk, as the key and the microphone tell. */
+  let hearing = false;
+  const ptt = options.config.captureMode === "ptt";
+  /** Voice since the key went down. */
+  let voiceMs = 0;
+  /** The name of a press for the session, which needs one before the server gives the words an item. */
+  let press = "";
+  /** Presses that ended and whose words the server has not taken yet. */
+  const presses: string[] = [];
+  const pressOf = new Map<string, string>();
+  /** For the next connection: text typed while there was none, and what was left to do. */
+  const unsent: string[] = [];
+  /** Also for the next connection: what the microphone heard since the last words the server took. */
+  const unheard: Int16Array[] = [];
+  /** The user's last request, the item it was spoken in and its calls. A new session knows nothing of the old one. */
+  let request = "";
+  let requestItem = "";
+  const steps = new Map<string, string>();
   /** Screens still in the conversation, oldest first. */
   const screens: string[] = [];
   /** Audio already received for the item being spoken, to truncate it on barge-in. */
@@ -132,8 +173,9 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
   let modelText = "";
   const called = new Set<string>();
   const open = new Set<string>();
-  const pendingCalls: ToolCall[] = [];
-  const rejectedCalls: { id: string; name: string }[] = [];
+  let dispatchedMutation = false;
+  /** The user cut this response: what still comes of it is neither played, shown nor run. */
+  let interrupted = false;
 
   const rememberCalled = (id: string): boolean => {
     if (called.has(id)) return false;
@@ -149,17 +191,96 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
   const push = (message: Json) => {
     if (socket) socket.send(JSON.stringify(message));
   };
+  const hear = (pcm: Int16Array) => push({ type: "input_audio_buffer.append", audio: pcmToBase64(pcm) });
 
-  const respond = () => {
-    if (responding) wantsResponse = true;
-    else {
-      responding = true;
-      push({ type: "response.create" });
-    }
+  /** Only a lost session takes its calls back. One that ran in a cancelled response still gets its result. */
+  const cancelOpen = () => {
+    const cancelled = [...open];
+    open.clear();
+    if (cancelled.length) events.toolCancelled(cancelled);
+  };
+
+  const later = (next: () => void, ms: number) => {
+    clearTimeout(timer);
+    timer = setTimeout(next, ms);
+  };
+
+  const respond = (held = false) => {
+    if (!ready || responding || !(asked || (reported && !open.size))) return;
+    // The server answers the user by itself when the speech ends, and that answer knows the results too.
+    if (hearing && !asked && !held) return later(() => respond(true), SPEECH_HOLD_MS);
+    responding = true;
+    creating = `create_${++serial}`;
+    push({ type: "response.create", event_id: creating });
+    later(refused, CREATE_MS);
+  };
+
+  const retry = (): boolean => {
+    if (retries >= MAX_RETRIES) return false;
+    later(respond, 250 * 2 ** retries++);
+    return true;
+  };
+
+  /** No response came of it. Without another try nothing is said until the user speaks again. */
+  const refused = () => {
+    creating = "";
+    responding = false;
+    retry();
+  };
+
+  const itemId = (kind: "screen" | "text" | "result") => `${kind}_${Date.now().toString(36)}_${++serial}`;
+
+  const ask = (words: string[]) => {
+    for (const value of words)
+      push({
+        type: "conversation.item.create",
+        item: { id: itemId("text"), type: "message", role: "user", content: [{ type: "input_text", text: value }] },
+      });
+    asked ||= words.length > 0;
+    respond();
+  };
+
+  const giveOutput = (call: string, output: Json) => {
+    push({
+      type: "conversation.item.create",
+      item: { id: itemId("result"), type: "function_call_output", call_id: call, output: JSON.stringify(output) },
+    });
+    reported = true;
+  };
+
+  const newRequest = (words: string, item = "") => {
+    request = words;
+    requestItem = item;
+    steps.clear();
+  };
+
+  const cut = () => {
+    interrupted = true;
+    if (!speaking) return;
+    const played = options.playedMs?.(speaking.item) ?? Date.now() - speaking.startedAt;
+    // Never past the audio the server sent: it refuses that. A fully heard answer needs no cut.
+    if (played < speaking.ms)
+      push({ type: "conversation.item.truncate", item_id: speaking.item, content_index: 0, audio_end_ms: Math.max(0, Math.floor(played)) });
+    speaking = null;
+  };
+
+  /** Push to talk: the words are complete. */
+  const endPress = () => {
+    push({ type: "input_audio_buffer.commit" });
+    presses.push(press);
+    newRequest("");
+    asked = true;
+  };
+
+  const startSpeech = (id: string) => {
+    events.userSpeaking(true, id || undefined);
+    hearing = true;
+    cut();
+    events.interrupted();
   };
 
   const showFrame = (jpeg: string) => {
-    const id = `screen_${Date.now().toString(36)}_${++frameSerial}`;
+    const id = itemId("screen");
     push({
       type: "conversation.item.create",
       item: {
@@ -187,46 +308,70 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
           reconnecting = false;
           reconnects = 0;
           if (lastFrame) showFrame(lastFrame);
+          const ended = presses.splice(0).length > 0;
+          if (unheard.length) {
+            // In one piece: the bridge holds only 128 messages. And once: a server that dies on these words would hear them for ever.
+            hear(Int16Array.from(unheard.splice(0).flatMap((pcm) => [...pcm])));
+            if (ended && !hearing) endPress();
+          }
           events.ready();
           if (wasReconnecting) eventsExt.resumed?.();
+          ask(unsent.splice(0));
         }
         return;
       case "input_audio_buffer.speech_started":
-        events.userSpeaking(true, text(message.item_id) || undefined);
-        if (speaking) {
-          dropped = speaking.item;
-          const rendered = options.playedMs?.(speaking.item);
-          const played = rendered ?? (Date.now() - speaking.startedAt);
-          // Never past the audio the server sent: it refuses that. A fully heard answer needs no cut.
-          if (played < speaking.ms)
-            push({ type: "conversation.item.truncate", item_id: speaking.item, content_index: 0, audio_end_ms: Math.max(0, Math.floor(played)) });
-          speaking = null;
-        }
-        events.interrupted();
+        startSpeech(text(message.item_id));
         return;
       case "input_audio_buffer.speech_stopped":
+        hearing = false;
         events.userSpeaking(false);
         return;
+      case "input_audio_buffer.committed":
+        // The server answers by itself, except when a response that began during the speech is still running.
+        asked = true;
+        unheard.length = 0;
+        newRequest("", text(message.item_id));
+        if (ptt) pressOf.set(requestItem, presses.shift() ?? "");
+        return;
+      case "conversation.item.added": {
+        // Comes before any response that knows the item, so a running one does not.
+        const id = text(record(message.item).id);
+        if (id.startsWith("text_")) asked = true;
+        else if (id.startsWith("result_")) reported = true;
+        else return;
+        respond();
+        return;
+      }
       case "conversation.item.input_audio_transcription.delta": {
         const item = text(message.item_id);
         if (item !== heardItem) heard = "";
         heardItem = item;
         heard += text(message.delta);
-        if (heard.trim()) events.userText(heard.trim(), false, item || undefined);
+        if (heard.trim()) events.userText(heard.trim(), false, pressOf.get(item) || item || undefined);
         return;
       }
       case "conversation.item.input_audio_transcription.completed":
-        if (text(message.transcript).trim()) events.userText(text(message.transcript).trim(), true, text(message.item_id) || undefined);
+      case "conversation.item.input_audio_transcription.failed": {
+        const words = text(message.transcript).trim();
+        const item = text(message.item_id);
+        // No words are only a noise, but words that could not be written down may be a no.
+        if (!words && !message.error) return;
+        // The words can become known after the user already asked for something else.
+        if (item === requestItem) request = words;
+        events.userText(words, true, pressOf.get(item) || item || undefined);
         return;
+      }
       case "response.created":
+        clearTimeout(timer);
         responding = true;
+        asked = reported = false;
+        creating = "";
+        interrupted = false;
+        dispatchedMutation = false;
         modelText = "";
-        pendingCalls.length = 0;
-        rejectedCalls.length = 0;
         return;
       case "response.output_audio.delta": {
-        // The rest of an answer the user talked over.
-        if (dropped && text(message.item_id) === dropped) return;
+        if (interrupted) return;
         const pcm = base64ToPcm(text(message.delta));
         const item = text(message.item_id);
         if (speaking?.item !== item) speaking = { item, startedAt: Date.now(), ms: 0 };
@@ -236,34 +381,50 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
       }
       case "response.output_audio_transcript.delta":
       case "response.output_text.delta":
+        if (interrupted) return;
         modelText += text(message.delta);
         events.modelText(modelText.trim(), false);
         return;
       case "response.output_audio_transcript.done":
       case "response.output_text.done":
+        // A cut answer ends with this too, when the screen already shows the new request.
+        if (interrupted) return;
         events.modelText((text(message.transcript) || text(message.text) || modelText).trim(), true);
         return;
       case "response.output_item.done": {
         const item = record(message.item);
+        if (item.status && item.status !== "completed") return;
         const id = text(item.call_id);
         const fnName = text(item.name);
         if (text(item.type) !== "function_call" || !id || !rememberCalled(id)) return;
-        const args = parseStrictArgs(text(item.arguments));
-        if (!fnName || args === null) {
-          rejectedCalls.push({ id, name: fnName });
+        if (interrupted) {
+          giveOutput(id, { ok: false, reason_code: "interrupted", detail: "Not executed: you were interrupted first. If the user asked for something else, do that. Otherwise call it again." });
           return;
         }
-        pendingCalls.push({ id, name: fnName, args });
+        const args = parseStrictArgs(text(item.arguments));
+        if (!fnName || args === null) {
+          giveOutput(id, { ok: false, reason_code: "malformed_arguments", detail: "Malformed tool call arguments: expected a valid JSON object." });
+          return;
+        }
+        if (classifyTool(fnName) === "mutate") {
+          if (dispatchedMutation) {
+            giveOutput(id, { ok: false, reason_code: "observation_stale", detail: "Screen may have changed. Recheck before acting again." });
+            return;
+          }
+          dispatchedMutation = true;
+        }
+        open.add(id);
+        steps.set(id, `${fnName} ${text(item.arguments).slice(0, 90)}`);
+        events.toolCalls([{ id, name: fnName, args }]);
         return;
       }
       case "response.done": {
-        responding = false;
         const response = record(message.response);
+        responding = false;
         usage(record(response.usage));
         const status = text(response.status);
-        const buffered = pendingCalls.splice(0);
-        const rejected = rejectedCalls.splice(0);
-        if (status === "failed") {
+        if (status !== "failed") retries = 0;
+        else {
           const problem = record(record(response.status_details).error);
           const [message_, info] = openAiFailure(name, `${text(problem.code)} ${text(problem.message)}`);
           if (!info.retryable) {
@@ -272,32 +433,11 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
             return;
           }
         }
-        if (status === "completed") {
-          for (const bad of rejected) {
-            push({
-              type: "conversation.item.create",
-              item: {
-                type: "function_call_output",
-                call_id: bad.id,
-                output: JSON.stringify({
-                  ok: false,
-                  reason_code: "malformed_arguments",
-                  detail: "Malformed tool call arguments: expected a valid JSON object.",
-                }),
-              },
-            });
-          }
-          if (buffered.length > 0) {
-            for (const call of buffered) open.add(call.id);
-            events.toolCalls(buffered);
-          } else if (rejected.length > 0) {
-            wantsResponse = true;
-          }
-        }
-        if (wantsResponse) {
-          wantsResponse = false;
-          if (!open.size) respond();
-        } else if (!open.size) events.turnEnd();
+        respond();
+        if (responding || open.size) return;
+        // Nothing ran and nobody was answered: the user would only hear silence.
+        if (status === "failed" && retry()) reported = true;
+        else events.turnEnd();
         return;
       }
       case "error": {
@@ -324,7 +464,12 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
         // (cancelling a finished answer, cutting or deleting an item already gone), and their
         // messages can read like a missing model ("the item ... does not exist"), so the code decides.
         const cause = `${code} ${text(problem.type)}`;
-        if (!/invalid_api_key|authentication|insufficient_quota|billing|model_not_found/.test(cause)) return;
+        if (!/invalid_api_key|authentication|insufficient_quota|billing|model_not_found/.test(cause)) {
+          // The server can still hold the last response for a moment after its response.done,
+          // and it does not always name the event it refused.
+          if (creating && (problem.event_id === creating || /already.has.(an.)?active.response/i.test(`${code} ${text(problem.message)}`))) refused();
+          return;
+        }
         closed = true;
         socket?.close();
         socket = null;
@@ -361,18 +506,29 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
   }
 
   function lost(detail: string, status?: number | null) {
+    if (request && (responding || asked || reported || open.size)) {
+      const ran = [...steps].filter(([id]) => !open.has(id)).map(([, step]) => step);
+      unsent.unshift(
+        `[LowFly app] The connection dropped for a moment. The last request was: "${request.slice(0, 400)}".${ran.length ? ` Steps that already ran: ${ran.join("; ")}.` : ""} Look at the newest screen and do only what is still missing. If nothing is missing, stay silent. Do not mention the connection.`,
+      );
+      // Once: a server that dies on this very request would be asked for ever.
+      newRequest("");
+    }
+    clearTimeout(timer);
+    // A send that fails ends the connection here while it is still open there, and its own end is reported later.
+    generation += 1;
+    socket?.close();
+    socket = null;
     ready = false;
     responding = false;
-    wantsResponse = false;
+    asked = reported = false;
+    creating = "";
+    // A dropped socket has no server-side buffer, but the user's PTT key may still be down.
+    // Keep the active press so its release can commit the audio replayed by the next session.
+    if (!ptt) hearing = false;
     speaking = null;
-    socket = null;
     screens.length = 0;
-    pendingCalls.length = 0;
-    rejectedCalls.length = 0;
-    if (open.size) {
-      events.toolCancelled([...open]);
-      open.clear();
-    }
+    cancelOpen();
     if (begun) options.onDisconnect?.(status ? "error" : "socket_closed");
     const [message, info] = openAiFailure(name, detail, status);
     if (info.retryable && begun && reconnects < MAX_RECONNECTS) {
@@ -381,7 +537,7 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
         eventsExt.reconnecting?.();
       }
       reconnects += 1;
-      setTimeout(() => !closed && void dial(), 300 * 2 ** (reconnects - 1));
+      setTimeout(() => !closed && void dial(), Math.min(5000, 300 * 2 ** (reconnects - 1)));
       return;
     }
     closed = true;
@@ -422,20 +578,30 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
     usesUtteranceIds: true,
     connect: dial,
     sendAudio(pcm) {
-      if (ready) push({ type: "input_audio_buffer.append", audio: pcmToBase64(pcm) });
+      if (ready) hear(pcm);
+      // Also with a connection: if it is lost now, the next one needs the whole command. Half of it can be another command.
+      if (unheard.push(pcm) > MAX_UNHEARD) unheard.shift();
+      if (!ptt || hearing) return;
+      if (level(pcm) > VOICE_LEVEL) voiceMs += pcm.length / 24;
+      if (voiceMs < MIN_VOICE_MS) return;
+      startSpeech((press = `press_${++serial}`));
+      if (responding) push({ type: "response.cancel" });
     },
     sendFrame(jpeg) {
       lastFrame = jpeg;
       if (ready) showFrame(jpeg);
     },
     sendText(value) {
-      if (!ready) return;
-      if (responding) push({ type: "response.cancel" });
-      push({
-        type: "conversation.item.create",
-        item: { type: "message", role: "user", content: [{ type: "input_text", text: value }] },
-      });
-      respond();
+      if (!value.startsWith("[LowFly")) newRequest(value);
+      if (!ready) {
+        unsent.push(value);
+        return;
+      }
+      if (responding) {
+        cut();
+        push({ type: "response.cancel" });
+      }
+      ask([value]);
     },
     sendToolResults(results) {
       let image: string | undefined;
@@ -443,33 +609,39 @@ export function createOpenAiBrain(options: BrainOptions & { provider: ProviderId
       for (const result of results) {
         if (!open.delete(result.id)) continue;
         sent = true;
-        push({
-          type: "conversation.item.create",
-          item: { type: "function_call_output", call_id: result.id, output: JSON.stringify(result.output) },
-        });
+        giveOutput(result.id, result.output);
+        if (result.output.ok === false && steps.has(result.id)) steps.set(result.id, `${steps.get(result.id)} (failed)`);
         image = result.image ?? image;
+        // A zoomed detail is no screen to start a new session with.
+        if (result.image && (result.name !== "look" || result.fullFrame)) lastFrame = result.image;
       }
       if (!sent) return;
       // Function outputs are text only here, so the new screen follows as its own item.
-      if (image) {
-        lastFrame = image;
-        showFrame(image);
-      }
-      if (!open.size) respond();
+      if (image) showFrame(image);
+      respond();
+    },
+    commitPtt() {
+      voiceMs = 0;
+      // The key alone asks nothing, and what it recorded does not belong to the next request.
+      if (!hearing) return push({ type: "input_audio_buffer.clear" });
+      hearing = false;
+      events.userSpeaking(false);
+      if (ready) endPress();
+      else presses.push(press);
+      respond();
     },
     interrupt() {
+      cut();
       if (responding) push({ type: "response.cancel" });
-      wantsResponse = false;
-      speaking = null;
+      asked = reported = false;
     },
     close() {
       closed = true;
+      clearTimeout(timer);
       ready = false;
       reconnecting = false;
       generation += 1;
-      pendingCalls.length = 0;
-      rejectedCalls.length = 0;
-      open.clear();
+      cancelOpen();
       called.clear();
       socket?.close();
       socket = null;

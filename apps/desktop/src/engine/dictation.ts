@@ -21,6 +21,9 @@ const PROTECTED_RE =
 const GREETING_RE =
   /^((?:oi|ola|olá|bom dia|boa tarde|boa noite|prezado(?:a)?|caro(?:a)?|hi|hello|hey|dear|good morning|good afternoon|good evening|hola|buenos dias|buenos días|buenas tardes|buenas noches|estimado(?:a)?)[^,\n!.?:]{0,40}[,!:])[ \t]+(?=\S)/i;
 
+/** "Bom dia, Jo?o." The name belongs to the greeting. */
+const NAME_AFTER_GREETING_RE = /^([^\n]+,)\n\n(\p{Lu}[\p{L}'\u2019-]*(?: \p{Lu}[\p{L}'\u2019-]*){0,2}[,.!:])[ \t]+(?=\S)/u;
+
 const CLOSING_RE =
   /([.!?])[ \t]+((?:obrigad[oa]|atenciosamente|abra[cç]os?|grato|best regards|kind regards|regards|thanks|thank you|sincerely|cheers|saludos|gracias|atentamente)(?:\s+[A-Za-zÀ-ÿ]+)?[,!]?)/gi;
 
@@ -114,7 +117,7 @@ export function formatDictation(raw: string, style: DictationStyle): string {
   if (!base) return "";
 
   if (style === "email") {
-    base = base.replace(GREETING_RE, "$1\n\n");
+    base = base.replace(GREETING_RE, "$1\n\n").replace(NAME_AFTER_GREETING_RE, "$1 $2\n\n");
     base = base.replace(CLOSING_RE, "$1\n\n$2");
     const emailSegments = capitalizeSentences(splitProtected(base));
     const joined = emailSegments.map((s) => s.value).join("").trim();

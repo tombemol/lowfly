@@ -8,9 +8,9 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninit
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_LAYERED,
-    WS_EX_TRANSPARENT,
+    EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_VISIBLE,
 };
 use windows::core::BOOL;
 
@@ -80,7 +80,7 @@ pub(crate) fn hwnd(raw: isize) -> HWND {
     HWND(raw as *mut core::ffi::c_void)
 }
 
-fn class_name(h: HWND) -> String {
+pub(crate) fn class_name(h: HWND) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
     String::from_utf16_lossy(&buf[..n])
@@ -137,6 +137,21 @@ pub(crate) fn foreground_hwnd() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
 
+/// Whether a browser, Electron or WebView2 page is showing inside this window. Background tabs keep a hidden one.
+pub(crate) fn shows_web_page(parent: isize) -> bool {
+    unsafe extern "system" fn each(h: HWND, lparam: LPARAM) -> BOOL {
+        let found = unsafe { &mut *(lparam.0 as *mut bool) };
+        let shown = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0;
+        *found = shown && class_name(h) == "Chrome_RenderWidgetHostHWND";
+        BOOL::from(!*found)
+    }
+    let mut found = false;
+    unsafe {
+        let _ = EnumChildWindows(Some(hwnd(parent)), Some(each), LPARAM(&mut found as *mut _ as isize));
+    }
+    found
+}
+
 pub(crate) fn cursor_pos() -> Option<(i32, i32)> {
     let mut p = POINT::default();
     unsafe { GetCursorPos(&mut p) }.ok().map(|_| (p.x, p.y))
@@ -180,4 +195,36 @@ pub(crate) fn search_windows(point: Option<(i32, i32)>) -> Vec<TopWindow> {
     }
     out.truncate(8);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WNDCLASSW, WS_CHILD,
+    };
+    use windows::core::w;
+
+    #[test]
+    fn only_the_front_tab_counts_as_a_page() {
+        unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, msg, wp, lp) }
+        }
+        let page = w!("Chrome_RenderWidgetHostHWND");
+        // Message-only windows: nothing ever appears on screen.
+        let window = |style: WINDOW_STYLE, parent: HWND| unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), page, None, style, 0, 0, 1, 1, Some(parent), None, None, None).unwrap()
+        };
+        unsafe { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: page, ..Default::default() }) };
+        let top = window(WINDOW_STYLE(0), HWND_MESSAGE);
+        let shows = || shows_web_page(top.0 as isize);
+        assert!(!shows());
+        window(WS_CHILD, top);
+        assert!(!shows(), "a background tab is hidden");
+        window(WS_CHILD | WS_VISIBLE, top);
+        assert!(shows());
+        unsafe { DestroyWindow(top).unwrap() };
+    }
 }

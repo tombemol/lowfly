@@ -133,7 +133,7 @@ function cases(): Case[] {
     { clip: "05", screen: "store", want: /window\(.*close/ },
     { clip: "06", screen: "desktop", want: /system\(.*volume_/ },
     { clip: "07", screen: "desktop", want: /open_app\(.*spotify/i },
-    { clip: "08", screen: "desktop", want: /system\(.*play_pause/ },
+    { clip: "08", screen: "desktop", want: /system\(.*(play|pause)/ },
     { clip: "09", screen: "desktop", want: /says:.*gemini/i },
     { clip: "10", screen: "desktop", want: /youtube/i },
     { clip: "11", screen: "store", want: /scroll\(.*down|press_keys\(.*(down|space)/i },

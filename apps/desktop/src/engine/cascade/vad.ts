@@ -22,7 +22,7 @@ export interface VadOptions {
 
 export interface VadEvents {
   speaking(on: boolean): void;
-  utterance(pcm: Int16Array): void;
+  utterance(pcm: Int16Array, silenceMs?: number): void;
   /** Quiet for pauseMs. The same audio comes again in utterance() unless resume() comes first. */
   pause?(pcm: Int16Array): void;
   /** The user went on talking after a pause(). */
@@ -42,6 +42,8 @@ export interface Vad {
   /** Drop whatever is being collected (mute, session end). */
   reset(): void;
   readonly speaking: boolean;
+  /** How long it has been quiet since the last word of an utterance still open. */
+  readonly quietMs: number;
   readonly noiseFloor: number;
 }
 
@@ -144,6 +146,7 @@ export function createVad(events: VadEvents, options: VadOptions = {}): Vad {
   let sincePitch = 0;
   let quiet = 0;
   let paused = false;
+  let blip = false;
   const recent: number[] = [];
 
   function toIdle(): void {
@@ -154,6 +157,7 @@ export function createVad(events: VadEvents, options: VadOptions = {}): Vad {
     sincePitch = 0;
     quiet = 0;
     paused = false;
+    blip = false;
   }
 
   function audio(): Int16Array {
@@ -167,11 +171,12 @@ export function createVad(events: VadEvents, options: VadOptions = {}): Vad {
   function deliver(): void {
     const out = audio();
     const wasSpeech = state === "speech";
+    const silenceMs = quiet * FRAME_MS;
     toIdle();
     preRoll = [];
     if (wasSpeech) {
       events.speaking(false);
-      events.utterance(out);
+      events.utterance(out, silenceMs);
     }
   }
 
@@ -227,13 +232,19 @@ export function createVad(events: VadEvents, options: VadOptions = {}): Vad {
     if (loud && (state === "candidate" || tonal || sincePitch <= hissFrames || (zcr >= 0.02 && zcr <= 0.35))) {
       voiced++;
       if (tonal) pitched++;
-      quiet = 0;
-      if (paused) {
-        paused = false;
-        events.resume?.();
+      // One loud frame in a pause is a click: going on takes a second one.
+      if (paused && !blip) blip = true;
+      else {
+        blip = false;
+        quiet = 0;
+        if (paused) {
+          paused = false;
+          events.resume?.();
+        }
       }
     } else {
-      quiet++;
+      quiet += blip ? 2 : 1;
+      blip = false;
     }
 
     if (state === "candidate") {
@@ -303,6 +314,9 @@ export function createVad(events: VadEvents, options: VadOptions = {}): Vad {
     },
     get speaking(): boolean {
       return state === "speech";
+    },
+    get quietMs(): number {
+      return state === "speech" ? quiet * FRAME_MS : 0;
     },
     get noiseFloor(): number {
       return floor;

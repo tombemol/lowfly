@@ -52,7 +52,7 @@ function sessionRig(patch: Partial<AppConfig> = {}, actionResult: ActResult = ok
   };
   const engine = createEngineWith(deps);
   return {
-    engine, savedReports, recalls, memories, acts, results, brains,
+    engine, savedReports, recalls, memories, acts, results, brains, shell: deps.shell,
     get observes() { return observes; },
     emit(name: string, payload: unknown = null) { handlers.get(name)?.(payload as never); },
     setConfig(next: Partial<AppConfig>) { config = { ...config, ...next }; handlers.get("config-changed")?.(config as never); },
@@ -108,6 +108,119 @@ test("open_url stays unverified when the browser switches windows without provin
   assert.equal(verification.postcondition, "unknown");
   assert.equal(r.engine.getSnapshot().history?.at(-1)?.actions[0]?.status, "unverified");
   r.engine.stop();
+});
+
+test("a fused action sends its final frame once and verifies only a corroborated browser destination", async () => {
+  const r = sessionRig();
+  let calls = 0;
+  r.shell.actAndObserve = async (action, opts) => {
+    calls++;
+    assert.equal(action.kind, "open_url");
+    assert.equal(opts.quality, 72);
+    return { ...ok, changed: false, urlVerified: true, evidence: ["browser_url_verified"],
+      finalFrame: { jpeg: "fresh", width: 1, height: 1, monitor: 0, frameId: 42, changed: false } };
+  };
+  await r.start();
+  const before = r.observes;
+  const e = r.brains[0]!.events;
+  e.userText("mostre onde fica o site", true);
+  e.toolCalls([call("open", "open_url", { url: "https://example.org/" })]);
+  await tick();
+  assert.equal(calls, 1);
+  assert.equal(r.observes, before);
+  assert.equal(r.acts.length, 0);
+  const result = r.results[0]![0]!;
+  assert.equal(result.image, "fresh");
+  assert.deepEqual(result.output.verification.evidence, ["uia"]);
+  assert.equal(result.output.verification.postcondition, "met");
+  assert.equal(r.engine.getSnapshot().history?.at(-1)?.actions[0]?.status, "ok");
+  r.engine.stop();
+});
+
+test("fused capture failure never resubmits a potentially completed mutation", async () => {
+  const r = sessionRig();
+  let dispatched = 0;
+  r.shell.actAndObserve = async () => { dispatched++; throw Error("IPC disconnected"); };
+  await r.start();
+  r.brains[0]!.events.toolCalls([call("click", "click", { target: "OK" })]);
+  await tick();
+  assert.equal(dispatched, 1);
+  assert.equal(r.acts.length, 0);
+  assert.equal(r.results[0]![0]!.output.ok, false);
+  r.engine.stop();
+});
+
+const uia = { frameId: 88,
+  items: [{ id: 2, name: "Enviar", x: 555, y: 333, editable: false, role: "button" }] };
+
+test("a prefetched UIA click follows native confirmation and reports no label or transcript", async () => {
+  const r = sessionRig({ provider: "ollama", confirm: "ask" });
+  r.shell.snapshotUia = async () => uia;
+  r.shell.act = async (action) => {
+    r.acts.push(action);
+    return action.approved ? ok : { ...ok, ok: false, risk: { kind: "send", label: "Enviar", targetId: "document:42" } };
+  };
+  await r.start();
+  const b = r.brains[0]!;
+  b.events.userSpeaking(true);
+  b.onSpeechOnset!();
+  await tick();
+  assert.equal(b.canLocalReflex!("clica em Enviar"), true);
+  assert.equal(r.acts.length, 0);
+  b.events.userSpeaking(false);
+  b.events.userText("clica em Enviar", true);
+  assert.equal(b.onLocalReflex!("clica em Enviar"), true);
+  await tick();
+  const prompt = r.engine.getSnapshot().confirm!;
+  assert.equal(prompt.kind, "send");
+  assert.equal(r.acts.length, 1);
+  assert.deepEqual(r.acts[0], {kind:"click", id:2, frameId:88, target:"Enviar", x:555, y:333});
+  r.engine.answerConfirm(prompt.id, true);
+  await tick();
+  assert.equal(r.acts.length, 2);
+  assert.deepEqual(r.acts[1]!.approvedRisk, { kind: "send", label: "Enviar", targetId: "document:42" });
+  assert.equal(b.canLocalReflex!("clica em Enviar"), false);
+  r.engine.stop();
+  const report = r.savedReports[0]!;
+  assert.equal(report.totals.localCommands, 1);
+  for (const kind of ["uia_prefetched", "local_command", "voice_to_action", "confirmation_approved"]) {
+    assert.equal(report.events.filter(e => e.kind === kind).length, 1, kind);
+  }
+  assert.doesNotMatch(JSON.stringify(report), /Enviar|document:42/);
+});
+
+test("a late prefetch cannot target a new session or displace a newer utterance", async () => {
+  const r = sessionRig({ provider: "ollama" });
+  let resolveScan!: (frame: typeof uia) => void;
+  r.shell.snapshotUia = () => new Promise(resolve => { resolveScan = resolve; });
+  await r.start();
+  const b = r.brains[0]!;
+  b.onSpeechOnset!();
+  const old = resolveScan;
+  b.onSpeechOnset!();
+  old(uia);
+  await tick();
+  assert.equal(b.canLocalReflex!("clica em Enviar"), false);
+  r.engine.stop();
+  await r.start();
+  resolveScan(uia);
+  await tick();
+  assert.equal(r.brains.at(-1)!.canLocalReflex!("clica em Enviar"), false);
+  assert.equal(r.acts.length, 0);
+  r.engine.stop();
+});
+
+test("user profile shortcut uses only a single explicit GitHub field when memory is enabled", async () => {
+  for (const memoryEnabled of [false, true]) {
+    const r = sessionRig({ memoryEnabled, provider: "ollama" });
+    r.shell.vaultSummary = async () => ({ profileExcerpt: "GitHub: @example\nProjeto: github.com/other/repo" });
+    await r.start();
+    const b = r.brains[0]!;
+    assert.equal(b.onLocalReflex!("abre meu perfil do GitHub"), memoryEnabled);
+    await tick();
+    assert.deepEqual(r.acts, memoryEnabled ? [{ kind:"open_url", url:"https://github.com/example" }] : []);
+    r.engine.stop();
+  }
 });
 
 test("vault summary is included as data only and memory tools bypass desktop actions", async () => {

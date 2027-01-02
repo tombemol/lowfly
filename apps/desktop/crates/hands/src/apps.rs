@@ -1,6 +1,6 @@
 //! Installed apps: list, open (or focus when already open), and open links.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::channel;
@@ -267,7 +267,7 @@ fn read_catalogue() -> std::result::Result<Vec<Entry>, String> {
         for file in files {
             let Some(name) = file.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
             let id = file.to_string_lossy().into_owned();
-            let target = shell_item(&id).and_then(|item| link_target(&item));
+            let target = shortcut_target(&id);
             // Keep Start Menu / Desktop shortcuts as alternates instead of discarding them when AppsFolder shares the name.
             push_grouped_entry(&mut all, &mut by_key, Entry::new(name, id, target.as_deref()));
         }
@@ -317,6 +317,19 @@ fn link_target(item: &IShellItem) -> Option<String> {
     const TARGET: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25), pid: 2 };
     let item: IShellItem2 = windows::core::Interface::cast(item).ok()?;
     unsafe { item.GetString(&TARGET) }.ok().and_then(take_pwstr)
+}
+
+/// The shell takes 4 ms for each of hundreds of shortcuts, so it is asked only once about each. The catalogue is read
+/// again whenever an app is not found, and the person waits for that.
+fn shortcut_target(path: &str) -> Option<String> {
+    static KNOWN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(target) = known().get(path) {
+        return Some(target.clone());
+    }
+    let target = link_target(&shell_item(path)?)?;
+    known().insert(path.into(), target.clone());
+    Some(target)
 }
 
 fn known_folder(id: &GUID) -> Option<PathBuf> {
@@ -639,10 +652,11 @@ fn launch_target(entry: &Entry) -> String {
 /// The window to bring back for an app that runs already. The main one has the name of the app in its title;
 /// an app may also have small windows of its own, such as the friends list of Steam.
 fn main_window(entry: &Entry, open: Vec<WindowInfo>) -> Option<WindowInfo> {
-    // Their main window always has the name of the app. Launching again shows it when only others are open.
-    const NAMED: [&str; 2] = ["steam", "epic games launcher"];
+    // Their main window always has the name of the app. Launching again shows it when only others are open,
+    // such as a web app that runs in the process of its browser.
+    const NAMED: [&str; 4] = ["steam", "epic games launcher", "google chrome", "microsoft edge"];
     let mut owned: Vec<WindowInfo> = open.into_iter().filter(|window| owns(entry, window)).collect();
-    let named = |w: &WindowInfo| format!(" {} ", text::norm(&w.title)).contains(&format!(" {} ", entry.key));
+    let named = |w: &WindowInfo| text::has_words(&text::norm(&w.title), &entry.key);
     if let Some(index) = owned.iter().position(named) {
         return Some(owned.swap_remove(index));
     }
@@ -763,23 +777,24 @@ fn launch_one(candidate: &Entry, before: &HashSet<isize>, cancel: &Cancel) -> st
         }
         let windows = desktop::list();
         if let Some(window) = match_launched_window(candidate, pid, before, &windows) {
-            desktop::focus(window.hwnd).map_err(|e| {
-                LaunchAttemptError::Other(focus_error(
-                    e,
-                    &format!("{} abriu (janela pronta), mas o foco foi recusado", candidate.app.name),
-                ))
-            })?;
-            let ready = refreshed(window.clone());
-            if !ready.foreground {
-                return Err(LaunchAttemptError::Other(HandsError::Os(format!(
-                    "{ERR_FOCUS_DENIED}: {} abriu (janela pronta), mas não recebeu o foco.",
-                    candidate.app.name
-                ))));
-            }
-            return Ok((ready, LaunchState::Focused));
+            return bring_up(&candidate.app.name, window.clone()).map_err(LaunchAttemptError::Other);
         }
     }
     Err(LaunchAttemptError::Timeout { dispatched, pid })
+}
+
+/// Gives the keyboard to the window of an app that just opened.
+fn bring_up(name: &str, window: WindowInfo) -> Result<(WindowInfo, LaunchState)> {
+    // Opened, as asked, and Windows lets us do nothing else with it.
+    if window.elevated {
+        return Ok((window, LaunchState::WindowReady));
+    }
+    desktop::focus(window.hwnd).map_err(|e| focus_error(e, &format!("{name} abriu (janela pronta), mas o foco foi recusado")))?;
+    let ready = refreshed(window);
+    if !ready.foreground {
+        return Err(HandsError::Os(format!("{ERR_FOCUS_DENIED}: {name} abriu (janela pronta), mas não recebeu o foco.")));
+    }
+    Ok((ready, LaunchState::Focused))
 }
 
 fn launch(entry: &Entry, cancel: &Cancel) -> Result<(WindowInfo, LaunchState)> {
@@ -999,9 +1014,18 @@ mod tests {
         let main = main_window(&steam, vec![friends(), window("Steam", "steamwebhelper")]);
         assert_eq!(main.map(|w| w.title).as_deref(), Some("Steam"));
         assert!(main_window(&steam, vec![friends()]).is_none(), "launching again shows the main window");
+        let chrome = Entry::new("Google Chrome".into(), "Chrome".into(), Some(r"C:\Chrome\chrome.exe"));
+        assert!(main_window(&chrome, vec![window("WhatsApp", "chrome")]).is_none(), "a web app is not the browser");
         let all = entries();
         let explorer = all.iter().find(|e| e.app.name == "Explorador de Arquivos").unwrap();
         assert!(main_window(explorer, vec![window("Downloads", "explorer")]).is_some());
+    }
+
+    /// Task Manager takes these rights by itself, and then Windows ignores what we send it.
+    #[test]
+    fn an_app_that_runs_as_administrator_counts_as_opened() {
+        let window = WindowInfo { elevated: true, ..window("Gerenciador de Tarefas", "Taskmgr") };
+        assert!(matches!(bring_up("Gerenciador de Tarefas", window), Ok((_, LaunchState::WindowReady))));
     }
 
     #[test]

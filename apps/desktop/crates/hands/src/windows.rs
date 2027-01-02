@@ -328,17 +328,28 @@ pub(crate) fn score(query: &str, window: &WindowInfo, browser: Option<&str>) -> 
     } else {
         0
     };
-    by_title.max(by_process).max(combined)
+    let best = by_title.max(by_process).max(combined);
+    // Part of a word is no known app: "fecha a pasta" means the Explorer, never "Pasta1 - Excel".
+    let other_word = best < MatchPolicy::CLOSE.min_score
+        && text::alias(query).is_some_and(|a| !a.processes.is_empty() && !a.names.iter().any(|name| text::has_words(&title, name)));
+    if other_word { 0 } else { best }
 }
 
-fn scored_windows(query: &str, browser: Option<&str>) -> Vec<(u32, WindowInfo)> {
-    let mut scored: Vec<(u32, WindowInfo)> = list()
+/// Web apps run in the process of their browser, but only the browser itself has its name in the title.
+fn shows_its_program(window: &WindowInfo) -> bool {
+    let (title, process) = (text::norm(&window.title), text::norm(&window.process));
+    let names = text::ALIASES.iter().filter(|a| a.processes.contains(&process.as_str())).flat_map(|a| a.names);
+    names.copied().chain([process.as_str()]).any(|name| text::has_words(&title, name))
+}
+
+fn scored_windows(query: &str, browser: Option<&str>, open: Vec<WindowInfo>) -> Vec<(u32, WindowInfo)> {
+    let mut scored: Vec<(u32, WindowInfo)> = open
         .into_iter()
         .map(|window| (score(query, &window, browser), window))
         .filter(|(score, _)| *score > 0)
         .collect();
     // Stable: equal scores keep the front-to-back order.
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    scored.sort_by_key(|(score, window)| std::cmp::Reverse((*score, shows_its_program(window))));
     scored
 }
 
@@ -365,11 +376,20 @@ fn select_match(scored: Vec<(u32, WindowInfo)>, policy: MatchPolicy) -> std::res
 }
 
 pub(crate) fn find_with_browser(query: &str, browser: Option<&str>) -> Vec<WindowInfo> {
-    scored_windows(query, browser)
-        .into_iter()
-        .filter(|(score, _)| *score >= MatchPolicy::STANDARD.min_score)
-        .map(|(_, window)| window)
-        .collect()
+    matching(query, browser, list())
+}
+
+fn matching(query: &str, browser: Option<&str>, open: Vec<WindowInfo>) -> Vec<WindowInfo> {
+    let found = |query: &str| -> Vec<WindowInfo> {
+        scored_windows(query, browser, open.clone())
+            .into_iter()
+            .filter(|(score, _)| *score >= MatchPolicy::STANDARD.min_score)
+            .map(|(_, window)| window)
+            .collect()
+    };
+    let exact = found(query);
+    // What opens by a slip of speech recognition must also close by it: "uatsap", "vs cold".
+    if exact.is_empty() { text::heard(query).map(found).unwrap_or_default() } else { exact }
 }
 
 /// Windows that match a title or program name above the minimum score threshold, best first.
@@ -391,7 +411,7 @@ pub fn find_checked(query: &str, for_close: bool) -> std::result::Result<WindowI
     }
     let browser = text::is_browser(&query).then(crate::apps::browser_process).flatten();
     let policy = if for_close { MatchPolicy::CLOSE } else { MatchPolicy::STANDARD };
-    select_match(scored_windows(&query, browser.as_deref()), policy)
+    select_match(scored_windows(&query, browser.as_deref(), list()), policy)
 }
 
 // ---------------------------------------------------------------------------------------------- acting
@@ -589,7 +609,8 @@ pub fn close_verified(hwnd: isize, timeout: Duration) -> Result<CloseOutcome> {
     let hide_grace = timeout.min(TRAY_HIDE_GRACE);
     let mut hidden_since: Option<Instant> = None;
     loop {
-        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        // A closed Store app is cloaked at once, but its frame stays, and still counts as visible, for a while.
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || is_cloaked(hwnd) {
             return Ok(CloseOutcome::Closed);
         }
         if let Some((dialog_hwnd, dialog_title)) = detect_save_dialog(hwnd, target_pid, &before_popups) {
@@ -778,6 +799,32 @@ mod tests {
         assert!(get("zap", &whatsapp) > 90);
         assert_eq!(get("spotify", &chrome), 0);
         assert!(get("chrome", &chrome) > get("chrome", &window("chrome tips - Bloco de Notas", "Notepad")));
+    }
+
+    #[test]
+    fn a_known_app_is_never_part_of_another_word() {
+        let get = |query: &str, title: &str, process: &str| score(query, &window(title, process), None);
+        assert_eq!(get("pasta", "Pasta1 - Excel", "EXCEL"), 0);
+        assert_eq!(get("opera", "Operação Lava Jato - Google Chrome", "chrome"), 0);
+        assert!(get("excel", "Pasta1 - Excel", "EXCEL") > 90);
+        assert!(get("mine", "Minecraft 1.20.4 - Singleplayer", "javaw") > 0, "a nickname of the app in the title");
+        assert!(get("relat", "Relatório.docx - Word", "WINWORD") > 0, "other names may be said in part");
+    }
+
+    #[test]
+    fn a_browser_wins_over_the_web_apps_in_its_process() {
+        for said in ["chrome", "navegador"] {
+            let open = vec![window("WhatsApp", "chrome"), window("Nova guia - Google Chrome", "chrome")];
+            assert_eq!(matching(said, Some("chrome"), open)[0].title, "Nova guia - Google Chrome", "{said}");
+        }
+    }
+
+    #[test]
+    fn slips_of_speech_recognition_still_find_the_window() {
+        for (said, process) in [("uatsap", "WhatsApp.Root"), ("vs cold", "Code")] {
+            let open = vec![window("WhatsApp", "WhatsApp.Root"), window("main.rs - x - Visual Studio Code", "Code")];
+            assert_eq!(matching(said, None, open).first().map(|w| w.process.as_str()), Some(process), "{said}");
+        }
     }
 
     #[test]

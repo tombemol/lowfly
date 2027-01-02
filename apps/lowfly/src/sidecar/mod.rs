@@ -273,7 +273,6 @@ pub fn runtime_dirs() -> Vec<PathBuf> {
     {
         directories.push(PathBuf::from(value));
     }
-    directories.push(PathBuf::from(r"E:\lowfly-runtime"));
     if let Some(config) = crate::config::default_config_dir() {
         directories.push(config.join("runtime"));
         if let Some(parent) = config.parent() {

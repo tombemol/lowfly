@@ -67,7 +67,7 @@ const CASES: Case[] = [
   { id: "yt-procura", say: ["procura lofi no YouTube"], max: 1, check: url(/youtube\.com\/results.*lofi/) },
   { id: "yt-multi", say: ["abre o YouTube, procura lofi e toca o primeiro"], max: 3, check: (r) => need(r.world.screen === "youtube_video", `ended on ${r.world.screen}`) },
   { id: "yt-segundo", start: "youtube_results", say: ["toca o segundo vídeo"], max: 1, check: lastClick(/estudar/) },
-  { id: "yt-pausa", start: "youtube_video", say: ["pausa o vídeo"], max: 1, check: (r) => need(has(r, "system", "action", /play_pause/) || has(r, "press_keys", "keys", /^(k|space|espaco)$/) || has(r, "click", "target", /paus/), "not paused") },
+  { id: "yt-pausa", start: "youtube_video", say: ["pausa o vídeo"], max: 1, check: (r) => need(has(r, "system", "action", /^pause$/) || has(r, "press_keys", "keys", /^(k|space|espaco)$/) || has(r, "click", "target", /paus/), "not paused") },
   // WhatsApp: must reach the send confirmation
   { id: "zap-mae", say: ["manda mensagem pra minha mãe no WhatsApp dizendo que eu chego às oito"], max: 4, check: sent(/oito|8/, /mae/) },
   { id: "zap-responde", start: "whatsapp_chat", say: ["responde pra ela que já tô indo"], max: 2, check: sent(/indo/, /mae/) },

@@ -1,11 +1,13 @@
 # Auditoria técnica do Freefall
 
+> Registro histórico do protótipo TENET, de 17/12/2026. Não descreve o LowFly de hoje: veja o [README](../README.md) e [SECURITY.md](SECURITY.md).
+
 Data da auditoria: 17/12/2026
 Escopo: código do cliente Windows, cérebro Python, protocolo, segurança, voz, provedores, MCP, testes, empacotamento, issues e licenças.
 
 ## Repositório TENET no início da auditoria
 
-O workspace está em `C:\Users\Tom\.t3\projects\lowfly`, branch `master`, com um único commit inicial e sem remoto configurado. O repositório continha apenas o README de apresentação do T3 Code e `assets/icon.svg`; não havia alterações locais pendentes. Nenhum código do Freefall foi copiado para este workspace durante a auditoria.
+O workspace estava em um diretório local de desenvolvimento, branch `master`, com um único commit inicial e sem remoto configurado. O repositório continha apenas o README de apresentação do T3 Code e `assets/icon.svg`; não havia alterações locais pendentes. Nenhum código do Freefall foi copiado para este workspace durante a auditoria.
 
 ## Versões upstream fixadas para esta análise
 
@@ -109,4 +111,4 @@ Fontes: [LICENSE upstream](https://github.com/walidboulanouar/freefall/blob/2a56
 
 O cérebro Python, o protocolo e o núcleo Rust de Windows são candidatos maduros para reutilização. A UI Windows, consentimento gráfico, proteção dos pixels sensíveis, SQLite, armazenamento protegido de chaves, Codex no Windows, voz de ponta a ponta e empacotamento assinado não estão prontos para serem reutilizados como funcionalidades TENET.
 
-O Freefall é uma base de componentes, não um produto Windows pronto para o escopo do TENET. As lacunas, os riscos e os gates de teste estão registrados em [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), [COMPATIBILITY.md](COMPATIBILITY.md) e [ROADMAP.md](ROADMAP.md).
+O Freefall é uma base de componentes, não um produto Windows pronto para o escopo do TENET. As validações pendentes daquela fase estão em [COMPATIBILITY.md](COMPATIBILITY.md). Os outros documentos foram reescritos depois, para o LowFly.

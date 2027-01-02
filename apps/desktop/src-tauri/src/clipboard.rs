@@ -57,32 +57,18 @@ pub async fn clipboard_write(text: String) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-pub fn dictate_insert(text: String, paste: bool, expected_hwnd: Option<isize>) -> DictateResult {
+#[tauri::command(async)]
+pub async fn dictate_insert(text: String, paste: bool, expected_hwnd: Option<isize>) -> DictateResult {
     #[cfg(feature = "native")]
     {
-        let focused_window = lowfly_hands::windows::foreground().map(|w| w.title);
-        if text.is_empty() {
-            return DictateResult {
-                ok: true,
-                inserted: false,
-                focused_window,
-                reason: Some("empty".into()),
-            };
-        }
-        let Some(expected_hwnd) = expected_hwnd.filter(|hwnd| *hwnd > 0) else {
-            return DictateResult {
+        tauri::async_runtime::spawn_blocking(move || dictate_insert_blocking(text, paste, expected_hwnd))
+            .await
+            .unwrap_or(DictateResult {
                 ok: false,
                 inserted: false,
-                focused_window,
-                reason: Some("no_target".into()),
-            };
-        };
-        let cancel = lowfly_hands::Cancel::default();
-        match lowfly_hands::input::inject_text_verified(&text, paste, Some(expected_hwnd), &cancel) {
-            Ok(()) => DictateResult { ok: true, inserted: true, focused_window, reason: None },
-            Err(err) => DictateResult { ok: false, inserted: false, focused_window, reason: Some(err.to_string()) },
-        }
+                focused_window: None,
+                reason: Some("blocking task failed".into()),
+            })
     }
     #[cfg(not(feature = "native"))]
     {
@@ -96,6 +82,22 @@ pub fn dictate_insert(text: String, paste: bool, expected_hwnd: Option<isize>) -
     }
 }
 
+#[cfg(feature = "native")]
+fn dictate_insert_blocking(text: String, paste: bool, expected_hwnd: Option<isize>) -> DictateResult {
+    let focused_window = lowfly_hands::windows::foreground().map(|w| w.title);
+    if text.is_empty() {
+        return DictateResult { ok: true, inserted: false, focused_window, reason: Some("empty".into()) };
+    }
+    let Some(expected_hwnd) = expected_hwnd.filter(|hwnd| *hwnd > 0) else {
+        return DictateResult { ok: false, inserted: false, focused_window, reason: Some("no_target".into()) };
+    };
+    let cancel = lowfly_hands::Cancel::default();
+    match lowfly_hands::input::inject_text_verified(&text, paste, Some(expected_hwnd), &cancel) {
+        Ok(()) => DictateResult { ok: true, inserted: true, focused_window, reason: None },
+        Err(err) => DictateResult { ok: false, inserted: false, focused_window, reason: Some(err.to_string()) },
+    }
+}
+
 #[tauri::command]
 pub fn foreground_hwnd() -> isize {
     #[cfg(feature = "native")]
@@ -105,5 +107,17 @@ pub fn foreground_hwnd() -> isize {
     #[cfg(not(feature = "native"))]
     {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+
+    #[test]
+    fn dictate_insert_returns_a_future() {
+        fn assert_future<T: Future<Output = DictateResult>>(_: T) {}
+        assert_future(dictate_insert(String::new(), false, None));
     }
 }

@@ -101,14 +101,6 @@ pub(crate) fn normalize_ocr_label(label: &str) -> Option<(String, String)> {
             }
             normalized.push(ch);
             separator = false;
-        } else if ch == '_' || ch == '-' {
-            if !normalized.is_empty() {
-                separator = true;
-            }
-        } else if ch.is_whitespace() || ch.is_ascii_punctuation() {
-            if !normalized.is_empty() {
-                separator = true;
-            }
         } else if !normalized.is_empty() {
             separator = true;
         }

@@ -1,7 +1,8 @@
 // The real OpenAI brain and the real session engine against a strict local Realtime server.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import { createOpenAiBrain } from "../src/engine/openai.ts";
+import { level } from "../src/engine/pcm.ts";
 import { createEngineWith, type Deps } from "../src/engine/session.ts";
 import { CATALOG } from "../src/providers/catalog.ts";
 import { TOOLS } from "../src/engine/tools.ts";
@@ -17,6 +18,12 @@ async function until(check: () => boolean, label: string, ms = 3000) {
     await tick(5);
   }
 }
+
+/** A failed test skips its own end(), and an open server would keep the whole run waiting. */
+const running = new Set<() => Promise<void>>();
+afterEach(async () => {
+  for (const end of running) await end();
+});
 
 /** The brain alone, wired to the fake server over a real socket. */
 async function rig(options: FakeOptions & { key?: string; model?: string } = {}) {
@@ -48,6 +55,13 @@ async function rig(options: FakeOptions & { key?: string; model?: string } = {})
     net,
     config: { ...DEFAULT_CONFIG, provider: "openai" },
   });
+  const end = async () => {
+    running.delete(end);
+    brain.close();
+    net.closeAll();
+    await fake.close();
+  };
+  running.add(end);
   return {
     fake,
     brain,
@@ -59,11 +73,7 @@ async function rig(options: FakeOptions & { key?: string; model?: string } = {})
       return audio;
     },
     of: (type: string) => fake.received.filter((event) => event.type === type),
-    async end() {
-      brain.close();
-      net.closeAll();
-      await fake.close();
-    },
+    end,
   };
 }
 
@@ -147,9 +157,11 @@ test("typed text while the model speaks cancels first and never doubles a respon
   await r.fake.hear("fala bastante");
   await until(() => r.audio >= 2, "audio started");
   r.brain.sendText("abre o bloco de notas");
+  const from = r.seen.length;
   await until(() => r.seen.includes("modelText:Feito.:true"), "answer to the typed text");
   await r.fake.idle();
   assert.deepEqual(r.fake.errors, []);
+  assert.deepEqual(r.seen.slice(from).filter((event) => event.includes("resposta")), [], "the cut answer does not come back under the new request");
   await r.end();
 });
 
@@ -243,13 +255,107 @@ test("an abrupt close reconnects, cancels the open tool call and shows the scree
   await until(() => r.calls.length === 1, "tool call");
   r.fake.drop();
   await until(() => r.fake.connections === 2 && r.of("session.update").length === 2, "reconnect");
-  await until(() => r.fake.conversation().length === 1, "screen sent again");
+  await until(() => r.fake.conversation().length > 0, "screen sent again");
+  assert.equal((r.fake.conversation()[0]!.content as Json[])[0]!.type, "input_image");
   assert.ok(r.seen.includes("toolCancelled"));
   // A late result for the lost call must not reach the new session.
   r.brain.sendToolResults([{ id: r.calls[0]!.id, name: "click", output: { ok: true } }]);
   await tick();
   assert.deepEqual(r.fake.errors, []);
   assert.equal(r.failures.length, 0);
+  await r.end();
+});
+
+test("after a lost connection the new session sees the whole screen, not the detail looked at last", async () => {
+  const r = await rig();
+  await r.brain.connect();
+  await until(() => r.seen.includes("ready"), "ready");
+  r.brain.sendFrame("AAAA");
+  r.fake.plan({ call: { name: "look", args: { region: "right" } } }, { say: "Vejo o botão." });
+  await r.fake.hear("o que tem ali na direita");
+  await until(() => r.calls.length === 1, "tool call");
+  r.brain.sendToolResults([{ id: r.calls[0]!.id, name: "look", output: { ok: true }, image: "BBBB", fullFrame: false }]);
+  await until(() => r.seen.includes("modelText:Vejo o botão.:true"), "the answer");
+  r.fake.drop();
+  await until(() => r.fake.connections === 2 && r.fake.conversation().length > 0, "screen sent again");
+  assert.match(String((r.fake.conversation()[0]!.content as Json[])[0]!.image_url), /AAAA$/);
+  await r.end();
+});
+
+const textsOf = (fake: FakeOpenAi) =>
+  fake
+    .conversation()
+    .flatMap((item) => (item.role === "user" ? (item.content as Json[]) : []))
+    .filter((part) => part.type === "input_text")
+    .map((part) => String(part.text));
+
+test("text typed while the connection is down is answered when it is back", async () => {
+  const r = await rig();
+  await r.brain.connect();
+  await until(() => r.seen.includes("ready"), "ready");
+  r.fake.drop();
+  await until(() => r.seen.includes("reconnecting"), "reconnecting");
+  r.brain.sendText("abre a steam");
+  r.fake.plan({ say: "Abrindo." });
+  await until(() => r.seen.includes("modelText:Abrindo.:true"), "the answer");
+  assert.deepEqual(textsOf(r.fake), ["abre a steam"]);
+  assert.deepEqual(r.fake.errors, []);
+  await r.end();
+});
+
+test("a connection lost in the middle of a task: the new session is told what is left, once", async () => {
+  const r = await rig();
+  await r.brain.connect();
+  await until(() => r.seen.includes("ready"), "ready");
+  r.fake.plan({ call: { name: "open_app", args: { name: "Word" } } }, { say: "Agora vou escrever no documento", chunks: 400 });
+  await r.fake.hear("abre o word e escreve oi");
+  await until(() => r.calls.length === 1, "tool call");
+  r.brain.sendToolResults([{ id: r.calls[0]!.id, name: "open_app", output: { ok: true } }]);
+  await until(() => r.audio > 2, "the follow-up");
+  r.fake.plan({ say: "Continuando a tarefa", chunks: 400 });
+  r.fake.drop();
+  await until(() => r.fake.connections === 2 && textsOf(r.fake).length === 1, "the new session knows");
+  assert.match(textsOf(r.fake)[0]!, /"abre o word e escreve oi".*open_app/);
+  await until(() => r.seen.some((event) => event.startsWith("modelText:Continuando")), "it goes on");
+  // A server that dies on this very request must not be asked for ever.
+  r.fake.drop();
+  await until(() => r.fake.connections === 3 && r.of("session.update").length === 3, "third session");
+  await tick(60);
+  assert.deepEqual(textsOf(r.fake), []);
+  await r.end();
+});
+
+test("a connection lost with nothing left to do starts no answer", async () => {
+  const r = await rig();
+  await r.brain.connect();
+  await until(() => r.seen.includes("ready"), "ready");
+  r.fake.says("abre a steam");
+  r.brain.sendAudio(new Int16Array(14400).fill(4000));
+  r.brain.sendAudio(new Int16Array(14400));
+  await until(() => r.seen.includes("turnEnd"), "turn end");
+  r.fake.drop();
+  await until(() => r.fake.connections === 2 && r.of("session.update").length === 2, "new session");
+  await tick(60);
+  assert.equal(r.of("response.create").length, 0);
+  assert.deepEqual(r.fake.conversation(), [], "what was answered is not said again");
+  await r.end();
+});
+
+test("a request whose words are not known yet never brings back an older one", async () => {
+  const r = await rig();
+  await r.brain.connect();
+  await until(() => r.seen.includes("ready"), "ready");
+  await r.fake.hear("apaga o arquivo");
+  await until(() => r.seen.includes("turnEnd"), "turn end");
+  // The next words are in, and the connection dies before they are written down.
+  r.fake.emit({ type: "input_audio_buffer.speech_started", item_id: "item_next", audio_start_ms: 1 });
+  r.fake.emit({ type: "input_audio_buffer.speech_stopped", item_id: "item_next", audio_end_ms: 2 });
+  r.fake.emit({ type: "input_audio_buffer.committed", item_id: "item_next", previous_item_id: null });
+  await tick();
+  r.fake.drop();
+  await until(() => r.fake.connections === 2 && r.of("session.update").length === 2, "new session");
+  await tick(60);
+  assert.deepEqual(textsOf(r.fake), []);
   await r.end();
 });
 
@@ -266,20 +372,25 @@ test("the 60 minute limit opens a new session without bothering the user", async
   await r.end();
 });
 
-test("the whole engine: voice command, real tool layer, screen back, answer played", async () => {
-  const fake: FakeOpenAi = await startFakeOpenAi();
+/** The real session around the real brain. actMs: how long the hands need for an action. risky: they ask first. */
+async function engineRig(actMs = 0, extra: Partial<AppConfig> = {}, risky = false) {
+  const fake = await startFakeOpenAi();
   const net = socketNet({ openai: "sk-test" });
-  const config: AppConfig = { ...DEFAULT_CONFIG, onboarded: true, provider: "openai" };
+  const config: AppConfig = { ...DEFAULT_CONFIG, onboarded: true, provider: "openai", ...extra };
   const acts: Action[] = [];
+  const shellEvents = new Map<string, (payload: unknown) => void>();
   let played = 0;
-  let micChunk: ((pcm: Int16Array, loudness: number) => void) | null = null;
+  let mic: ((pcm: Int16Array, loudness: number) => void) | null = null;
   const deps: Deps = {
     shell: {
       configGet: async () => config,
       desktopContext: async () => ({ foreground: null, windows: [], monitor: { width: 1920, height: 1080, scale: 1 }, monitorCount: 1, browser: "Edge", localTime: "agora" }),
       observe: async () => ({ jpeg: "anBn", width: 1600, height: 900, monitor: 0, changed: true }),
       act: async (action: Action) => {
+        if (risky && !(action as { approved?: unknown }).approved)
+          return { ok: false, detail: "needs a yes", yielded: false, changed: false, ms: 1, risk: { kind: "delete", label: "Excluir" } };
         acts.push(action);
+        await tick(actMs);
         return { ok: true, detail: "done", yielded: false, changed: true, ms: 5 };
       },
       actCancel: async () => {},
@@ -287,38 +398,251 @@ test("the whole engine: voice command, real tool layer, screen back, answer play
       engineState: async () => {},
       log: async () => {},
     } as unknown as Deps["shell"],
-    on: (async () => () => {}) as Deps["on"],
+    on: (async (name: string, handler: (payload: unknown) => void) => {
+      shellEvents.set(name, handler);
+      return () => {};
+    }) as unknown as Deps["on"],
     net,
     openMic: async (_device, rate, onChunk) => {
       assert.equal(rate, 24000);
-      micChunk = onChunk;
+      mic = onChunk;
       return { close() {} } as Awaited<ReturnType<Deps["openMic"]>>;
     },
-    createPlayer: () => ({ enqueue: () => void (played += 1), speak: () => {}, clear: () => {}, level: () => 0, chime: () => {}, playing: false, speakingLocally: false, onIdle: () => {} }),
+    createPlayer: () => ({ enqueue: () => void (played += 1), playedMs: () => 100, speak: () => true, clear: () => {}, level: () => 0, chime: () => {}, playing: false, speakingLocally: false, onIdle: () => {} }),
     createBrain: (options) => createOpenAiBrain({ ...options, endpoint: fake.url }),
   };
   const engine = createEngineWith(deps);
-  try {
-    await engine.start();
-    await until(() => fake.received.some((event) => event.type === "session.update") && micChunk !== null, "session up");
-    await tick(50);
-    assert.deepEqual(fake.errors, [], "the real prompt and the real tool list are accepted");
-    micChunk!(new Int16Array(2400), 0.2);
-    fake.plan({ call: { name: "open_app", args: { name: "Calculadora" } } }, { say: "Abri a calculadora." });
-    await fake.hear("abre a calculadora");
-    await until(() => acts.length >= 1, "the hands acted");
-    await until(() => played >= 2, "the answer was played", 6000);
-    await fake.idle();
-    assert.deepEqual(fake.errors, []);
-    assert.ok(fake.received.some((event) => event.type === "input_audio_buffer.append"));
-    const kinds = fake.conversation().map((item) => String(item.type));
-    assert.ok(kinds.includes("function_call_output"));
-    assert.equal(engine.getSnapshot().error ?? null, null);
-  } finally {
+  const end = async () => {
+    running.delete(end);
     engine.stop();
     net.closeAll();
     await fake.close();
+  };
+  running.add(end);
+  await engine.start();
+  await until(() => fake.received.some((event) => event.type === "session.update") && mic !== null, "session up");
+  await tick(50);
+  return {
+    fake,
+    engine,
+    acts,
+    end,
+    get played() {
+      return played;
+    },
+    fire: (name: string) => shellEvents.get(name)!(undefined),
+    /** The microphone for this long, in the app's 40 ms chunks: a voice, or silence. */
+    mic(ms: number, loud = true) {
+      for (let at = 0; at < ms; at += 40) {
+        const pcm = new Int16Array(960).fill(loud ? 4000 : 0);
+        mic!(pcm, level(pcm));
+      }
+    },
+    of: (type: string) => fake.received.filter((event) => event.type === type),
+    /** How many spoken requests the conversation has. */
+    spoken: () => fake.conversation().filter((item) => JSON.stringify(item.content ?? "").includes("input_audio")).length,
+    kinds: () => fake.conversation().map((item) => `${String(item.type)}${item.role ? `:${String(item.role)}` : ""}`),
+  };
+}
+
+test("the whole engine: voice command, real tool layer, screen back, answer played", async () => {
+  const r = await engineRig();
+  assert.deepEqual(r.fake.errors, [], "the real prompt and the real tool list are accepted");
+  r.mic(40, false);
+  r.fake.plan({ call: { name: "open_app", args: { name: "Calculadora" } } }, { say: "Abri a calculadora." });
+  await r.fake.hear("abre a calculadora");
+  await until(() => r.acts.length >= 1, "the hands acted");
+  await until(() => r.played >= 2, "the answer was played", 6000);
+  await r.fake.idle();
+  assert.deepEqual(r.fake.errors, []);
+  assert.equal(r.of("input_audio_buffer.append").length, 1);
+  assert.ok(r.kinds().includes("function_call_output"));
+  assert.equal(r.engine.getSnapshot().error ?? null, null);
+  await r.end();
+});
+
+test("the whole engine: words said before the response of a running action ends cancel nothing", async () => {
+  const r = await engineRig(150);
+  r.fake.plan(
+    { call: { name: "open_app", args: { name: "Word" } }, tailMs: 600 },
+    { say: "Quando terminar eu aviso você", chunks: 60 },
+    { say: "Pronto, o Word está aberto." },
+  );
+  await r.fake.hear("abre o word");
+  await until(() => r.acts.length === 1, "the hands act");
+  await r.fake.hear("me avisa quando abrir");
+  await until(() => r.fake.conversation().some((item) => JSON.stringify(item.content ?? "").includes("o Word está aberto")), "the follow-up");
+  await r.fake.idle();
+  assert.equal(r.of("response.cancel").length, 0, "the answer to the new words is not cut");
+  assert.equal(r.kinds().filter((kind) => kind === "function_call_output").length, 1);
+  assert.deepEqual(textsOf(r.fake), []);
+  assert.equal(r.acts.length, 1);
+  assert.deepEqual(r.fake.errors, []);
+  await r.end();
+});
+
+test("the whole engine: a second command said while the first one runs is answered, with one response", async () => {
+  const r = await engineRig(100);
+  r.fake.plan({ call: { name: "open_app", args: { name: "Word" } } }, { say: "Abri o Word. São três horas.", tailMs: 600 });
+  await r.fake.hear("abre o word");
+  await until(() => r.acts.length === 1, "the hands act");
+  await r.fake.hear("e me diz as horas", 500);
+  await until(() => r.played >= 2, "the answer");
+  await r.fake.idle();
+  await tick(60);
+  assert.deepEqual(r.kinds().slice(-2), ["message:user", "message:assistant"], "the answer comes after the second command");
+  assert.equal(r.of("response.create").length, 0, "the server's own answer already knows the result");
+  assert.deepEqual(r.fake.errors, []);
+  await r.end();
+});
+
+test("the whole engine: a connection lost while the hands work", async () => {
+  const r = await engineRig(900);
+  r.fake.plan({ call: { name: "open_app", args: { name: "Word" } } }, { say: "Um momento", chunks: 300 }, { say: "Tudo pronto." });
+  await r.fake.hear("abre o word");
+  await until(() => r.acts.length === 1, "the hands act");
+  r.fake.drop();
+  await until(() => r.fake.conversation().some((item) => JSON.stringify(item.content ?? "").includes("Tudo pronto")), "the new session ends the task", 5000);
+  const [left, outcome] = textsOf(r.fake);
+  assert.match(left!, /The last request was: "abre o word"/);
+  assert.match(outcome!, /open_app: done/);
+  assert.equal(r.acts.length, 1, "the action is not repeated");
+  assert.deepEqual(r.fake.errors, []);
+  await r.end();
+});
+
+for (const captureMode of ["vad", "ptt"] as const)
+  for (const before of [0, 400, 800])
+    test(`the whole engine: a command is answered whole when the connection is replaced after ${before} of its 800 ms (${captureMode})`, async () => {
+      const r = await engineRig(0, { captureMode });
+      const key = (name: string) => void (captureMode === "ptt" && r.fire(name));
+      r.fake.plan({ say: "Oi." }, { say: "Abrindo." });
+      r.engine.sendText("apaga a foto");
+      await until(() => r.played >= 2, "the request before it is done");
+      await r.fake.idle();
+      await tick(60);
+      r.fake.says("não apaga, abre o arquivo");
+      key("ptt-down");
+      r.mic(before);
+      if (before) await until(() => r.of("input_audio_buffer.append").length === before / 40, "the first words are out");
+      if (before === 800) key("ptt-up");
+      r.fake.drop();
+      await until(() => r.engine.getSnapshot().reconnecting === true, "the connection is gone");
+      r.mic(800 - before);
+      r.mic(600, false);
+      if (before < 800) key("ptt-up");
+      await until(() => r.played >= 4, "the answer");
+      assert.equal(r.spoken(), 1);
+      assert.deepEqual(textsOf(r.fake), [], "the request before it stays done");
+      const second = r.fake.received.slice(r.fake.received.findLastIndex((event) => event.type === "session.update"));
+      const sound = Buffer.concat(second.filter((event) => event.type === "input_audio_buffer.append").map((event) => Buffer.from(String(event.audio), "base64")));
+      assert.equal(sound.filter((byte) => byte > 0).length / 48, 800, "half a command can be another command");
+      assert.deepEqual(r.fake.errors, []);
+      await r.end();
+    });
+
+test("the whole engine: push-to-talk: words repeated while the connection comes back are one request", async () => {
+  const r = await engineRig(0, { captureMode: "ptt" });
+  r.fake.says("abre a steam, abre a steam");
+  r.fake.drop();
+  await until(() => r.engine.getSnapshot().reconnecting === true, "the connection is gone");
+  r.fire("ptt-down");
+  r.mic(400);
+  r.fire("ptt-up");
+  r.fire("ptt-down");
+  r.mic(400);
+  await until(() => r.engine.getSnapshot().reconnecting === false, "the new connection");
+  r.mic(200);
+  r.fire("ptt-up");
+  await until(() => r.played >= 2, "the answer");
+  await r.fake.idle();
+  assert.equal(r.spoken(), 1);
+  assert.deepEqual(r.fake.errors, []);
+  await r.end();
+});
+
+test("the whole engine: push-to-talk: a pause with the key down ends nothing, letting go asks at once", async () => {
+  const r = await engineRig(0, { captureMode: "ptt" });
+  r.fake.says("abre o word e escreve oi");
+  r.fake.plan({ call: { name: "open_app", args: { name: "Word" } } }, { say: "Abri o Word." });
+  r.fire("ptt-down");
+  r.mic(400);
+  r.mic(900, false);
+  await tick(60);
+  assert.equal(r.acts.length, 0, "the user is not done");
+  r.mic(400);
+  r.fire("ptt-up");
+  await until(() => r.played >= 2, "the answer");
+  assert.equal(r.acts.length, 1);
+  assert.equal(r.spoken(), 1, "one request");
+  assert.deepEqual(r.fake.errors, []);
+  await r.end();
+});
+
+test("the whole engine: every press of push-to-talk with words cuts the answer and is a request, the key alone is none", async () => {
+  const r = await engineRig(0, { captureMode: "ptt" });
+  const answers = () => r.kinds().filter((kind) => kind === "message:assistant").length;
+  r.fake.says("me conta uma história", "para");
+  r.fake.plan({ say: "Era uma vez um piloto", chunks: 2000 }, { say: "Parei." });
+  for (const voiceMs of [400, 0, 120]) {
+    r.fire("ptt-down");
+    r.mic(voiceMs);
+    r.mic(200, false);
+    r.fire("ptt-up");
+    if (voiceMs) assert.equal(r.engine.getSnapshot().phase, "thinking", "the user sees that he was heard");
+    await until(() => answers() === (voiceMs === 120 ? 2 : 1) && r.played >= 2, `the answer after ${voiceMs} ms of words`);
+    await tick(60);
   }
+  assert.equal(r.spoken(), 2);
+  for (const type of ["response.cancel", "conversation.item.truncate", "input_audio_buffer.clear"]) assert.equal(r.of(type).length, 1, type);
+  assert.deepEqual(r.fake.errors, []);
+  await r.end();
+});
+
+test("the whole engine: a yes said with push-to-talk answers the question on the screen, also after a lost connection", async () => {
+  const r = await engineRig(0, { captureMode: "ptt", confirm: "ask" }, true);
+  const press = (words: string) => {
+    r.fake.says(words);
+    r.fire("ptt-down");
+    r.mic(400);
+    r.fire("ptt-up");
+  };
+  r.fake.plan({ call: { name: "click", args: { target: "Excluir" } } });
+  r.fake.drop();
+  await until(() => r.engine.getSnapshot().reconnecting === true, "the connection is gone");
+  press("apaga esse arquivo");
+  await until(() => r.engine.getSnapshot().confirm != null, "the question");
+  press("sim");
+  await until(() => r.acts.length === 1, "the hands act");
+  await r.end();
+});
+
+test("the whole engine: words that could not be written down may be a no, so the countdown stops", async () => {
+  const r = await engineRig(0, { confirm: "countdown" }, true);
+  r.fake.plan({ call: { name: "click", args: { target: "Excluir" } } });
+  await r.fake.hear("apaga esse arquivo");
+  await until(() => r.engine.getSnapshot().confirm?.autoAt != null, "the countdown");
+  r.fake.emit({ type: "input_audio_buffer.speech_started", item_id: "item_x", audio_start_ms: 1 });
+  r.fake.emit({ type: "input_audio_buffer.speech_stopped", item_id: "item_x", audio_end_ms: 2 });
+  r.fake.emit({ type: "input_audio_buffer.committed", item_id: "item_x", previous_item_id: null });
+  r.fake.emit({ type: "conversation.item.input_audio_transcription.failed", item_id: "item_x", content_index: 0, error: { type: "server_error", message: "The transcription failed." } });
+  await until(() => r.engine.getSnapshot().confirm?.autoAt === null, "only a yes goes on from here");
+  assert.equal(r.acts.length, 0);
+  await r.end();
+});
+
+test("the server still holds the last response when the result of a fast tool comes: the answer is asked for again", async () => {
+  const r = await rig();
+  await r.brain.connect();
+  await until(() => r.seen.includes("ready"), "ready");
+  r.fake.plan({ call: { name: "look", args: {} } }, { say: "Vejo a área de trabalho." });
+  await r.fake.hear("o que tem na tela");
+  await until(() => r.calls.length === 1, "tool call");
+  r.fake.refuseCreate();
+  r.brain.sendToolResults([{ id: r.calls[0]!.id, name: "look", output: { ok: true } }]);
+  await until(() => r.seen.includes("modelText:Vejo a área de trabalho.:true"), "the answer");
+  assert.equal(r.fake.errors.length, 1);
+  await r.end();
 });
 
 test("an item error that says \"does not exist\" is not taken for a missing model", async () => {

@@ -20,18 +20,20 @@ import {
   type ProviderId,
   type SessionEndReason,
   type SessionReportTotals,
+  type SessionTurnAction,
   type SessionTurnEntry,
   type ToolCall,
   type ToolResult,
+  type UiaSnapshot,
 } from "../shared/types.ts";
 import { classifyTool, createActionLoop } from "./action-loop.ts";
 import type { Mic, Player } from "./audio.ts";
 import { isLoopbackEndpoint } from "./cascade/stt.ts";
 import { createNeuralTts, type NeuralTts } from "./cascade/tts.ts";
-import { createDictationController } from "./dictation.ts";
+import { createDictationController, formatDictation } from "./dictation.ts";
 import { systemPrompt } from "./prompt.ts";
-import { matchLocalCommand, type LocalCommand } from "./reflex.ts";
-import { describe, describeToolName, toAction, TOOLS } from "./tools.ts";
+import { clickLabel, decideLocal, matchLocalCommand, normalizeGithubProfileUrl, type LocalCommand } from "./reflex.ts";
+import { describe, describeToolName, SESSION_HISTORY_TOOL, toAction, TOOLS } from "./tools.ts";
 
 export interface Deps {
   shell: typeof realShell;
@@ -42,6 +44,7 @@ export interface Deps {
     rate: number,
     onChunk: (pcm: Int16Array, loudness: number) => void,
     onLost: () => void,
+    onAecChange?: (active: boolean | undefined) => void,
   ): Promise<Mic>;
   createPlayer(): Pick<
     Player,
@@ -78,6 +81,28 @@ const PRE_READY_MAX = 25;
 const WITHDRAWN_MAX = 256;
 const MAX_ROUTINE_STEPS = 20;
 const MAX_CLIPBOARD_CHARS = 4000;
+const NO_ANSWER = "Not done: the question got no clear answer. Ask the user in a few words if they still want it.";
+/** Native codes that mean nothing was done, so the model may try the same request another way. */
+const NOT_DONE = new Set([
+  "action_failed", "elevated_target", "focus_changed", "stale_frame", "target_not_found",
+  "app_not_found", "catalogue_unavailable", "focus_denied", "shell_rejected",
+]);
+
+/** Native codes that mean it may have worked. */
+const UNANSWERED = new Set([
+  "partly_done", "invoke_uncertain", "launch_timeout", "window_minimized_to_tray", "window_save_dialog",
+  "window_close_timeout", "window_state_timeout", "window_snap_timeout",
+]);
+
+/** What the history says about an action that ended. */
+function endOf(action: Action, result: ActResult): SessionTurnAction["status"] {
+  if (!result.ok) {
+    if (result.reasonCode === "cancelled") return "cancelled";
+    return UNANSWERED.has(String(result.reasonCode)) ? "unverified" : "failed";
+  }
+  if (action.kind === "open_url") return result.urlVerified ? "ok" : "unverified";
+  return result.changed || ["highlight", "wait", "system"].includes(action.kind) ? "ok" : "unchanged";
+}
 
 const plain = (text: string) =>
   text
@@ -92,55 +117,81 @@ const plain = (text: string) =>
 const NO =
   /\b(nao|cancela|cancelar|cancele|espera|perai|desiste|nunca|jamais|recuso|stop|cancel|do not|don't|dont|did not|didn't|didnt|haven't|havent|hasn't|hasnt|hadn't|hadnt|won't|wont|wouldn't|wouldnt|shouldn't|shouldnt|couldn't|couldnt|isn't|isnt|aren't|arent|not|cannot|can't|cant|never|nope|refuse|deny|decline|wait)\b|^no$|(?:\b(?:actually|wait|please|oh|ok|okay|yeah|yes|hmm|uh|um|but|and|sorry|hey)\s+no\b)|\bno (?:don't|dont|stop|wait|cancel|i|never|not|thanks|thank you|way|please|go ahead|do it|send|delete|pay|confirm|approve|yes|yeah|yep|sure|ok|okay|proceed|run|continue|sim|pode|vai|manda|envia|confirmo|confirma|confirmar|mandar|enviar|isso|si|dale|apaga|apagar|exclui|excluir|deleta|deletar|paga|pagar|borrar|ejecutar|hacerlo|gracias|beleza|claro|bora|faz|faca)\b|\bdeixa (pra la|para la|quieto|isso|assim)\b|^deixa$|^(para|pare|parar)( (tudo|isso|ai|agora|com isso|por favor))?$|\bpara (tudo|isso|ai|agora|com isso)\b/;
 
+// An affirmative embedded in a quotation or an unrelated sentence is not approval.
 const YES =
-  /\b(sim|pode|confirmo|confirma|confirmar|manda|mandar|envia|enviar|vai|isso|claro|ok|okay|beleza|bora|faz|faca|yes|yeah|yep|sure|go ahead|do it|si|dale)\b/;
+  /^(?:(?:sim|pode|pode ser|confirmo|confirma|confirmar|manda|manda ver|manda bala|mandar|envia|enviar|vai|vai em frente|segue|continua|adelante|quero|claro|ok|okay|ta ok|beleza|bora|faz|faca|yes|yeah|yep|sure|go ahead|do it|si|dale)(?: (?:manda|mandar|envia|enviar|faz|fazer|pode|ir|seguir|continuar|ler|abrir|usar|confirmo|confirma|isso|mesmo|la|ai|por favor|please))?|para (?:o |a )?\p{L}+ sim|(?:pode )?(?:manda|mandar|envia|enviar) (?:para|pra|pro|no|na) (?:a |o )?\p{L}+)$/u;
 
 /** Irreversible actions (send, delete, pay) require standalone anchored affirmative phrases. */
 const YES_SEND =
-  /^(?:sim|pode|pode mandar|pode enviar|manda|mandar|envia|enviar|confirmo|confirma|confirmar|ok|okay|beleza|bora|claro|vai|vai la|yes|yeah|yep|sure|confirm|approve|go ahead|send|send it|do it|si|dale)(?: (?:pode mandar|pode enviar|manda|mandar|envia|enviar|confirmo|confirma|confirm|approve|send it|it|isso))?(?: (?:por favor|please|agora|now))?$/;
+  /^(?:sim|pode|pode mandar|pode enviar|pode ir|manda|mandar|envia|enviar|confirmo|confirma|confirmar|ok|okay|beleza|bora|claro|com certeza|vai|vai la|yes|yeah|yep|sure|confirm|approve|go ahead|send|send it|do it|si|dale)(?: (?:pode mandar|pode enviar|manda|mandar|envia|enviar|confirmo|confirma|confirm|approve|send it|it|isso|mesmo))?(?: (?:por favor|please|agora|now|ai|a mensagem|(?:pra|para) (?:ele|ela)))?$/;
 const YES_DELETE =
   /^(?:sim|pode|pode apagar|pode excluir|pode deletar|apaga|apagar|exclui|excluir|deleta|deletar|confirmo|confirma|confirmar|ok|okay|beleza|bora|claro|vai|yes|yeah|yep|sure|confirm|approve|go ahead|delete|delete it|do it|si|dale)(?: (?:pode apagar|pode excluir|pode deletar|apaga|apagar|exclui|excluir|deleta|deletar|confirmo|confirma|confirm|approve|delete it|it|isso))?(?: (?:por favor|please|agora|now))?$/;
 const YES_PAY =
   /^(?:sim|confirmo|confirma|confirmar|yes|confirm|approve|go ahead)(?: (?:pode pagar|confirmo|confirma|confirm|approve|pay|it|isso))?(?: (?:por favor|please|agora|now))?$|^(?:pode pagar|pagar agora)(?: (?:por favor|please|agora|now))?$/;
 const YES_IRREVERSIBLE = { send: YES_SEND, delete: YES_DELETE, pay: YES_PAY } as const;
 
+/** Said in the same breath as the text. "para o ditado" is left out: in a sentence it means "for the dictation". */
+const STOP_DICTATION =
+  /(?:^|[\s,.;:!?]+)(?:(?:(?:pode )?parar|pare|encerr(?:a|ar|e)|termin(?:a|ar|e)|desativ(?:a|ar|e)|deslig(?:a|ar|ue)|sair do|fim do) (?:o )?(?:modo )?ditado|(?:stop|end|exit|disable) (?:the )?dictation(?: mode)?|(?:parar|detener|termina(?:r)?|desactivar|salir del) (?:el )?dictado)[\s.!]*$/i;
+
 /** Words that correct the command instead of stopping it. */
 const FIX = /\b(errado|errei|na verdade|quer dizer|melhor nao|volta|corrige|outra coisa|wrong|actually|i mean)\b/;
 
 const CLIPBOARD_INTENT =
-  /\b(clipboard|area de transferencia|copiei|copiado|copiada|ctrl\s+c|ctrl\s+v|paste|colar|cola isso|copied)\b/;
+  /\b(clipboard|area de transferencia|portapapeles|copiei|copiado|copiada|paste|colar|cola isso|copied)\b/;
 
 const CLIPBOARD_NEGATION =
-  /\b(?:nao|nunca|jamais|sem|never|without|sin|stop|evite|evita|avoid|don't|dont|do not|cannot|can't|cant|won't|wont)\b|\bno (?:leia|ler|leas|leer|cole|colar|pegues|pegar|pegue|uses|usar|use|acesse|acessar|access|read|paste|copy|copie|olhe|ver|mira|check|share|compartilhe|envie|mande)\b/;
+  /\b(?:nao|nem|nunca|jamais|jamas|sem|never|without|sin|stop|evite|evita|evitar|abster|proibido|avoid|don't|dont|do not|cannot|can't|cant|won't|wont|o que e|como funciona|what is|how does|que es)\b|\bno (?:leia|ler|leas|leer|cole|colar|pegues|pegar|pegue|uses|usar|use|acesse|acessar|access|read|paste|copy|copie|olhe|ver|mira|check|share|compartilhe|envie|mande)\b/;
 
-function hasClipboardIntent(text: string): boolean {
+export function hasClipboardIntent(text: string): boolean {
   const said = plain(text);
   if (!said || NO.test(said) || CLIPBOARD_NEGATION.test(said)) return false;
   return CLIPBOARD_INTENT.test(said);
 }
 
+/** A no or a stop only when nothing else is said: "chega aqui" is for somebody else. */
+const DROP =
+  /^(?:(?:opa|ei|lowfly) )?(?:(?:segura|calma|pera|chega|esquece|aborta)(?: ai| um pouco| isso)?|(?:pode|ja pode) parar|negativo|nem pensar|nada disso|(?:de )?jeito nenhum|para todo|detente|no era ese|no es ese|basta|abort|forget it)$/;
+
+/** Neither a yes nor a no: the countdown goes on. */
+const THANKS = /^(?:valeu|(?:muito )?o?brigad[oa]|legal|show|certo|ta(?: bom| certo)?|uhum|aham|isso(?: mesmo)?|exato|perfeito|thanks|thank you)$/;
+
 /** true: what was said over a running action means "stop" or "not that". Room noise and other talk are false. */
 export function wantsStop(text: string): boolean {
   const said = plain(text);
-  return said !== "" && (NO.test(said) || FIX.test(said));
+  if (DROP.test(said)) return true;
+  // Do not treat reported speech, preferences or UI labels as imperative verbs.
+  // Explicit stop and correction fragments still win over incidental chatter.
+  const command = said
+    .replace(/\b(?:nao gost[oa]|nao gostam|don't like|doesn't like|no me gusta)\b/g, "")
+    .replace(/\b(?:botao (?:de )?cancelar|stop sign|cancel button)\b/g, "")
+    .replace(/\b(?:falaram|falando|falou) de outra coisa\b/g, "")
+    .trim();
+  return NO.test(command) || FIX.test(command);
 }
 
 const saidCancelOnly = (text: string): boolean => {
   const said = plain(text);
-  return said !== "" && (NO.test(said) || FIX.test(said));
+  return said !== "" && (NO.test(said) || FIX.test(said) || DROP.test(said));
 };
 
 /** Spoken answer to a confirmation. null = the user is talking about something else. */
 export function spokenAnswer(text: string, kind: ConfirmRequest["kind"] = "other"): boolean | null {
   const said = plain(text);
   if (!said) return null;
-  if (NO.test(said) || FIX.test(said)) return false;
-  if (kind !== "other") {
-    if (text.includes("?")) return null;
-    return YES_IRREVERSIBLE[kind].test(said) ? true : null;
-  }
-  return YES.test(said) ? true : null;
+  if (saidCancelOnly(text)) return false;
+  if (/[?¿？"“”«»]/.test(text)) return null;
+  // "pode sim", "sim, pode sim", "claro que sim", "tá, pode": the yes may come first, last or twice.
+  const rest = said.replace(/(?:\bque )?\bsim?\b/g, " ").replace(/\s+/g, " ").trim();
+  // These acknowledgements are affirmative only when paired with "sim".
+  if (rest !== said && (!rest || THANKS.test(rest))) return true;
+  const core = rest.replace(/^(?:(?:ta(?: bom| certo)?|ok|okay|beleza|claro|isso|exato|perfeito|aham|e|entao|yes|yeah|sure) )+/, "");
+  const yes = kind === "other" ? [YES, YES_SEND] : [YES_IRREVERSIBLE[kind]];
+  return said === "i confirm" || yes.some((words) => words.test(said) || words.test(core)) ? true : null;
 }
+
+/** "não, manda pra Maria" also says what to do instead, so the model has to hear it. */
+const onlyAnswers = (text: string, said: boolean | null) => said === true || (said === false && plain(text).split(" ").length < 3);
 
 function isLocalProvider(config: AppConfig): boolean {
   if (config.provider === "ollama") {
@@ -206,12 +257,17 @@ function allowGlobalTrace(): boolean {
 
 interface Pending {
   request: ConfirmRequest;
+  /** The title once it waits for a yes, also after a countdown that the user talked over. */
+  question: string;
   callId: string;
   toolName: string;
   /** The server withdrew the call because the user spoke. We still wait to understand what they said. */
   withdrawn: boolean;
+  /** Words that were neither yes nor no came over it. */
+  talkedOver?: boolean;
   timer: ReturnType<typeof setTimeout> | null;
-  settle(ok: boolean): void;
+  /** null: it ended without a yes or a no (noise, other talk, nobody there). */
+  settle(answer: boolean | null): void;
 }
 
 interface SessionMeta {
@@ -263,6 +319,10 @@ export function createEngineWith(deps: Deps): Engine {
   /** Grows with every start and stop; stale async work compares it and gives up. */
   let epoch = 0;
   let routineGen = 0;
+  /** The routine that is running, as long as it equals routineGen. */
+  let routineRunning = -1;
+  /** The turn whose words started a routine. A realtime model heard them too. */
+  let routineTurn = -1;
   let somPreviewGen = 0;
   let starting: Promise<void> | null = null;
   let ready = false;
@@ -288,11 +348,37 @@ export function createEngineWith(deps: Deps): Engine {
         : Promise.resolve({ ok: false, inserted: false, focusedWindow: null, reason: "unavailable" }),
   });
   let dictationBuffers: string[] = [];
+  /** Being said and not final yet. */
+  let dictationPartial = "";
+  let dictationEndedAt = 0;
+  /** The user asked to end it, but the last words have not arrived yet. */
+  let dictationEnding: ReturnType<typeof setTimeout> | undefined;
+  const takeDictation = () => {
+    const text = [...dictationBuffers, dictationPartial].join(" ").trim();
+    dictationBuffers = [];
+    dictationPartial = "";
+    clearTimeout(dictationEnding);
+    dictationEnding = undefined;
+    return text;
+  };
+  /** The words are text for another app. The model hears them too, and its late answer is about them. */
+  const dictated = () => dictation.active() || Date.now() - dictationEndedAt < 1500;
+  /** With a Windows voice or without echo cancellation, LowFly cannot hear the user while it talks. */
+  const mayTalk = () => speakEnabled(config) && !dictated() && !pttActive;
+  const hush = () => (tts ? tts.clear() : player?.clear());
   let dictationDraft: string | null = null;
   let dictationDraftGen = 0;
   let pttActive = false;
   let activeUserText = "";
   let activeUserTurnId = 0;
+  /** The latest typed request. Talk in the room does not replace it. */
+  let typedTurn = -1;
+  /** The turn in which the user allowed sharing the clipboard. */
+  let clipboardTurn = -1;
+  let scanTicket = 0;
+  let prefetched: { frame: UiaSnapshot; started: number } | null = null;
+  let githubLogin: string | null = null;
+  let speechEndedAt: number | null = null;
 
   function emptyTotals(): SessionReportTotals {
     return {
@@ -314,6 +400,9 @@ export function createEngineWith(deps: Deps): Engine {
       outputTokens: 0,
       estimatedUsd: null,
       droppedEvents: 0,
+      localCommands: 0,
+      localFallbacks: 0,
+      modelRequests: 0,
     };
   }
   const speakEnabled = (c: AppConfig) => c.responseMode !== "text" && c.voiceReplies !== "off";
@@ -326,6 +415,11 @@ export function createEngineWith(deps: Deps): Engine {
     details?: Pick<DiagnosticEvent, "source" | "durationMs" | "changed" | "reasonCode">,
   ) {
     if (!startedAt) return;
+    if (kind === "action_started" && speechEndedAt !== null) {
+      const durationMs = Math.round(performance.now() - speechEndedAt);
+      speechEndedAt = null;
+      record("voice_to_action", undefined, { durationMs });
+    }
     if (events.length >= 500) {
       totals.droppedEvents += 1;
       return;
@@ -396,12 +490,11 @@ export function createEngineWith(deps: Deps): Engine {
   let startedTyped = false;
   /** The user explicitly rejected a confirmation in the current batch. */
   let confirmRejected = false;
-  /** What the user said since the running action began. */
-  let saidOver = "";
   /** The running action was cut by a stop word or a correction. */
   let stopAsked = false;
-  /** An active wait was cancelled by the provider without implying the user asked to stop the task. */
-  let waitCancelled = false;
+  /** The utterance being said now, and those heard since the running action began. Only with providers that number them. */
+  let talkingId = "";
+  const over = new Set<string>();
   /** One-shot timers of this session. shutdown() clears them all. */
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const later = (run: () => void, ms: number) => {
@@ -479,10 +572,12 @@ export function createEngineWith(deps: Deps): Engine {
   }
 
   function updateFrameTag(frame: { changed: boolean; frameId?: number }) {
-    if (frame.changed) loop.resetLastAction();
+    // Windows numbers every picture it sends, changed or not.
+    if (!frame.changed) return;
+    loop.resetLastAction();
     if (typeof frame.frameId === "number" && Number.isFinite(frame.frameId) && frame.frameId > 0) {
       currentFrameTag = `f${frame.frameId}`;
-    } else if (frame.changed) {
+    } else {
       frameCounter += 1;
       currentFrameTag = `f${frameCounter}`;
     }
@@ -573,10 +668,11 @@ export function createEngineWith(deps: Deps): Engine {
   function onChunk(pcm: Int16Array, loudness: number) {
     if (!brain) return;
     const pttMode = config.captureMode === "ptt";
-    const deaf = snapshot.muted || player?.speakingLocally || (pttMode && !pttActive);
+    // Without echo cancellation the microphone hears every voice LowFly plays, not only the Windows ones.
+    const echo = player?.speakingLocally || (snapshot.aecActive === false && player?.playing);
+    const deaf = snapshot.muted || echo || (pttMode && !pttActive);
     micLevel = snapshot.muted || (pttMode && !pttActive) ? 0 : loudness;
     if (pttMode && !pttActive) {
-      preReady = [];
       voice = false;
       return;
     }
@@ -595,6 +691,8 @@ export function createEngineWith(deps: Deps): Engine {
     if (loud) {
       loudChunks += 1;
       quietChunks = 0;
+      // Nobody talks four seconds without a gap: this is music or a TV.
+      if (loudChunks > 100) noise += (loudness - noise) * 0.05;
     } else {
       noise += (loudness - noise) * (loudness < noise ? 0.2 : 0.01);
       loudChunks = 0;
@@ -602,6 +700,8 @@ export function createEngineWith(deps: Deps): Engine {
     }
     if (!voice && loudChunks >= 3) {
       voice = true;
+      // What was dictated ends here: new words are for the app again.
+      dictationEndedAt = 0;
       turnInFlight = true;
       turnConfirmId = pending?.request.id ?? null;
       lastActivity = Date.now();
@@ -630,7 +730,16 @@ export function createEngineWith(deps: Deps): Engine {
   function schedule(item: Pending, ms: number) {
     if (item.timer) clearTimeout(item.timer);
     item.request = { ...item.request, autoAt: Date.now() + ms, totalMs: Math.max(ms, item.request.totalMs) };
-    item.timer = setTimeout(() => item.settle(true), ms);
+    // OpenAI ends a speech up to four seconds after the last word. Until then it may still be a "não".
+    item.timer = setTimeout(() => (talkingId ? schedule(item, 1000) : item.settle(true)), ms);
+    set({ confirm: item.request });
+  }
+
+  /** From here on only a yes goes ahead. Without an answer in time the question is dropped. */
+  function awaitAnswer(item: Pending, ms: number) {
+    if (item.timer) clearTimeout(item.timer);
+    if (item.request.autoAt !== null) item.request = { ...item.request, autoAt: null };
+    item.timer = setTimeout(() => item.settle(null), ms);
     set({ confirm: item.request });
   }
 
@@ -639,54 +748,56 @@ export function createEngineWith(deps: Deps): Engine {
     risk: NonNullable<ActResult["risk"]>,
     action: Action,
     forceAsk = false,
-  ): Promise<boolean> {
+  ): Promise<boolean | null> {
+    // The next words are text for another app, not an answer.
+    if (dictation.active()) return Promise.resolve(null);
     const english = config.language === "en-US";
-    const asks = forceAsk || effectiveConfirm() === "ask";
-    const titles = english
+    const asks = forceAsk || effectiveConfirm() === "ask" || risk.kind === "pay" || risk.kind === "other";
+    const title = (asks: boolean) => (english
       ? {
           send: asks ? "Send this?" : "About to send",
           delete: asks ? "Delete for good?" : "About to delete",
           pay: "Go ahead with payment?",
-          other: asks ? "Go ahead?" : "About to run",
+          other: "Go ahead?",
         }
       : {
           send: asks ? "Posso enviar?" : "Vou enviar",
           delete: asks ? "Posso apagar de vez?" : "Vou apagar de vez",
           pay: "Posso pagar?",
-          other: asks ? "Posso continuar?" : "Vou continuar",
-        };
-    const detail = action.kind === "type" && action.text ? `“${action.text.slice(0, 140)}”` : risk.label;
+          other: "Posso continuar?",
+        })[risk.kind];
+    const ends = (value: string, max: number) => (value.length > max ? `${value.slice(0, max / 2)} \u2026 ${value.slice(-max / 2)}` : value);
+    const text = action.kind === "type" ? (action.text ?? "").trim() : "";
+    const label = risk.label.slice(0, 64);
+    const detail = text && !risk.label.includes(text) ? `${label}: \u201c${ends(text, 120 - label.length)}\u201d` : ends(risk.label, 130);
     return new Promise((resolve) => {
       const item: Pending = {
         request: {
           id: `${call.id}-${Date.now()}`,
           kind: risk.kind,
-          title: titles[risk.kind],
+          title: title(forceAsk || effectiveConfirm() === "ask"),
           detail,
           autoAt: null,
           totalMs: COUNTDOWN_MS,
         },
+        question: title(true),
         callId: call.id,
         toolName: call.name,
         withdrawn: false,
         timer: null,
-        settle(ok) {
+        settle(answer) {
           if (pending !== item) return;
           if (item.timer) clearTimeout(item.timer);
           pending = null;
           set({ confirm: null });
           refresh();
-          resolve(ok);
+          resolve(answer);
         },
       };
       pending?.settle(false);
       pending = item;
-      // Payments and forced privacy confirmations never go ahead by themselves.
-      if (!forceAsk && effectiveConfirm() === "countdown" && risk.kind !== "pay") schedule(item, COUNTDOWN_MS);
-      else {
-        item.timer = setTimeout(() => item.settle(false), QUESTION_MS);
-        set({ confirm: item.request });
-      }
+      if (!asks && effectiveConfirm() === "countdown") schedule(item, COUNTDOWN_MS);
+      else awaitAnswer(item, QUESTION_MS);
       refresh();
     });
   }
@@ -711,7 +822,8 @@ export function createEngineWith(deps: Deps): Engine {
   function startDictation() {
     if (dictation.active()) return;
     pending?.settle(false);
-    dictationBuffers = [];
+    hush();
+    takeDictation();
     dictationDraftGen += 1;
     dictationDraft = null;
     set({ dictating: true, dictationDraft: null });
@@ -719,12 +831,18 @@ export function createEngineWith(deps: Deps): Engine {
     if (!brain) void start();
   }
 
+  /** Words arrive about a second after they were said, so a key pressed right after the last one waits for them. */
   function stopDictation() {
+    if (dictation.active() && turnInFlight && !dictationPartial && !dictationEnding) dictationEnding = later(finishDictation, 3000);
+    else finishDictation();
+  }
+
+  function finishDictation() {
     if (!dictation.active()) return;
     const mine = epoch;
     const draftToken = ++dictationDraftGen;
-    const raw = dictationBuffers.join(" ").trim();
-    dictationBuffers = [];
+    const raw = takeDictation();
+    dictationEndedAt = Date.now();
     set({ dictating: false });
     const style = effectiveDictationStyle();
     const paste = config.dictationPaste ?? true;
@@ -761,55 +879,52 @@ export function createEngineWith(deps: Deps): Engine {
     }
   }
 
-  async function executeLocalAction(action: Action, label: string, mine: number) {
-    set({ action: label });
-    refresh();
-    totals.actions += 1;
-    record("action_started", action.kind);
-    const historyAction: { label: string; status: "pending" | "ok" | "unchanged" | "unverified" | "failed" | "cancelled"; evidence?: string[] } = {
-      label,
-      status: "pending",
-    };
-    if (currentTurn) currentTurn.actions.push(historyAction);
+  /** Runs a command understood here. One that could not be done goes to the model, as if no shortcut existed. */
+  async function executeLocalAction(action: Action, mine: number, said: string) {
+    const name = action.kind === "key" ? "press_keys" : action.kind;
+    const turn = activeUserTurnId;
+    const call = { id: `local-${turn}`, name, args: { ...action } };
+    stopAsked = false;
+    // A typed shortcut may run while disconnected. It must not hold a future session's queue.
+    if (brain) {
+      working = true;
+      runningId = call.id;
+      runningToolName = name;
+    }
+    let notDone = false;
     try {
-      const result = await shell.act(action);
-      if (result.reasonCode === "guard_unavailable") void checkGuardHealth(mine);
-      set({ lastActionMs: Math.round(result.ms) });
-      if (result.window) updateForegroundFromWindow(result.window, mine);
-      if (result.evidence?.length) historyAction.evidence = result.evidence;
-      record(result.ok ? "action_succeeded" : "action_failed", action.kind, {
-        source: result.hit?.source ?? "-",
-        durationMs: Math.round(result.ms),
-        changed: result.changed,
-        ...(result.reasonCode ? { reasonCode: result.reasonCode } : {}),
-      });
-      if (!result.ok) totals.actionFailures += 1;
-      historyAction.status = !result.ok ? "failed" : result.changed || action.kind === "wait" || action.kind === "highlight" ? "ok" : "unchanged";
-      set({ history: [...history] });
-      if (action.kind === "system" && action.action === "lock" && result.ok) {
-        later(() => mine === epoch && stop(), 1200);
-      }
-    } catch (error) {
-      totals.actionFailures += 1;
-      record("action_failed", action.kind);
-      historyAction.status = "failed";
-      set({ history: [...history] });
-      log("warn", `local reflex failed: ${String(error)}`);
+      // Local actions share native target validation, risk binding and cancellation with tools.
+      const { output } = await perform(call, action);
+      if (output.ok !== false) totals.localCommands = (totals.localCommands ?? 0) + 1;
+      notDone = NOT_DONE.has(String(output.reason_code));
     } finally {
       if (mine === epoch) {
+        working = false;
+        runningId = null;
+        runningToolName = null;
+        runningKind = null;
         lingerUntil = Date.now() + LINGER_MS;
+        set({ history: [...history] });
         refresh();
+        if (queue.length) void pump();
+        if (notDone && !stopAsked && !pending && (turn === activeUserTurnId || turn === typedTurn)) {
+          totals.localFallbacks = (totals.localFallbacks ?? 0) + 1;
+          askModel(said);
+        }
       }
     }
   }
 
-  function runRoutine(id: string) {
+  function runRoutine(id: string, spoken = false) {
     const routine = (config.routines ?? []).find((item) => item.id === id);
     if (!routine || !routine.enabled) return;
     const myEpoch = epoch;
     const myRoutine = ++routineGen;
+    routineRunning = myRoutine;
+    stopAsked = false;
     const label = routine.name.trim() || routine.trigger.trim() || id;
-    const entry = ensureTurnEntry(label);
+    // Repeating a routine from history sends its trigger phrase again.
+    const entry = ensureTurnEntry(routine.trigger.trim() || label);
     set({ action: label });
     refresh();
     void (async () => {
@@ -835,8 +950,10 @@ export function createEngineWith(deps: Deps): Engine {
           refresh();
           totals.actions += 1;
           record("action_started", action.kind);
-          let result = await shell.act(effectiveConfirm() === "never" ? { ...action, approved: true } : action);
-          if (myEpoch !== epoch || myRoutine !== routineGen) return;
+          // The user wrote this address in the settings: a long one is no surprise.
+          const sure = action.kind === "open_url" || effectiveConfirm() === "never";
+          let result = await shell.act(sure ? { ...action, approved: true } : action);
+          if (myEpoch !== epoch) return;
           if (result.reasonCode === "guard_unavailable") void checkGuardHealth(myEpoch);
           set({ lastActionMs: Math.round(result.ms) });
           if (result.window) updateForegroundFromWindow(result.window, myEpoch);
@@ -846,15 +963,19 @@ export function createEngineWith(deps: Deps): Engine {
             if (!brain || attempts >= 3 || myEpoch !== epoch || myRoutine !== routineGen) {
               historyAction.status = "cancelled";
               set({ history: [...history] });
+              if (!brain) {
+                set({ error: { message: `Ligue o LowFly e rode "${label}" de novo: um passo precisa da sua confirmação.`, fix: null } });
+                refresh();
+              }
               return;
             }
             attempts += 1;
             totals.confirmations += 1;
             record("confirmation_requested");
             const syntheticCall: ToolCall = { id: `routine-${id}-${i}-${attempts}`, name: action.kind, args: step };
-            const yes = await confirm(syntheticCall, result.risk, action);
-            if (myEpoch !== epoch || myRoutine !== routineGen) return;
-            if (!yes) {
+            const yes = await confirm(syntheticCall, result.risk, action, spoken);
+            if (myEpoch !== epoch) return;
+            if (!yes || myRoutine !== routineGen) {
               totals.confirmationRejections += 1;
               record("confirmation_rejected");
               historyAction.status = "cancelled";
@@ -874,7 +995,7 @@ export function createEngineWith(deps: Deps): Engine {
                 ...(!skipTyping && result.hit ? { x: result.hit.x, y: result.hit.y } : {}),
               },
             });
-            if (myEpoch !== epoch || myRoutine !== routineGen) return;
+            if (myEpoch !== epoch) return;
             if (result.completedStage === "typed") typedAlready = true;
             if (result.reasonCode === "guard_unavailable") void checkGuardHealth(myEpoch);
             set({ lastActionMs: Math.round(result.ms) });
@@ -882,16 +1003,19 @@ export function createEngineWith(deps: Deps): Engine {
             if (!result.risk) record("confirmation_approved");
           }
           if (result.evidence?.length) historyAction.evidence = result.evidence;
+          historyAction.status = endOf(action, result);
+          set({ history: [...history] });
           if (!result.ok) {
-            totals.actionFailures += 1;
-            record("action_failed", action.kind, {
+            const cut = result.reasonCode === "cancelled";
+            if (cut) totals.actionCancellations += 1;
+            else totals.actionFailures += 1;
+            record(cut ? "action_cancelled" : "action_failed", action.kind, {
               source: result.hit?.source ?? "-",
               durationMs: Math.round(result.ms),
               changed: result.changed,
               ...(result.reasonCode ? { reasonCode: result.reasonCode } : {}),
             });
-            historyAction.status = "failed";
-            set({ history: [...history] });
+            if (action.kind === "system" && action.action === "pause" && !cut) continue;
             break;
           }
           record("action_succeeded", action.kind, {
@@ -899,12 +1023,11 @@ export function createEngineWith(deps: Deps): Engine {
             durationMs: Math.round(result.ms),
             changed: result.changed,
           });
-          historyAction.status = "ok";
-          set({ history: [...history] });
         }
       } catch (error) {
         log("warn", `routine ${id} failed: ${String(error)}`);
       } finally {
+        if (routineRunning === myRoutine) routineRunning = -1;
         if (myEpoch === epoch && myRoutine === routineGen) {
           lingerUntil = Date.now() + LINGER_MS;
           refresh();
@@ -913,15 +1036,28 @@ export function createEngineWith(deps: Deps): Engine {
     })();
   }
 
-  function applyLocalCommand(cmd: LocalCommand): boolean {
+  /** A stop word or a correction cuts the running action and ends the routine. Late words spare the action they began. */
+  function cutHands(text: string, late = false) {
+    const routine = routineRunning === routineGen;
+    if (pending || stopAsked || dictation.active() || !(runningId || routine) || !wantsStop(text)) return;
+    if (matchLocalCommand(text, config)?.kind === "action") return;
+    if (routine) routineGen += 1;
+    if (late) return;
+    stopAsked = true;
+    void shell.actCancel().catch(() => {});
+  }
+
+  /** A wait only holds the answer to what comes next. Ending it does not stop the task. */
+  function cutWait() {
+    if (runningKind === "wait" && !stopAsked) void shell.actCancel().catch(() => {});
+  }
+
+  function applyLocalCommand(cmd: LocalCommand, said: string, modelHeard = false): boolean {
     const mine = epoch;
     if (cmd.kind === "dictation") {
       if (cmd.active) startDictation();
-      else stopDictation();
       return true;
     }
-    if (dictation.active()) return false;
-    if (pending) return false;
     if (cmd.kind === "cancel") {
       for (const entry of queue) entry.cancelled = true;
       routineGen += 1;
@@ -929,8 +1065,7 @@ export function createEngineWith(deps: Deps): Engine {
         stopAsked = true;
         void shell.actCancel().catch(() => {});
       }
-      if (tts) tts.clear();
-      else player?.clear();
+      hush();
       set({ action: cmd.label });
       lingerUntil = Date.now() + LINGER_MS;
       refresh();
@@ -938,29 +1073,86 @@ export function createEngineWith(deps: Deps): Engine {
       return true;
     }
     if (cmd.kind === "routine") {
-      runRoutine(cmd.routine.id);
+      if (modelHeard) routineTurn = activeUserTurnId;
+      // Anyone near the microphone can say the phrase, so silence is not a yes.
+      runRoutine(cmd.routine.id, activeUserTurnId !== typedTurn);
       return true;
     }
     if (cmd.kind === "action") {
-      void executeLocalAction(cmd.action, cmd.label, mine);
+      const action = cmd.action;
+      void executeLocalAction(
+        action.kind === "key" && action.keys !== "alt+tab" ? { ...action, browserOnly: true } : action,
+        mine,
+        said,
+      );
       return true;
     }
     return false;
   }
 
-  function handleLocalReflex(text: string): boolean {
-    const cmd = matchLocalCommand(text, config);
+  function scanForeground(mine: number): Promise<void> {
+    const ticket = ++scanTicket;
+    prefetched = null;
+    if (!shell.snapshotUia || working || pending || dictation.active()) return Promise.resolve();
+    const started = performance.now();
+    return shell.snapshotUia().then((frame) => {
+      if (mine !== epoch || ticket !== scanTicket || !ready || !frame.items.length) return;
+      prefetched = { frame, started };
+      record("uia_prefetched", undefined, { durationMs: Math.round(performance.now() - started) });
+    }).catch(() => { /* Optional local shortcut. The planner can still inspect the screen. */ });
+  }
+
+  function localCommand(text: string): LocalCommand | null {
+    if (dictation.active()) return matchLocalCommand(text, config);
+    const view = prefetched && performance.now() - prefetched.started < 4000 ? prefetched.frame : null;
+    return decideLocal(text, config, { githubLogin, items: view?.items, frameId: view?.frameId });
+  }
+
+  /** `modelHeard`: a realtime model received the same audio and acts on it by itself. */
+  function handleLocalReflex(text: string, modelHeard = false): boolean {
+    const started = performance.now();
+    const cmd = modelHeard ? matchLocalCommand(text, config) : localCommand(text);
+    ++scanTicket;
+    prefetched = null;
     if (dictation.active()) {
-      if (cmd?.kind === "dictation" && !cmd.active) {
-        stopDictation();
-        return true;
-      }
-      const trimmed = text.trim();
-      if (trimmed) dictationBuffers.push(trimmed);
+      dictationPartial = "";
+      const kept = cmd?.kind === "dictation" && !cmd.active ? "" : text.replace(STOP_DICTATION, "").trim();
+      if (kept) dictationBuffers.push(kept);
+      if (kept !== text.trim() || dictationEnding) finishDictation();
       return true;
     }
-    if (!cmd) return false;
-    return applyLocalCommand(cmd);
+    if (!cmd || pending || (working && cmd.kind === "action")) return false;
+    // Doing it here as well would do it twice: "próxima música" would skip two.
+    if (modelHeard && cmd.kind === "action") return false;
+    if (cmd.kind !== "action") totals.localCommands = (totals.localCommands ?? 0) + 1;
+    record("local_command", cmd.kind, { durationMs: Math.round(performance.now() - started) });
+    return applyLocalCommand(cmd, text, modelHeard);
+  }
+
+  function recordModelRequest() {
+    totals.modelRequests = (totals.modelRequests ?? 0) + 1;
+    record("model_request");
+  }
+
+  /** Hands a written request to the model with the screen as it is now, connecting first when needed. */
+  function askModel(text: string) {
+    if (!brain || !ready) {
+      waitingTexts.push(text);
+      if (!brain) {
+        startedTyped = true;
+        void start();
+      }
+      // start() keeps the initial typed caption when startedTyped is true.
+      set({ userText: text });
+      return;
+    }
+    recordModelRequest();
+    awaitingUntil = Date.now() + 6000;
+    refresh();
+    const mine = epoch;
+    void showScreen().then(() => {
+      if (mine === epoch && brain) brain.sendText(text);
+    });
   }
 
   // ------------------------------------------------------------ hands
@@ -1010,6 +1202,12 @@ export function createEngineWith(deps: Deps): Engine {
             }
             continue;
           }
+          // The server dropped the call when the user said yes, so the model asked again while the first one ran.
+          if (justDone?.turnId === activeUserTurnId && justDone.key === JSON.stringify(toAction(entry.call.name, entry.call.args))) {
+            const { output } = justDone;
+            results.push({ id: entry.call.id, name: entry.call.name, output: { ...output, detail: `Already done after the user approved it: ${String(output.detail)}` } });
+            continue;
+          }
           results.push({
             id: entry.call.id,
             name: entry.call.name,
@@ -1049,9 +1247,9 @@ export function createEngineWith(deps: Deps): Engine {
           runningId = call.id;
           runningToolName = call.name;
           runningKind = null;
-          saidOver = "";
+          over.clear();
+          over.add(talkingId);
           stopAsked = false;
-          waitCancelled = false;
           confirmRejected = false;
           if (classifyTool(call.name) === "mutate") ranMutation = true;
           const result = await perform(call);
@@ -1099,7 +1297,7 @@ export function createEngineWith(deps: Deps): Engine {
         const last = live.at(-1);
         if (!last) continue;
         const memoryOnly =
-          live.length > 0 && live.every((result) => result.name === "recall_memory" || result.name === "save_memory");
+          live.length > 0 && live.every((result) => classifyTool(result.name) === "memory");
         if (!last.image && !memoryOnly) {
           try {
             const frame = await shell.observe(frameOptions());
@@ -1140,9 +1338,13 @@ export function createEngineWith(deps: Deps): Engine {
    * A withdrawn call takes no tool result, so the model hears what happened as plain context.
    */
   async function tellCut(cut: ToolResult[], mine: number) {
-    const lines = cut.map(
-      (result) => `${result.name}: ${result.output.ok ? "done" : "not done"}. ${String(result.output.detail ?? "")}`,
-    );
+    const lines = cut.map(({ name, output }) => {
+      // A reading was lost with its call, so "do not repeat" would leave the model without it.
+      if (output.ok && (classifyTool(name) === "read" || name.startsWith("recall_")))
+        return `${name}: its result never reached you. Call it again if you still need it.`;
+      // The detail of a desktop action holds names from the screen. A page must not speak in LowFly's own message.
+      return `${name}: ${output.ok ? "done" : "not done"}.${output.verification ? "" : ` ${String(output.detail ?? "")}`}`;
+    });
     const stopped = stopAsked;
     try {
       const frame = await shell.observe(frameOptions());
@@ -1164,11 +1366,11 @@ export function createEngineWith(deps: Deps): Engine {
     brain.sendText(
       stopped
         ? `[LowFly] The user interrupted to stop or correct you. State of the interrupted actions: ${lines.join(" ")} Do not continue the old task. Do what the user says now.`
-        : `[LowFly] You were interrupted by sound while acting, and these actions still ran to the end: ${lines.join(" ")} Do not repeat them. If the user asked for something else, do that. Otherwise continue the task from the current screen.`,
+        : `[LowFly] You were interrupted by sound while acting, and these actions still ran to the end: ${lines.join(" ")} Do not repeat what is done. If the user asked for something else, do that. Otherwise continue the task from the current screen.`,
     );
   }
 
-  async function perform(call: ToolCall): Promise<ToolResult> {
+  async function perform(call: ToolCall, localAction?: Action): Promise<ToolResult> {
     const answer = (output: Record<string, unknown>, image?: string, fullFrame?: boolean): ToolResult =>
       image
         ? { id: call.id, name: call.name, output, image, ...(fullFrame ? { fullFrame: true } : {}) }
@@ -1177,6 +1379,12 @@ export function createEngineWith(deps: Deps): Engine {
     lastActivity = Date.now();
     if (steps > MAX_STEPS) {
       return answer({ ok: false, detail: "Too many steps in a row. Stop now and tell the user in one sentence where you are." });
+    }
+
+    if (call.name === SESSION_HISTORY_TOOL.name) {
+      const query = typeof call.args.query === "string" ? call.args.query.trim() : "";
+      if (!query || !brain?.recallSessionHistory) return answer({ ok: false, detail: "Missing topic or session archive." });
+      return answer({ ok: true, results: brain.recallSessionHistory(query) });
     }
 
     if (call.name === "recall_memory" || call.name === "save_memory") {
@@ -1227,7 +1435,7 @@ export function createEngineWith(deps: Deps): Engine {
       if (currentTurn) currentTurn.actions.push(historyAction);
       record("action_started", "read_clipboard");
       const mine = epoch;
-      if (!hasClipboardIntent(activeUserText)) {
+      if (!hasClipboardIntent(activeUserText) && clipboardTurn !== activeUserTurnId) {
         if (withdrawn.has(call.id)) {
           historyAction.status = "cancelled";
           return answer({ ok: false, detail: "Not done: reading the clipboard needs the user's approval and you were interrupted first." });
@@ -1247,9 +1455,10 @@ export function createEngineWith(deps: Deps): Engine {
           record("confirmation_rejected");
           confirmRejected = true;
           historyAction.status = "cancelled";
-          return answer({ ok: false, detail: "The user declined sharing clipboard contents. Do not retry it." });
+          return answer({ ok: false, detail: yes === null ? NO_ANSWER : "The user declined sharing clipboard contents. Do not retry it." });
         }
         record("confirmation_approved");
+        clipboardTurn = activeUserTurnId;
       }
       try {
         const rawMax = Number(call.args.max_chars ?? MAX_CLIPBOARD_CHARS);
@@ -1307,7 +1516,7 @@ export function createEngineWith(deps: Deps): Engine {
       }
     }
 
-    const action = toAction(call.name, call.args);
+    const action = localAction ?? toAction(call.name, call.args);
     if (typeof action === "string") return answer({ ok: false, detail: action });
     if (action === null) {
       if (call.name === "end_session") {
@@ -1332,7 +1541,9 @@ export function createEngineWith(deps: Deps): Engine {
       return answer({ ...output, detail: `Already done after the user approved it: ${String(output.detail)}` });
     }
 
-    if (action.kind !== "wait" && !justDoneMatched) {
+    // Keys, scrolling and volume are repeated on purpose, and a moved highlight is too small to count as a change.
+    let acceptedLoopKey: string | null = null;
+    if (!["wait", "system", "key", "scroll"].includes(action.kind) && !justDoneMatched) {
       const check = loop.checkBefore(call, desktop?.foreground?.title ?? null, currentFrameTag);
       if (!check.allowed) {
         totals.loopBlocked = (totals.loopBlocked ?? 0) + 1;
@@ -1340,6 +1551,7 @@ export function createEngineWith(deps: Deps): Engine {
         if (currentTurn) currentTurn.actions.push({ label: describe(action, config.language), status: "failed" });
         return answer({ ok: false, reason_code: check.reasonCode, detail: check.detail });
       }
+      acceptedLoopKey = check.key;
     }
 
     set({ action: describe(action, config.language) });
@@ -1359,8 +1571,21 @@ export function createEngineWith(deps: Deps): Engine {
         ? Boolean(action.from.target?.trim())
         : "target" in action && typeof action.target === "string" && action.target.trim().length > 0;
     runningKind = action.kind;
+    const wantsFrame = !localAction && action.kind !== "highlight" && action.kind !== "wait";
+    const dispatch = (next: Action) => wantsFrame && shell.actAndObserve
+      ? shell.actAndObserve(next, frameOptions()) : shell.act(next);
     try {
-      let result = await shell.act(effectiveConfirm() === "never" ? { ...action, approved: true } : action);
+      if (config.appRules?.length) {
+        // The rule belongs to the window in front now. The user may have switched since the last action.
+        const now = await shell.desktopContext().catch(() => null);
+        if (mine !== epoch) return answer({ ok: false, detail: "The session ended." });
+        if (now) desktop = now;
+        updateActiveProfile();
+      }
+      // A stop word said during that lookup had nothing to cancel yet.
+      let result: ActResult = stopAsked
+        ? { ok: false, detail: "cancelled, nothing was done", reasonCode: "cancelled", yielded: false, changed: false, ms: 0 }
+        : await dispatch(effectiveConfirm() === "never" ? { ...action, approved: true } : action);
       // The session ended while the hands were busy: never ask or act for a session that is gone.
       if (mine !== epoch) return answer({ ok: false, detail: "The session ended." });
       if (result.reasonCode === "guard_unavailable") void checkGuardHealth(mine);
@@ -1386,17 +1611,21 @@ export function createEngineWith(deps: Deps): Engine {
           });
         }
         const risk = result.risk;
-        const yes = await confirm(call, risk, action);
+        // No model judged whether the words of a shortcut were meant for LowFly, so silence is not a yes.
+        const yes = await confirm(call, risk, action, Boolean(localAction));
         if (mine !== epoch) return answer({ ok: false, detail: "The session ended." });
         if (!yes) {
           totals.confirmationRejections += 1;
           record("confirmation_rejected");
           confirmRejected = true;
           historyAction.status = "cancelled";
-          return answer({ ok: false, detail: "The user cancelled this action. Do not retry it. Wait for what they want next." });
+          return answer({
+            ok: false,
+            detail: yes === null ? NO_ANSWER : "The user cancelled this action. Do not retry it. Wait for what they want next.",
+          });
         }
         const skipTyping = action.kind === "type" && (typedAlready || result.completedStage === "typed");
-        result = await shell.act({
+        result = await dispatch({
           ...action,
           ...(action.kind === "key" && result.completedRepeats ? { skipRepeats: result.completedRepeats } : {}),
           ...(skipTyping ? { skipTyping: true } : {}),
@@ -1428,39 +1657,36 @@ export function createEngineWith(deps: Deps): Engine {
           totals.coordinateClicks = (totals.coordinateClicks ?? 0) + 1;
         }
       }
-      record(result.ok ? "action_succeeded" : "action_failed", toolCode, {
-        source: result.hit?.source ?? "-",
-        durationMs: Math.round(result.ms),
-        changed: result.changed,
-        ...(result.reasonCode ? { reasonCode: result.reasonCode } : {}),
-      });
-      if (!result.ok) totals.actionFailures += 1;
-      const expectsChange = action.kind !== "highlight" && action.kind !== "wait";
+      const cut = result.reasonCode === "cancelled";
+      // toolCancelled already counted a call the provider took back.
+      if (!cut || !withdrawn.has(call.id)) {
+        if (cut) totals.actionCancellations += 1;
+        else if (!result.ok) totals.actionFailures += 1;
+        record(result.ok ? "action_succeeded" : cut ? "action_cancelled" : "action_failed", toolCode, {
+          source: result.hit?.source ?? "-",
+          durationMs: Math.round(result.ms),
+          changed: result.changed,
+          ...(result.reasonCode ? { reasonCode: result.reasonCode } : {}),
+        });
+      }
+      // Volume and media keys have no place on the screen to check.
+      const expectsChange = !["highlight", "wait", "system"].includes(action.kind);
       if (result.ok && !result.changed && expectsChange) totals.unchangedActions += 1;
       if (call.name === "show_guide" && result.ok) set({ guideActive: true, overlayMode: "show" });
       if (result.evidence?.length) historyAction.evidence = result.evidence;
-      if (currentTurn) {
-        historyAction.status = !result.ok
-          ? "failed"
-          : call.name === "open_url"
-            ? "unverified"
-            : !expectsChange || result.changed
-              ? "ok"
-              : "unchanged";
-      }
-      if (result.ok && !result.changed && expectsChange) record("action_unverified", toolCode);
+      historyAction.status = endOf(action, result);
+      if (result.ok && expectsChange && (call.name === "open_url" ? !result.urlVerified : !result.changed)) record("action_unverified", toolCode);
 
+      // The check near the click sees what the picture of the whole screen misses: a counter going from 1 to 2.
+      if (result.changed) loop.resetLastAction();
+      else if (acceptedLoopKey && !result.ok && result.reasonCode === "action_failed" && result.changed === false) {
+        loop.allowOneRetry(acceptedLoopKey);
+      }
       let postImage: string | undefined;
       let postFullFrame = false;
-      if (
-        action.kind !== "highlight" &&
-        action.kind !== "wait" &&
-        call.name !== "recall_memory" &&
-        call.name !== "save_memory" &&
-        call.name !== "show_guide"
-      ) {
+      if (wantsFrame) {
         try {
-          const frame = await shell.observe(frameOptions());
+          const frame = result.finalFrame ?? await shell.observe(frameOptions());
           lastProbeAt = Date.now();
           if (mine !== epoch || !brain) return answer({ ok: false, detail: "The session ended." });
           updateFrameTag(frame);
@@ -1474,6 +1700,7 @@ export function createEngineWith(deps: Deps): Engine {
         }
       }
       const output = report(result, beforeFrameId, currentFrameTag, call.name);
+      if (stopAsked) output.user = "interrupted to stop or correct you: do not continue the old task, do what they say now";
       if (approvedNow) {
         justDone = { key, at: Date.now(), turnId: activeUserTurnId, frameTag: currentFrameTag, output };
       }
@@ -1496,7 +1723,7 @@ export function createEngineWith(deps: Deps): Engine {
     if (result.window) output.active_window = result.window;
     if (result.focused) output.focused = result.focused;
     if (result.candidates?.length) output.closest_labels = result.candidates;
-    if (result.ok && !result.changed) output.note = "the screen looks the same as before";
+    if (result.ok && !result.changed && actionName !== "system") output.note = "the screen looks the same as before";
     if (result.yielded) output.user = "the user was using the mouse just now; check the new screen first";
     return output;
   }
@@ -1506,6 +1733,7 @@ export function createEngineWith(deps: Deps): Engine {
     answer: (output: Record<string, unknown>, image?: string, fullFrame?: boolean) => ToolResult,
   ): Promise<ToolResult> {
     const mine = epoch;
+    const started = performance.now();
     set({ action: describeToolName("look", config.language) });
     refresh();
     const read = (name: string) => {
@@ -1555,6 +1783,7 @@ export function createEngineWith(deps: Deps): Engine {
       }
       lastProbeAt = Date.now();
       updateFrameTag(frame);
+      log("info", `look ok=true ms=${Math.round(performance.now() - started)}`);
       return answer(
         {
           ok: true,
@@ -1626,16 +1855,22 @@ export function createEngineWith(deps: Deps): Engine {
     waitingTexts = [];
     startedTyped = false;
     confirmRejected = false;
-    saidOver = "";
     stopAsked = false;
-    waitCancelled = false;
+    talkingId = "";
     activeUserText = "";
-    activeUserTurnId = 0;
+    // The marks that point to an older turn go stale.
+    activeUserTurnId += 1;
+    ++scanTicket;
+    prefetched = null;
+    githubLogin = null;
+    speechEndedAt = null;
     pttActive = false;
     if (dictation.active()) {
       dictation.cancel();
-      dictationBuffers = [];
+      const text = formatDictation(takeDictation(), effectiveDictationStyle());
+      if (text) set({ dictationDraft: (dictationDraft = text) });
     }
+    dictationEndedAt = 0;
     if (config.somOverlayPreview) emitSomPreview([], false);
     for (const timer of timers) clearTimeout(timer);
     timers.clear();
@@ -1706,8 +1941,7 @@ export function createEngineWith(deps: Deps): Engine {
         config.language === "en-US"
           ? "Local-only mode is enabled. Choose Ollama or a loopback server in Settings."
           : "Modo somente local ativo. Escolha Ollama ou um servidor local em Configurações.";
-      set({ error: { message, fix: "settings" } });
-      refresh();
+      fail(message, "settings");
       return;
     }
 
@@ -1720,6 +1954,9 @@ export function createEngineWith(deps: Deps): Engine {
     if (mine !== epoch) return;
     const vaultSummary = config.memoryEnabled ? await shell.vaultSummary?.().catch(() => null) : null;
     if (mine !== epoch) return;
+    // Accept a single explicit profile field, never the first arbitrary repository in the vault.
+    const profiles = [...(vaultSummary?.profileExcerpt ?? "").matchAll(/^\s*(?:[-*]\s*)?github\s*:\s*(\S+)\s*$/gim)];
+    githubLogin = profiles.length === 1 ? normalizeGithubProfileUrl(profiles[0]![1]!) : null;
 
     startedAt = Date.now();
     sessionMeta = {
@@ -1765,11 +2002,22 @@ export function createEngineWith(deps: Deps): Engine {
     lastActivity = Date.now();
 
     const sttHints = [
-      ...(desktop?.foreground ? [desktop.foreground.process, desktop.foreground.title] : []),
+      ...(desktop?.foreground ? [desktop.foreground.process] : []),
       ...[...new Set((desktop?.windows ?? []).map((window) => window.process).filter(Boolean))].slice(0, 6),
     ];
 
     brainUsesCascadeReflex = model.mode === "cascade" || (provider === "openai" && effectiveConfig.openaiAuth === "chatgpt");
+    const useEou = brainUsesCascadeReflex && effectiveConfig.semanticEou && effectiveConfig.captureMode !== "ptt";
+    let eouReady = false;
+    const canClassifyEou = () => eouReady && mine === epoch && !pending && !dictation.active();
+    let handledConfirmation = false;
+    if (useEou && shell.prepareEou) {
+      void shell.prepareEou().then((ok) => {
+        if (mine !== epoch) return;
+        eouReady = ok;
+        if (!ok) log("info", "Smart Turn unavailable, using silence detection");
+      }).catch(() => { /* silence detection remains active */ });
+    }
     const next = deps.createBrain({
       provider,
       model: model.id,
@@ -1784,14 +2032,28 @@ export function createEngineWith(deps: Deps): Engine {
         vaultSummary,
         activeRule,
       }),
-      tools: TOOLS,
+      tools: brainUsesCascadeReflex ? [...TOOLS, SESSION_HISTORY_TOOL] : TOOLS,
       net,
       config: effectiveConfig,
       sttHints,
       vadThresholdDb: effectiveConfig.vadThresholdDb,
+      onSpeechOnset: () => { if (mine === epoch) void scanForeground(mine); },
+      canClassifyEou,
+      eouClassifier: useEou ? async (pcm) => (canClassifyEou() ? shell.classifyEou(pcm) : null) : undefined,
+      canLocalReflex: (text) => mine === epoch && (dictation.active() || !!pending || (!working && !!localCommand(text))),
+      onEouCommitted: (silenceMs, inferenceMs) => {
+        if (mine !== epoch) return;
+        // The speech ended before the silence that proved it. That wait is part of the time to the first action.
+        speechEndedAt = pending || working ? null : performance.now() - silenceMs;
+        record("eou_committed", undefined, { durationMs: Math.round(silenceMs) });
+        if (inferenceMs !== undefined) record("eou_inference", undefined, { durationMs: Math.round(inferenceMs) });
+      },
       onLocalReflex: (text) => {
         if (mine !== epoch) return false;
-        return handleLocalReflex(text);
+        if (handledConfirmation) return true;
+        const handled = handleLocalReflex(text);
+        if (!handled) recordModelRequest();
+        return handled;
       },
       playedMs: (itemId) => player?.playedMs?.(itemId) ?? null,
       onVoiceMetric: (kind, durationMs, code) => record(kind, code, { durationMs: Math.round(durationMs) }),
@@ -1809,6 +2071,8 @@ export function createEngineWith(deps: Deps): Engine {
           if (first) {
             const buffered = preReady.splice(0);
             if (!snapshot.muted) for (const chunk of buffered) brain?.sendAudio(chunk);
+            // The key went up while connecting, so nobody told the provider that the speech ended.
+            if (buffered.length && !pttActive && config.captureMode === "ptt") brain?.commitPtt?.();
             void checkGuardHealth(mine);
           }
           record("provider_ready");
@@ -1817,13 +2081,17 @@ export function createEngineWith(deps: Deps): Engine {
             player?.chime("on");
             void showScreen(true).then(() => {
               if (mine !== epoch || !brain) return;
-              for (const text of waitingTexts.splice(0)) brain.sendText(text);
+              for (const text of waitingTexts.splice(0)) {
+                recordModelRequest();
+                brain.sendText(text);
+              }
             });
           }
           refresh();
         },
         reconnecting() {
           if (mine !== epoch) return;
+          talkingId = "";
           set({ reconnecting: true });
           refresh();
         },
@@ -1834,9 +2102,17 @@ export function createEngineWith(deps: Deps): Engine {
         },
         userSpeaking(speaking, utteranceId) {
           if (mine !== epoch) return;
+          speechEndedAt = speaking || pending ? null : performance.now();
           lastActivity = Date.now();
+          talkingId = speaking ? (utteranceId ?? "") : "";
           if (speaking) {
+            if (dictationEndedAt && Date.now() - dictationEndedAt < 1500) dictationEndedAt = 0;
             if (utteranceId) {
+              if (runningId) over.add(utteranceId);
+              // A call for these words can come before the words, and it is not the routine's.
+              routineTurn = -1;
+              // The server answers only after the results of its calls, so a long wait would hold the new request.
+              cutWait();
               if (utteranceConfirm.size >= 32) {
                 const oldest = utteranceConfirm.keys().next().value;
                 if (oldest !== undefined) utteranceConfirm.delete(oldest);
@@ -1847,15 +2123,11 @@ export function createEngineWith(deps: Deps): Engine {
               turnConfirmId = pending?.request.id ?? null;
               interruptedConfirmId = undefined;
             }
-            if (pending?.request.autoAt !== null && pending?.request.autoAt !== undefined && !pending.withdrawn) {
-              schedule(pending, Math.max(pending.request.autoAt - Date.now(), 2600));
-            }
             record("user_speech_detected");
-            if (tts?.busy || player?.playing) {
-              if (tts) tts.clear();
-              else player?.clear();
-            }
+            if (tts?.busy || player?.playing) hush();
           }
+          // A local model may take three seconds to write down what was said.
+          if (pending?.request.autoAt) schedule(pending, Math.max(pending.request.autoAt - Date.now(), 5000));
           if (!speaking) awaitingUntil = Date.now() + 6000;
           refresh();
         },
@@ -1881,13 +2153,12 @@ export function createEngineWith(deps: Deps): Engine {
             set({ history: [...history] });
           }
           set({ userText: text, modelText: "" });
-          if (runningId && !pending) {
-            saidOver = text;
-            // A stop word or correction over a running action stops the hands right away, even without provider withdrawal.
-            if (!stopAsked && wantsStop(text)) {
-              stopAsked = true;
-              void shell.actCancel().catch(() => {});
-            }
+          // OpenAI's words for a command can come after its action began: "volta a página" must not stop itself.
+          const late = Boolean(runningId && utteranceId && !over.has(utteranceId)) && !dictation.active();
+          cutHands(text, late);
+          if (!final && dictation.active() && !brainUsesCascadeReflex) {
+            dictationPartial = text;
+            if (STOP_DICTATION.test(text)) handleLocalReflex(text, true);
           }
           const expectsUtteranceId = Boolean(brain?.usesUtteranceIds);
           let boundConfirmId: string | null;
@@ -1922,25 +2193,40 @@ export function createEngineWith(deps: Deps): Engine {
             interruptedConfirmId = undefined;
           }
           const bareNoPartial = !final && plain(text) === "no";
+          if (final) handledConfirmation = false;
           if (pending && boundConfirmId === pending.request.id) {
             const item = pending;
             const said = bareNoPartial ? null : spokenAnswer(text, item.request.kind);
+            const thanks = THANKS.test(plain(text));
+            if (final) handledConfirmation = thanks || onlyAnswers(text, said);
             // Spoken cancellations fire immediately; spoken approvals always require a final transcript
             // bound to the confirmation that was already active when this utterance began.
             if (said === false || (said === true && final)) item.settle(said);
-            else if (final && item.withdrawn) item.settle(false);
+            else if (final && item.withdrawn) item.settle(null);
+            else if (final && !thanks) {
+              // Maybe a correction. From here on only a yes sends it.
+              item.talkedOver = true;
+              if (item.request.autoAt !== null) {
+                if (item.timer) clearTimeout(item.timer);
+                item.request = { ...item.request, autoAt: null, title: item.question };
+                item.timer = setTimeout(() => item.settle(null), QUESTION_MS);
+                set({ confirm: item.request });
+              }
+            }
           } else if (pending && !bareNoPartial && saidCancelOnly(text)) {
             pending.settle(false);
           } else if (pending && final && pending.withdrawn) {
-            pending.settle(false);
+            pending.settle(null);
           }
+          // Still answering: the time to understand starts after the last word.
+          if (!final && pending?.withdrawn) awaitAnswer(pending, 3500);
           if (!final && pending && pending.request.autoAt !== null && !pending.withdrawn) {
             schedule(pending, Math.max(pending.request.autoAt - Date.now(), 2600));
           }
           if (final) {
             steps = 0;
             if (!brainUsesCascadeReflex && !pending) {
-              handleLocalReflex(text);
+              if ((late && wantsStop(text)) || !handleLocalReflex(text, true)) recordModelRequest();
             }
           }
         },
@@ -1955,7 +2241,7 @@ export function createEngineWith(deps: Deps): Engine {
           if (mine !== epoch) return;
           awaitingUntil = 0;
           lastActivity = Date.now();
-          if (!speakEnabled(config)) return;
+          if (!mayTalk()) return;
           player?.enqueue(pcm, itemId);
           refresh();
         },
@@ -1963,7 +2249,7 @@ export function createEngineWith(deps: Deps): Engine {
           if (mine !== epoch) return;
           awaitingUntil = 0;
           lastActivity = Date.now();
-          if (speakEnabled(config)) {
+          if (mayTalk()) {
             if (tts) tts.speak(text);
             else player?.speak(text, config.language);
           }
@@ -1975,16 +2261,25 @@ export function createEngineWith(deps: Deps): Engine {
             interruptedConfirmId = pending?.request.id ?? null;
           }
           lastTtsAudioAt = 0;
-          if (tts) tts.clear();
-          else player?.clear();
+          hush();
           refresh();
         },
         toolCalls(calls) {
           if (mine !== epoch) return;
           awaitingUntil = 0;
           // A new call while a confirmation waits means the model moved on.
-          if (pending?.withdrawn) pending.settle(false);
+          if (pending?.withdrawn || pending?.talkedOver) pending.settle(false);
+          if (calls.length > 0 && dictated()) {
+            const detail = "Not executed: the user is dictating text into another app, not talking to you. Stay silent.";
+            brain?.sendToolResults(calls.map(({ id, name }) => ({ id, name, output: { ok: false, detail } })));
+            return;
+          }
           if (calls.length > 0) {
+            if (activeUserTurnId === routineTurn) {
+              const detail = "Already handled: these words start one of the user's own routines. Do nothing and stay silent.";
+              brain?.sendToolResults(calls.map(({ id, name }) => ({ id, name, output: { ok: true, detail } })));
+              return;
+            }
             const batchId = ++nextBatchId;
             for (const call of calls) queue.push({ call, batchId });
           }
@@ -2015,26 +2310,19 @@ export function createEngineWith(deps: Deps): Engine {
             // The user spoke over the question. Give the transcript a moment to say yes or no.
             const item = pending;
             item.withdrawn = true;
-            item.request = { ...item.request, autoAt: null };
+            item.request = { ...item.request, autoAt: null, title: item.question };
             set({ confirm: item.request });
             if (item.timer) clearTimeout(item.timer);
-            item.timer = setTimeout(() => item.settle(false), 3500);
+            item.timer = setTimeout(() => item.settle(null), 3500);
             return;
           }
           // Room noise also interrupts the model. A harmless action that already began runs to the end;
-          // only a stop word or a correction cuts it. A cancelled wait stops immediately without flagging stopAsked.
-          if (runningId && ids.includes(runningId)) {
-            if (!stopAsked && wantsStop(saidOver)) {
-              stopAsked = true;
-              void shell.actCancel().catch(() => {});
-            } else if (runningKind === "wait" && !waitCancelled && !stopAsked) {
-              waitCancelled = true;
-              void shell.actCancel().catch(() => {});
-            }
-          }
+          // only a stop word or a correction cuts it.
+          if (runningId && freshIds.includes(runningId)) cutWait();
         },
         turnEnd() {
           if (mine !== epoch) return;
+          speechEndedAt = null;
           awaitingUntil = 0;
           refresh();
         },
@@ -2076,6 +2364,8 @@ export function createEngineWith(deps: Deps): Engine {
     try {
       const opened = await deps.openMic(config.micDeviceId, next.inputRate, onChunk, () => {
         if (mine === epoch) fail("O microfone foi desconectado.", "microphone");
+      }, (active) => {
+        if (mine === epoch) set({ aecActive: typeof active === "boolean" ? active : null });
       });
       if (mine !== epoch) opened.close();
       else {
@@ -2137,6 +2427,8 @@ export function createEngineWith(deps: Deps): Engine {
     if (!brain && activeRule?.disableHotkey) return;
     pttActive = true;
     set({ pttActive: true });
+    // While LowFly talks the microphone may be closed, and the key means the user wants to talk now.
+    hush();
     if (!brain) void start();
     else if (ready && !working) void showScreen();
   });
@@ -2144,7 +2436,7 @@ export function createEngineWith(deps: Deps): Engine {
     if (!pttActive) return;
     pttActive = false;
     set({ pttActive: false });
-    brain?.commitPtt?.();
+    if (ready) brain?.commitPtt?.();
   });
   void on("dictation-toggle", () => {
     if (dictation.active()) stopDictation();
@@ -2219,6 +2511,7 @@ export function createEngineWith(deps: Deps): Engine {
         c.pinnedNotes ?? [],
         c.localOnly ?? false,
         c.captureMode ?? "vad",
+        c.semanticEou ?? false,
         c.vadThresholdDb ?? -42,
         c.openaiChatgptModel ?? null,
       ]);
@@ -2274,43 +2567,44 @@ export function createEngineWith(deps: Deps): Engine {
     sendText(value) {
       const text = value.trim();
       if (!text) return;
+      speechEndedAt = null;
+      prefetched = null;
+      ++scanTicket;
       lastActivity = Date.now();
       steps = 0;
       activeUserText = text;
       activeUserTurnId += 1;
+      typedTurn = activeUserTurnId;
       loop.setGoal(text);
       loop.resetLastAction();
       ensureTurnEntry(text);
       if (pending) {
         const said = spokenAnswer(text, pending.request.kind);
-        if (said !== null) {
-          pending.settle(said);
-          return;
-        }
-        pending.settle(false);
+        pending.settle(said === true);
+        if (onlyAnswers(text, said)) return;
       }
       set({ userText: text, modelText: "" });
-      if (handleLocalReflex(text)) {
-        return;
-      }
-      if (!brain || !ready) {
-        waitingTexts.push(text);
-        if (!brain) {
-          startedTyped = true;
-          void start();
+      // "não, espera" stops. "escreve que eu não vou" is a request.
+      if (text.split(/\s+/).length < 5) cutHands(text);
+      // The hands stop here. The model has to hear it too, or it goes on with the task.
+      const stop = Boolean(brain && ready) && !dictation.active() && matchLocalCommand(text, config)?.kind === "cancel";
+      if (handleLocalReflex(text) && !stop) return;
+      if (brain && ready) {
+        hush();
+        // Speech reads the screen while the user talks. A typed click has to read it now.
+        if (clickLabel(text) && !working) {
+          awaitingUntil = Date.now() + 6000;
+          refresh();
+          const mine = epoch;
+          const turn = activeUserTurnId;
+          void scanForeground(mine).then(() => {
+            if (mine !== epoch || turn !== typedTurn) return;
+            if (!handleLocalReflex(text)) askModel(text);
+          });
+          return;
         }
-        // start() keeps the initial typed caption when startedTyped is true.
-        set({ userText: text });
-        return;
       }
-      if (tts) tts.clear();
-      else player?.clear();
-      awaitingUntil = Date.now() + 6000;
-      refresh();
-      const mine = epoch;
-      void showScreen().then(() => {
-        if (mine === epoch && brain) brain.sendText(text);
-      });
+      askModel(text);
     },
     dismissGuide() {
       set({ guideActive: false, overlayMode: "act" });
@@ -2331,7 +2625,10 @@ export function createEngineWith(deps: Deps): Engine {
     },
     startDictation,
     stopDictation,
-    runRoutine,
+    runRoutine(id) {
+      speechEndedAt = null;
+      runRoutine(id);
+    },
     dismissDictationDraft,
     retryDictationDraft,
     triggerSomPreview,

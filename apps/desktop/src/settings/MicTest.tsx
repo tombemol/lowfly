@@ -162,9 +162,9 @@ export function MicTest({ auto, compact, onHeard }: MicTestProps) {
           </span>
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             {mic.aecActive === true ? (
-              <Status tone="ok">AEC ativo</Status>
+              <Status tone="ok">Cancelamento de eco ativo</Status>
             ) : mic.aecActive === false ? (
-              <Status tone="warn">AEC inativo</Status>
+              <Status tone="warn">Sem cancelamento de eco</Status>
             ) : (
               <span className="hint" style={{ fontSize: "var(--lf-size-s)" }}>
                 Arraste a linha laranja para ajustar o limiar
@@ -219,7 +219,7 @@ export function MicTest({ auto, compact, onHeard }: MicTestProps) {
         ) : result === "listening" ? (
           <Status tone="busy" live>Fale alguma coisa…</Status>
         ) : (
-          <span className="hint">Clique em Testar e fale. O traçado fica laranja quando passa do limiar.</span>
+          <span className="hint">Clique em Testar e fale. O traçado fica laranja quando passa do limiar. O Gemini Live e o GPT Realtime não usam o limiar.</span>
         )}
         {mic.problem?.privacy && (
           <button type="button" className="link" onClick={() => openExternal("ms-settings:privacy-microphone")}>

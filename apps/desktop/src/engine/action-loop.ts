@@ -16,7 +16,7 @@ const CAPTURE_FAILURE_REASONS = new Set(["capture_failed", "observe_failed", "sc
 
 export function classifyTool(name: string): ToolClass {
   if (name === "look" || name === "read_clipboard") return "read";
-  if (name === "recall_memory" || name === "save_memory") return "memory";
+  if (name === "recall_memory" || name === "save_memory" || name === "recall_session_history") return "memory";
   if (name === "point_at" || name === "highlight" || name === "show_guide" || name === "dismiss_guide") return "guide";
   return "mutate";
 }
@@ -39,7 +39,7 @@ function mapEvidence(result: ActResult): ActionVerification["evidence"] {
   };
   const raw = result.evidence ?? [];
   for (const item of raw) {
-    if (item === "uia_value_changed" || item === "toggle_changed" || item === "scroll_changed") {
+    if (item === "uia_value_changed" || item === "toggle_changed" || item === "scroll_changed" || item === "browser_url_verified") {
       push("uia");
     } else if (item === "focus_changed" || item === "window_changed") {
       push("focus");
@@ -47,7 +47,7 @@ function mapEvidence(result: ActResult): ActionVerification["evidence"] {
       push("frame_diff");
     }
   }
-  if (result.changed) push("frame_diff");
+  if (result.changed && !raw.length) push("frame_diff");
   if (result.focused) push("focus");
   return tags;
 }
@@ -66,6 +66,7 @@ export interface ActionLoop {
   setGoal(goal: string): void;
   actionKey(call: ToolCall, window: string | null, frameTag: string): string;
   checkBefore(call: ToolCall, window: string | null, frameTag: string): { allowed: true; key: string } | { allowed: false; reasonCode: "loop_blocked"; detail: string };
+  allowOneRetry(key: string): void;
   resetLastAction(): void;
   buildVerification(result: ActResult, beforeFrameId?: string, afterFrameId?: string, actionName?: string): ActionVerification;
   splitBatch(calls: ToolCall[]): { run: ToolCall[]; skipped: ToolCall[] };
@@ -73,6 +74,7 @@ export interface ActionLoop {
 
 /** Creates a task-local guard with canonicalized args and a 5-step per-goal attempt ring. */
 export function createActionLoop(): ActionLoop {
+  let retryKey: string | null = null;
   const context: TaskContext = {
     goal: "",
     state: "idle",
@@ -82,6 +84,7 @@ export function createActionLoop(): ActionLoop {
     recentActionKeys: [],
   };
   const resetLastAction = () => {
+    retryKey = null;
     context.lastActionKey = null;
     context.lastActionAttempts = 0;
     context.lastWindow = null;
@@ -107,8 +110,15 @@ export function createActionLoop(): ActionLoop {
     checkBefore(call, window, frameTag) {
       const key = actionKey(call, window, frameTag);
       if (classifyTool(call.name) !== "mutate") return { allowed: true, key };
+      if (retryKey !== null && retryKey !== key) retryKey = null;
       if (context.recentActionKeys.includes(key)) {
         context.lastActionKey = key;
+        if (retryKey === key) {
+          retryKey = null;
+          context.lastActionAttempts += 1;
+          context.lastWindow = window;
+          return { allowed: true, key };
+        }
         context.lastActionAttempts += 1;
         return {
           allowed: false,
@@ -122,6 +132,11 @@ export function createActionLoop(): ActionLoop {
       context.lastActionAttempts = 1;
       context.lastWindow = window;
       return { allowed: true, key };
+    },
+    allowOneRetry(key) {
+      if (context.lastActionKey === key && context.lastActionAttempts === 1 && context.recentActionKeys.includes(key)) {
+        retryKey = key;
+      }
     },
     resetLastAction,
     buildVerification(result, beforeFrameId, afterFrameId, actionName) {
@@ -138,14 +153,18 @@ export function createActionLoop(): ActionLoop {
         postcondition = "not_met";
       } else if (actionName === "open_url") {
         visibleEffect = captureFailed ? "unknown" : hasStrongEvidence || hasFrameDiff ? "changed" : "unchanged";
-        postcondition = "unknown";
+        postcondition = rawEvidence.includes("browser_url_verified") ? "met" : "unknown";
+      } else if (actionName === "wait" || (actionName && classifyTool(actionName) === "guide")) {
+        visibleEffect = hasFrameDiff ? "changed" : "unchanged";
+        postcondition = "met";
       } else if (hasStrongEvidence) {
         visibleEffect = "changed";
         postcondition = "met";
       } else if (hasFrameDiff) {
         visibleEffect = "changed";
         postcondition = "unknown";
-      } else if (captureFailed) {
+      } else if (captureFailed || actionName === "system") {
+        // Nobody looked at the screen: volume and media keys change nothing there.
         visibleEffect = "unknown";
         postcondition = "unknown";
       } else if (result.focused) {
